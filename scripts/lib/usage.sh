@@ -91,13 +91,13 @@ _ai_reset_label() {
 # empty when there is no reading yet.
 ai_quota_line() {
   local out="" w p r c
-  while read -r w p r; do
+  ai_quota "$1" | { while read -r w p r; do
     [[ -n "$w" ]] || continue
     if [[ "$w" == "reached" ]]; then out="${out:+$out · }${C_RED}$(t "limit reached (%s)" "$p")${C_RESET}"; continue; fi
     c=""; (( p >= 80 )) && c="$C_YELLOW"; (( p >= 95 )) && c="$C_RED"
     out="${out:+$out · }$(_ai_window_label "$w") ${c}${C_BOLD}${p} %${C_RESET} ${C_DIM}($(t "resets %s" "$(_ai_reset_label "$r")"))${C_RESET}"
-  done < <(ai_quota "$1")
-  printf '%s' "$out"
+  done
+  printf '%s' "$out"; }
 }
 
 # ai_quota_max <claude|codex>: highest share in use across the running windows (empty without a reading).
@@ -226,15 +226,19 @@ ai_bridge_stream() { perl "${BASH_SOURCE[0]%/*}/bridge-stream.pl" "$@"; }
 # and digests, at most 8192 entries / 2 MiB; never raw path arrays.
 ai_delegate_file_snapshot() {
   local mode="${1:-snapshot}"
-  git -C "$ROOT" status --porcelain=v1 -z --untracked-files=all | perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode=decode -e '
+  { if [[ "$mode" == changes ]]; then ai_bridge_stream read "$TMP" before-files || return 1; printf "\0"; fi
+    git -C "$ROOT" status --porcelain=v1 -z --untracked-files=all
+  } | perl -MJSON::PP -MDigest::SHA=sha256_hex -MEncode=decode -e '
     my ($lib,$root,$mode)=@ARGV; require $lib;
     my $p=Loomy::ContentPolicy::policy_snapshot($root);
     die "file snapshot identity unavailable\n" unless ($p->{identity_state}//"") eq "present";
-    my (%files,$before); my ($buffer,$rename,$entries)=("",0,0);
+    my (%files,$before); my ($buffer,$rename,$entries,$initial)=("",0,0,"");
     if ($mode eq "changes") {
-      open my $h,"<&=3" or die "file snapshot unavailable\n"; my $raw="";
-      while (1) {my $n=sysread($h,my $b,65536); die "file snapshot unavailable\n" unless defined $n; last unless $n;
-        die "file snapshot oversized\n" if length($raw)+$n>2097152; $raw.=$b}
+      my $raw="";
+      while (index($raw,"\0")<0) {my $n=sysread(STDIN,my $b,65536); die "file snapshot unavailable\n" unless $n;
+        $raw.=$b; die "file snapshot oversized\n" if length($raw)>2162688}
+      ($raw,$initial)=split /\0/,$raw,2;
+      die "file snapshot oversized\n" if length($raw)>2097152;
       $before=decode_json($raw); die "invalid file snapshot\n" unless ref($before) eq "HASH";
       print "FILES:\n";
     }
@@ -256,7 +260,10 @@ ai_delegate_file_snapshot() {
       else {$files{$id}=$digest}
     }
     while (1) {
-      my $n=sysread(STDIN,my $chunk,65536); die "dirty paths unavailable\n" unless defined $n; last unless $n;
+      my ($n,$chunk);
+      if (length($initial)) {$chunk=$initial; $initial=""; $n=length($chunk)}
+      else {$n=sysread(STDIN,$chunk,65536)}
+      die "dirty paths unavailable\n" unless defined $n; last unless $n;
       $buffer.=$chunk;
       while ((my $end=index($buffer,"\0"))>=0) {entry(substr($buffer,0,$end)); $buffer=substr($buffer,$end+1)}
       die "invalid dirty path\n" if length($buffer)>4100;
@@ -283,20 +290,24 @@ ai_delegate_changed_files() {
   ')" || return 1
 }
 ai_delegate_changed_file_text() {
-  ai_delegate_file_snapshot changes 3< <(ai_bridge_stream read "$TMP" before-files)
+  ai_delegate_file_snapshot changes
 }
 
-# The lease holds the scratch lock until every owned writer/worker has exited.
-# No provider replaces this shell, so its EXIT and signal cleanup stay active.
+# The inherited open file description keeps the checked lock alive in this
+# shell. The single Perl runner owns and reaps the provider group.
 ai_delegate_scratch_start() {
-  BRIDGE_FAMILY="$1"; TMP=""; SCRATCH_PID=""; CHILD_PID=""
+  BRIDGE_FAMILY="$1"; TMP=""; SCRATCH_CLAIMED=0; CHILD_PID=""
   BRIDGE_ORIGINAL_TMPDIR_SET="${TMPDIR+x}"; BRIDGE_ORIGINAL_TMPDIR="${TMPDIR:-}"
-  OUT_WRITER_PID=""; ERR_WRITER_PID=""; FINAL_WRITTEN=0; SNAPSHOT_READY=0
+  FINAL_WRITTEN=0; SNAPSHOT_READY=0
   tv LOOMY_BRIDGE_UI_CREATE "Execution scratch could not be created safely; delegation not started."
   tv LOOMY_BRIDGE_UI_LEFT "Unverifiable execution scratch was left untouched."
   tv LOOMY_BRIDGE_UI_HOLD "Execution scratch cleanup is pending verified worker quiescence."
   tv LOOMY_BRIDGE_UI_STREAM "Execution stream failed safely."
+  tv LOOMY_BRIDGE_UI_CAPTURE_OFF "Private result unavailable: capture was not authorized."
+  tv LOOMY_BRIDGE_UI_CAPTURE_LARGE "Private result unavailable: result exceeds the capture limit; complete output was delivered."
+  tv LOOMY_BRIDGE_UI_CAPTURE_FAILED "Private result unavailable: capture failed; complete output was delivered."
   export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
+  export LOOMY_BRIDGE_UI_CAPTURE_OFF LOOMY_BRIDGE_UI_CAPTURE_LARGE LOOMY_BRIDGE_UI_CAPTURE_FAILED
   trap '' PIPE XFSZ
   ulimit -c 0 || return 1
   trap 'delegate_finish EXIT "$?"' EXIT
@@ -307,48 +318,51 @@ ai_delegate_scratch_start() {
   trap 'delegate_finish ALRM 142' ALRM
   trap 'delegate_finish USR1 "$((128 + $(kill -l USR1)))"' USR1
   trap 'delegate_finish USR2 "$((128 + $(kill -l USR2)))"' USR2
-  exec 9< <(ai_bridge_stream lease "$ROOT" "$$")
-  SCRATCH_PID=$!
-  if ! IFS= read -r TMP <&9 || [[ -z "$TMP" ]]; then
+  if ! TMP="$(ai_bridge_stream create "$ROOT" "$$")" || [[ -z "$TMP" ]]; then
     t "Execution scratch could not be created safely; delegation not started." >&2; echo >&2
     return 1
   fi
+  exec 9<> "$TMP/lock" || return 1
+  ai_bridge_stream claim "$TMP" || return 1
+  SCRATCH_CLAIMED=1
   # Remove an inherited export attribute; Bash incidental temps stay owned,
   # while provider children never receive this scratch directory as TMPDIR.
   export -n TMPDIR
   TMPDIR="$TMP"
 }
-delegate_start_exists() {
-  ai_journal_all "$ROOT" | grep -F "\"type\":\"delegation_start\",\"id\":\"$DELEG_ID\"" >/dev/null
+delegate_event_exists() {
+  ai_journal_all "$ROOT" | perl -MJSON::PP -e '
+    my ($type,$id)=@ARGV; my ($frame,$skip,$found)=("",0,0);
+    while (1) {my $n=sysread(STDIN,my $b,65536); die "journal read failed\n" unless defined $n; last unless $n;
+      while (length($b)) {my $end=index($b,"\n"); my $take=$end<0 ? length($b) : $end+1;
+        my $part=substr($b,0,$take,"");
+        if (!$skip) {if (length($frame)+$take>1048576) {$frame=""; $skip=1} else {$frame.=$part}}
+        if ($end>=0) {if (!$skip) {my $e=eval {decode_json($frame)};
+          $found=1 if ref($e) eq "HASH" && ($e->{type}//"") eq $type && ($e->{id}//"") eq $id}
+          $frame=""; $skip=0}
+      }
+    }
+    exit($found ? 0 : 1);
+  ' "$1" "$DELEG_ID"
 }
-delegate_final_exists() {
-  ai_journal_all "$ROOT" | grep -F "\"type\":\"delegation\",\"id\":\"$DELEG_ID\"" >/dev/null
-}
+delegate_start_exists() { delegate_event_exists delegation_start; }
+delegate_final_exists() { delegate_event_exists delegation; }
 delegate_stop_child() {
-  local attempts=0 pid
+  local signal="${1:-TERM}"
   if [[ -n "$CHILD_PID" ]]; then
-    kill -TERM -- "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
-    while kill -0 -- "-$CHILD_PID" 2>/dev/null && (( attempts < 40 )); do
-      sleep 0.2; attempts=$(( attempts + 1 ))
-    done
-    kill -KILL -- "-$CHILD_PID" 2>/dev/null || true
+    # The helper forwards the signal, escalates if needed and reaps the group.
+    kill -"$signal" "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true; CHILD_PID=""
   fi
-  exec 7>&- 8>&-
-  for pid in "$OUT_WRITER_PID" "$ERR_WRITER_PID"; do
-    [[ -n "$pid" ]] || continue
-    kill -TERM "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-  done
-  OUT_WRITER_PID=""; ERR_WRITER_PID=""
 }
 delegate_cleanup_scratch() {
   local rc=0
   delegate_stop_child
-  if [[ -n "$SCRATCH_PID" ]]; then
-    exec 9<&-
-    wait "$SCRATCH_PID" || rc=$?
-    SCRATCH_PID=""; TMP=""
+  if [[ -n "$TMP" && "$SCRATCH_CLAIMED" == 1 ]]; then
+    ai_bridge_stream cleanup "$TMP" || rc=1
+    exec 9>&-
+    SCRATCH_CLAIMED=0
+    (( rc != 0 )) || TMP=""
   fi
   if (( rc != 0 )); then
     t "Execution scratch cleanup incomplete; retry cleanup on the next bridge start." >&2; echo >&2
@@ -362,36 +376,42 @@ delegate_finish() {
   fi
   trap '' INT TERM HUP QUIT ALRM USR1 USR2
   trap - EXIT
-  delegate_stop_child
+  delegate_stop_child "${signal/EXIT/TERM}"
+  # Recover bounded accounting after an interrupted provider before removing
+  # its scratch. A framing/storage failure never authorizes a provider retry.
+  if [[ -n "$TMP" && "$SCRATCH_CLAIMED" == 1 ]]; then
+    local provider_status
+    if provider_status="$(ai_bridge_stream status "$TMP" 2>/dev/null)"; then
+      ai_bridge_stream parse "$BRIDGE_FAMILY" "$TMP" "$provider_status" 2>/dev/null || true
+      ai_delegate_stream_facts 2>/dev/null || true
+    fi
+  fi
+  delegate_cleanup_scratch || exit_code=1
   if (( ! FINAL_WRITTEN )) && delegate_start_exists && ! delegate_final_exists; then
     duration=$(( $(date +%s) - STARTED )); (( duration >= 0 )) || duration=0
     [[ "$BRIDGE_FAMILY" != claude ]] || source=reported
     local result=interrupted
     [[ "$signal" != EXIT ]] || result=error
-    loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"$BRIDGE_FAMILY\",\"role\":\"$ROLE\",\"family\":\"$BRIDGE_FAMILY\",\"model\":\"$START_MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$result\",\"outcome\":\"$result\"$signal_json,\"duration_s\":$duration,\"tokens_in\":0,\"tokens_cached\":0,\"tokens_out\":0,\"cost_usd\":0,\"cost_source\":\"$source\",\"files_changed\":0$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
+    loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"$BRIDGE_FAMILY\",\"role\":\"$ROLE\",\"family\":\"$BRIDGE_FAMILY\",\"model\":\"$START_MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$result\",\"outcome\":\"$result\"$signal_json,\"duration_s\":$duration,\"tokens_in\":${T_IN:-0},\"tokens_cached\":${T_CACHED:-0},\"tokens_out\":${T_OUT:-0},\"cost_usd\":${COST:-0},\"cost_source\":\"$source\",\"files_changed\":${CHANGED:-0}$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
     FINAL_WRITTEN=1
     ai_delegate_memory_record "$result"
   fi
-  delegate_cleanup_scratch || exit_code=1
+  if (( ! FINAL_WRITTEN && exit_code == 0 )); then exit_code=1; fi
   exit "$exit_code"
 }
-ai_delegate_stream_start() {
-  exec 7> >(ai_bridge_stream write "$TMP" events 9<&-)
-  OUT_WRITER_PID=$!
-  exec 8> >(ai_bridge_stream write "$TMP" stderr 7>&- 9<&-)
-  ERR_WRITER_PID=$!
-}
-ai_delegate_stream_wait() {
-  local rc=0
-  exec 7>&- 8>&-
-  wait "$OUT_WRITER_PID" || rc=1
-  OUT_WRITER_PID=""
-  wait "$ERR_WRITER_PID" || rc=1
-  ERR_WRITER_PID=""
-  return "$rc"
+ai_delegate_run() {
+  local family="$1"; shift
+  TRANSPORT_FAILED=0
+  # $! identifies the actual helper, including on the required Bash 3.2.
+  printf '%s\0' "$@" | perl "${BASH_SOURCE[0]%/*}/bridge-stream.pl" run "$family" "$TMP" &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || TRANSPORT_FAILED=1
+  CHILD_PID=""
+  STATUS="$(ai_bridge_stream status "$TMP")" || { TRANSPORT_FAILED=1; STATUS=1; }
+  (( TRANSPORT_FAILED == 0 )) || STATUS=1
 }
 ai_delegate_stream_facts() {
-  local facts
+  local facts values IFS=$'\n'
   facts="$(ai_bridge_stream facts "$TMP" | perl -MJSON::PP -e '
     my $raw="";
     while (1) {my $n=sysread(STDIN,my $b,65536); die "facts unavailable\n" unless defined $n; last unless $n;
@@ -405,10 +425,13 @@ ai_delegate_stream_facts() {
       print $k eq "cost_usd" ? "$n\n" : sprintf("%.0f\n",$n);
     }
   ')" || return 1
-  { IFS= read -r PARSE_OK; IFS= read -r AI_ERROR_FAILED; IFS= read -r IS_ERROR
-    IFS= read -r T_IN; IFS= read -r T_CACHED; IFS= read -r T_CWRITE; IFS= read -r T_OUT
-    IFS= read -r COST; IFS= read -r COST_UNKNOWN; IFS= read -r T_W5
-  } < <(printf '%s\n' "$facts")
+  # Each value was normalized and checked above; splitting cannot execute text.
+  # shellcheck disable=SC2206
+  values=($facts)
+  [[ ${#values[@]} == 10 ]] || return 1
+  PARSE_OK="${values[0]}"; AI_ERROR_FAILED="${values[1]}"; IS_ERROR="${values[2]}"
+  T_IN="${values[3]}"; T_CACHED="${values[4]}"; T_CWRITE="${values[5]}"; T_OUT="${values[6]}"
+  COST="${values[7]}"; COST_UNKNOWN="${values[8]}"; T_W5="${values[9]}"
   AI_ERROR_TEXT="$(ai_bridge_stream error "$TMP")" || return 1
 }
 
@@ -484,10 +507,10 @@ ai_delegate_memory_start() {
 # The receipt is a closed structural object. Only the separate private body may
 # contain task/result/options. Re-resolve policy on every transition, including 75.
 ai_delegate_memory_record() {
-  ai_delegate_memory_record_stdin "$1" "${3:-0}" < <(printf '%s' "${2:-}")
+  ai_delegate_memory_record_stdin "$1" "${3:-0}" argument "${2:-}"
 }
 ai_delegate_memory_record_stdin() {
-  local state="$1" reset="${2:-0}" metadata ref format="${FORMAT_JSON:-}" ended
+  local state="$1" reset="${2:-0}" input="${3:-stdin}" argument="${4:-}" metadata ref format="${FORMAT_JSON:-}" ended
   ended="$(date +%s)"; [[ "$state" != running ]] || ended=0
   metadata="$(printf '%s\0' "$DELEG_ID" "$ROLE" "$MODEL" "$EFFORT" "$SANDBOX" "$state" "$STARTED" "$ended" "$reset" "${CHANGED:-0}" "$format" "${LABEL_JSON:-}${TASK_REF_JSON:-}" \
     | perl -MJSON::PP -0777 -ne '
@@ -498,7 +521,21 @@ ai_delegate_memory_record_stdin() {
         status=>$status,outcome=>($status eq "ok" ? $extra->{outcome}//"ok" : $status eq "running" ? "unknown" : $status eq "paused" ? "waiting_for_reset" : $status),started_at=>0+$started,
         ended_at=>0+$ended,resume_at=>0+$resume,files_changed=>0+$changed,format=>$extra->{format}//"unknown",review=>$extra->{review}//"unknown",%$labels});
     ')"
-  if ref="$( { printf '%s\0' "$metadata" "$TASK"; cat; printf '\0%s\0' "${RESUME_DESCRIPTOR:-}"; } | _lm_backend save "$ROOT" "$$")"; then
+  if ref="$( { printf '%s\0' "$metadata" "$TASK"
+      if [[ "$input" == argument ]]; then printf '%s' "$argument"
+      elif [[ "$input" == framed ]]; then
+        perl -e '
+          use strict; use warnings; $SIG{PIPE}="IGNORE";
+          my $left=shift; die "invalid capture frame\n" unless $left=~/\A[0-9]{1,7}\z/ && $left<=1048577;
+          while ($left) {my $n=sysread(STDIN,my $b,$left>65536 ? 65536 : $left);
+            die "incomplete capture frame\n" unless $n; $left-=$n;
+            my $w=syswrite(STDOUT,$b); die "capture transport failed\n" unless defined($w) && $w==$n}
+          my $n=sysread(STDIN,my $end,1); die "invalid capture frame\n" unless defined($n) && !$n;
+          close STDOUT or die "capture transport close failed\n";
+        ' "$argument" || exit 1
+      else cat || exit 1; fi
+      printf '\0%s\0' "${RESUME_DESCRIPTOR:-}"
+    } | _lm_backend save "$ROOT" "$$")"; then
     MEMORY_RESULT_REF="$ref"
   else
     MEMORY_RESULT_REF=""
@@ -508,6 +545,26 @@ ai_delegate_memory_record_stdin() {
     t "original task required to resume" >&2; echo >&2
   fi
   return 0
+}
+
+# `finish` emits its bounded capture only after checked caller delivery and
+# scratch removal. The marker and exact byte count prevent an early EOF from
+# turning into an apparently complete private result.
+ai_delegate_memory_commit_stdin() {
+  local marker size
+  IFS= read -r -d '' marker && [[ "$marker" == ok ]] || return 1
+  IFS= read -r -d '' size && [[ "$size" =~ ^[0-9]{1,7}$ ]] && (( size <= 1048577 )) || return 1
+  ai_delegate_memory_record_stdin "$1" "${2:-0}" framed "$size"
+}
+ai_delegate_deliver() {
+  local member="$1" option="${2:-raw}" state="${3:-ok}" reset="${4:-0}" statuses
+  # FD 4 is the caller's real stdout (saved as FD 3 outside the pipeline); the
+  # pipe carries only the bounded ok/size/capture frame.
+  { ai_bridge_stream finish "$TMP" "$member" "$option" 4>&3 | ai_delegate_memory_commit_stdin "$state" "$reset" 3>&-
+    statuses=("${PIPESTATUS[@]}"); } 3>&1
+  (( statuses[0] == 0 && statuses[1] == 0 )) || return 1
+  exec 9>&-
+  SCRATCH_CLAIMED=0; TMP=""
 }
 
 # Called after delegation_start: one cross-provider handover, or a final paused event.
@@ -541,18 +598,18 @@ ai_delegate_provider_guard() {
   fi
   if (( can_switch )); then
     t "Provider %s unavailable (%s): %s handed to %s once." "$family" "$reason" "$ROLE" "$other" >&2; echo >&2
+    (( CHANGED > 0 )) || ai_bridge_stream write "$TMP" result </dev/null || return 1
+    ai_delegate_deliver none raw handed_over || return 1
     loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"$family\",\"family\":\"$family\",\"role\":\"$ROLE\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"handed_over\",\"outcome\":\"handed_over\",\"files_changed\":$CHANGED,\"duration_s\":$duration$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
     FINAL_WRITTEN=1
-    if (( CHANGED > 0 )); then ai_bridge_stream read "$TMP" result | ai_delegate_memory_record_stdin handed_over
-    else ai_delegate_memory_record handed_over; fi
     local fwd=()
     [[ -z "$O_EFFORT" ]] || fwd+=(--effort "$O_EFFORT")
     [[ "$SANDBOX" != "workspace-write" ]] || fwd+=(--write)
     [[ "$SANDBOX" != "read-only" ]] || fwd+=(--read-only)
     [[ -z "$O_WHY" ]] || fwd+=(--why "$O_WHY")
     [[ -z "$O_TASK_LABEL" ]] || fwd+=(--task-label "$O_TASK_LABEL")
-    # Replace the bridge after closing its event so the destination owns signal cleanup.
-    delegate_cleanup_scratch || exit 1
+    # Delivery/capture and cleanup completed before transfer; the destination
+    # receives its own attempt, lock and scratch directory.
     trap - EXIT INT TERM HUP QUIT ALRM USR1 USR2
     if [[ "$BRIDGE_ORIGINAL_TMPDIR_SET" == x ]]; then
       TMPDIR="$BRIDGE_ORIGINAL_TMPDIR"; export TMPDIR
@@ -567,10 +624,10 @@ ai_delegate_provider_guard() {
     (( other_reset >= resume )) || resume="$other_reset"
   fi
   id="$DELEG_ID"
+  (( CHANGED > 0 )) || ai_bridge_stream write "$TMP" result </dev/null || return 1
+  ai_delegate_deliver none raw paused "$resume" || return 1
   loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$id\",\"bridge\":\"$family\",\"family\":\"$family\",\"role\":\"$ROLE\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"paused\",\"outcome\":\"waiting_for_reset\",\"resume_at\":$resume,\"files_changed\":$CHANGED,\"duration_s\":$duration$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
   FINAL_WRITTEN=1
-  if (( CHANGED > 0 )); then ai_bridge_stream read "$TMP" result | ai_delegate_memory_record_stdin paused "$resume"
-  else ai_delegate_memory_record paused "" "$resume"; fi
   t "PAUSED: provider %s unavailable (%s); no provider has room. Expected reset/recheck: %s (epoch %s)." "$family" "$reason" "$(_ai_reset_label "$resume")" "$resume" >&2; echo >&2
   exit 75
 }

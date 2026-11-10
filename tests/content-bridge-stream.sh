@@ -47,6 +47,8 @@ for my $provider (qw(claude codex)) {
   my $boundary="$source\n$lifecycle";
   unlike($source,qr/<</,"$provider: no here-string or here-document");
   unlike($lifecycle,qr/<</,"$provider: shared lifecycle has no here-string or here-document");
+  unlike($source,qr/(?<![=\$])[<>]\(/,"$provider: no process substitution (Bash 3.2 cannot wait on it)");
+  unlike($lifecycle,qr/(?<![=\$])[<>]\(/,"$provider: shared lifecycle has no process substitution");
   like($boundary,qr/ulimit\s+-c\s+0/,"$provider: core dumps disabled");
   like($boundary,qr/export\s+-n\s+TMPDIR/,"$provider: inherited TMPDIR export removed");
   like($boundary,qr/trap\s+['"]{2}\s+(?:PIPE\s+XFSZ|XFSZ\s+PIPE)/,
@@ -57,6 +59,11 @@ for my $provider (qw(claude codex)) {
   unlike($source,qr/\bmktemp\b/,"$provider: no separate incidental spool allocator");
   unlike($source,qr/^\s*exec\s+(?:claude|["']?\$CODEX\b)/m,
          "$provider: trap owner does not exec a provider");
+}
+for my $file (qw(scripts/loomy-local-writer.sh scripts/lib/launch.sh)) {
+  open my $fh,'<',"$repo/$file" or die $!; my $src=do {local $/; <$fh>};
+  unlike($src,qr/<<</,"$file: no content here-string");
+  unlike($src,qr/(?<![=\$])[<>]\(/,"$file: no process substitution");
 }
 done_testing;
 PERL
@@ -92,20 +99,6 @@ printf '# Production parser and scratch unit fixtures\n'
 perl "$REPO/tests/fixtures/content-bridge-stream.pl" "$REPO" "$WORK/unit"
 [[ "$MODE" != --unit-only ]] || exit 0
 
-# The current candidate requires observable exit status for every lease/writer.
-# Bash 3.2 cannot wait for process-substitution PIDs; fail this release gate
-# explicitly, even when the parser tests above pass in a restricted venue.
-printf '# Required shell child-status gate\n'
-wait_status=0
-/bin/bash -c 'exec 9< <(printf "ready\n"); owned=$!; IFS= read -r ready <&9; exec 9<&-; wait "$owned"' \
-  >"$WORK/wait.out" 2>"$WORK/wait.err" || wait_status=$?
-if (( wait_status != 0 )); then
-  printf 'not ok required Bash cannot wait for the candidate lease/writer children (exit %s)\n' "$wait_status" >&2
-  cat "$WORK/wait.err" >&2
-  printf '# NOT INTEGRABLE: replace the lifecycle process transport after lead review\n' >&2
-  exit 1
-fi
-
 # No forged identity environment is accepted to make a restricted test venue
 # look native. A blocked identity probe must refuse before the trusted stub.
 cd "$WORK/project"
@@ -127,4 +120,6 @@ if (( status != 0 )); then
 fi
 printf '# Native bridge bytes, capture, usage, cleanup and RSS matrix\n'
 python3 "$REPO/tests/bench/content-scratch.py"
+printf '# Failure, signal, KILL, exit-75 and handover lifecycle matrix\n'
+python3 "$REPO/tests/bench/content-scratch.py" --lifecycle-only
 [[ ! -s "$LOOMY_TEST_GUARD_LOG" ]]

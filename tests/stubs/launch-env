@@ -21,33 +21,54 @@ case "${0##*/}" in
       shift; action="$1"; scratch="$2"; shift 2
       # This deliberately tests caller orchestration only, without asserting allocator safety.
       case "$action" in
-        lease)
+        create)
           scratch="$(mktemp -d "${TMPDIR:?}/local-fixture.XXXXXX")"
-          chmod 700 "$scratch"; (umask 077; : >"$scratch/output")
-          _fixture_finish() { trap - EXIT; rm -rf "$scratch"; }
-          trap _fixture_finish EXIT
-          trap '' PIPE
+          chmod 700 "$scratch"; (umask 077; : >"$scratch/lock")
           printf '%s\n' "$scratch"
-          while sleep 0.02; do printf '.\n' 2>/dev/null || break; done
           exit 0 ;;
+        claim) exec /usr/bin/perl -MFcntl=:flock -e 'open my $f,"<&=9" or die; flock($f,LOCK_EX) or die;'; ;;
+        run)
+          # run FAMILY DIR: the earlier positional decode left FAMILY in scratch.
+          scratch="${1:?}"
+          exec /usr/bin/perl -e '
+            use strict; use warnings; my $dir=shift; my @command;
+            { local $/="\0"; while (<STDIN>) {s/\0\z// or die; push @command,$_} }
+            my $pid=fork(); defined($pid) or die;
+            if (!$pid) {
+              open STDIN,"<","/dev/null" or die; open STDOUT,">","$dir/events" or die;
+              open STDERR,">","$dir/stderr" or die;
+              delete @ENV{qw(LOOMY_RESUME_DESCRIPTOR LOOMY_TASK_REF LOOMY_FAILOVER_FROM)};
+              exec @command or die;
+            }
+            waitpid($pid,0); my $rc=($? & 127) ? 128+($? & 127) : $? >> 8;
+            open my $s,">","$dir/run-status" or die; print $s $rc; close $s or die;
+            exit($ENV{STUB_LAUNCH_WRITE_FAIL} ? 1 : 0);
+          ' "$scratch" ;;
+        status) cat "$scratch/run-status"; exit 0 ;;
+        cleanup)
+          [[ "${STUB_LAUNCH_CLEANUP_FAIL:-}" != 1 ]] || exit 1
+          rm -rf "$scratch"; exit 0 ;;
         mkdir) mkdir -m 700 "$scratch/${1:?}"; exit 0 ;;
         write)
           if [[ "${STUB_LAUNCH_WRITE_FAIL:-}" == 1 ]]; then cat >/dev/null; exit 1; fi
           cat >"$scratch/${1:?}"; exit 0 ;;
-        size|read)
+        size|read|finish)
           [[ "${STUB_LAUNCH_MISSING_OUTPUT:-}" != 1 ]] || exit 1
           exec /usr/bin/perl -e '
-            use strict; use warnings; my ($action,$file,$mode)=@ARGV;
+            use strict; use warnings; use File::Path qw(remove_tree); my ($action,$file,$mode,$dir)=@ARGV;
             open my $f,"<",$file or die; binmode $f; my $end=-s $f;
             if (($mode//"") eq "trim-final-lfs") {
               while ($end>0) {my $n=$end>65536 ? 65536 : $end; seek($f,$end-$n,0) or die;
                 read($f,my $s,$n)==$n or die; $s=~s/\n+\z//; $end-=($n-length($s)); last if length($s)}
             }
             if ($action eq "size") {print $end; exit}
+            if ($action eq "finish") {open STDOUT,">&=4" or die; binmode STDOUT}
             seek($f,0,0) or die;
             while ($end>0) {my $n=read($f,my $s,$end>65536 ? 65536 : $end); defined($n)&&$n or die; print $s or die; $end-=$n}
+            print "\n" if $action eq "finish";
             close STDOUT or die;
-          ' "$action" "$scratch/${1:?}" "${2:-}" ;;
+            if ($action eq "finish") {die if $ENV{STUB_LAUNCH_CLEANUP_FAIL}; close $f or die; remove_tree($dir)}
+          ' "$action" "$scratch/${1:?}" "${2:-}" "$scratch" ;;
       esac
       echo 'unsupported scratch orchestration fixture' >&2; exit 96
     fi

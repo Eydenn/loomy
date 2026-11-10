@@ -2,12 +2,27 @@
 # Private results/receipts: fixture grants only, isolated accounts, no real CLI.
 # shellcheck disable=SC2016,SC1112  # child programs and literal French apostrophes
 set -uo pipefail
+TEST_RESTRICTED=0
+[[ "${1:-}" != --restricted ]] || TEST_RESTRICTED=1
 umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d /tmp/loomy-content-memory.XXXXXX)"
 # shellcheck source=lib/guard.sh
 source "$HERE/lib/guard.sh"
+if (( TEST_RESTRICTED )); then
+  test_guard_gate() { [[ ! -s "$LOOMY_TEST_GUARD_LOG" ]]; }
+  test_guard_exit() {
+    local status="$1"
+    (( BASH_SUBSHELL == 0 )) || return 0
+    trap - EXIT
+    [[ ! -s "$LOOMY_TEST_GUARD_LOG" ]] || status=1
+    rm -rf "$WORK"
+    printf 'NOT VERIFIED: full bridge suite and shared process/tmux census (restricted venue).\n' >&2
+    (( status != 0 )) || status=77
+    exit "$status"
+  }
+fi
 # shellcheck source=lib/content-grant.sh
 source "$HERE/lib/content-grant.sh"
 for v in $(env | sed -nE 's/^((LOOMY|AI|DELEGATE|STUB)_[A-Z0-9_]*|CLAUDE_PROJECT_DIR|CODEX_HOME)=.*/\1/p'); do
@@ -78,6 +93,13 @@ p=Path(sys.argv[1])/'.loomy/memory'
 for f in [p,*p.rglob('*')]: assert stat.S_IMODE(f.stat().st_mode)==(0o700 if f.is_dir() else 0o600), f
 PY
 check 'on digest and show resolve private body with stable ID and effort' bash -c 'source "$1/scripts/lib/memory.sh"; d=$(loomy_memory_digest "$2"); s=$(loomy_memory_show "$2"); [[ "$d" == *"first: private summary · next: private next"* && "$s" == *"private task"* && "$s" == *"private summary"* && "$s" == *"unknown"* ]]' _ "$REPO" "$P"
+for framing in missing-delimiter extra-field embedded-nul; do
+  check "save rejects $framing before writing a receipt" bash -c '
+    source "$1/scripts/lib/memory.sh"
+    if python3 -c '\''import json,sys; r=json.load(open(sys.argv[1])); r["id"]=r["attempt_id"]="invalid-framing"; fields=[json.dumps(r),"task","result",""]; mode=sys.argv[2]; fields[2]="result\0hidden" if mode=="embedded-nul" else fields[2]; fields += ["extra"] if mode=="extra-field" else []; raw="\0".join(fields)+( "" if mode=="missing-delimiter" else "\0"); sys.stdout.buffer.write(raw.encode())'\'' "$2/.loomy/memory/receipts-v1/first.json" "$3" | _lm_backend save "$2"; then exit 1; fi
+    [[ ! -e "$2/.loomy/memory/receipts-v1/invalid-framing.json" && ! -e "$2/.loomy/memory/private-results-v1/invalid-framing.json" ]]
+  ' _ "$REPO" "$P" "$framing"
+done
 policy private_results=off
 save declined
 check 'turning off preserves prior authorized results and stops capture' python3 - "$P" <<'PY'
@@ -205,6 +227,11 @@ check '1 MiB overflow drains input and retains final receipt, never a truncated 
 project unicode; policy
 save unicode ok 'Tâche 日本語' $'SUMMARY: Résultat 日本語 👩🏽‍💻\nNEXT: vérifier' >"$OUT" 2>&1
 check 'private UTF-8 text survives display with Cf stripped' bash -c 'source "$1/scripts/lib/memory.sh"; [[ "$(loomy_memory_digest "$2")" == *"Résultat 日本語 👩🏽💻"* && "$(loomy_memory_show "$2")" == *"Tâche 日本語"* ]]' _ "$REPO" "$P"
+if (( TEST_RESTRICTED )); then
+  printf '\nContent memory backend assertions: %s passed, %s failed; full bridge suite not run.\n' "$PASS" "$FAIL"
+  (( FAIL == 0 )) || exit 1
+  exit 77
+fi
 project bridge; policy
 export STUB_LOG="$WORK/calls"
 (cd "$P" && bash "$REPO/scripts/loomy-delegate-codex.sh" reviewer --task-label 'Review receipts' --model gpt-6.1-sol --effort high --read-only --why 'exact options' 'original live task') >"$OUT" 2>&1

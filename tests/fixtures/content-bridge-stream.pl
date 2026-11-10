@@ -23,6 +23,13 @@ sub produce {
     my ($family,$size,$scenario,$outfile)=@_; $scenario//='success';
     die "invalid producer size\n" unless defined($size) && $size =~ /\A[0-9]+\z/ && $size<=134217728;
     local $SIG{PIPE}='IGNORE';
+    if ($scenario eq 'stderr-large') { repeat_bytes(\*STDERR,200000,0); return 1 }
+    if ($scenario eq 'quota') {
+        emit(\*STDOUT,$family eq 'claude'
+            ? "{\"type\":\"result\",\"is_error\":true,\"result\":\"workspace_member_credits_depleted\"}\n"
+            : "{\"type\":\"turn.failed\",\"error\":{\"message\":\"workspace_member_credits_depleted\"}}\n");
+        return 75;
+    }
     if ($family eq 'codex') {
         die "missing producer outfile\n" unless defined $outfile;
         sysopen my $last,$outfile,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600 or die "producer output open failed\n";
@@ -82,6 +89,28 @@ sub parse_bench {
 }
 if (($ARGV[0]//'') eq '--produce') { shift @ARGV; my $rc=produce(@ARGV); close STDOUT or exit 1; exit $rc }
 if (($ARGV[0]//'') eq '--parse-bench') { shift @ARGV; parse_bench(@ARGV); exit 0 }
+if (($ARGV[0]//'') eq '--identity-cli') {
+    shift @ARGV;
+    my $script=shift @ARGV;
+    # Only this private test launcher replaces native identity functions. Other
+    # Perl calls use the actual interpreter and no production flag is added.
+    if (!defined($script) || $script ne "$REPO/scripts/lib/bridge-stream.pl") {
+        exec '/usr/bin/perl', (defined($script) ? ($script,@ARGV) : @ARGV);
+        die "real Perl exec failed\n";
+    }
+    no warnings 'redefine';
+    local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
+    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "fixture:$p" : undef };
+    my $cleanup=\&Loomy::BridgeStream::_cleanup;
+    local *Loomy::BridgeStream::_cleanup=sub {
+        die "synthetic cleanup failure\n" if ($ENV{LOOMY_FIXTURE_FAULT}//'') eq 'cleanup';
+        return $cleanup->(@_);
+    };
+    local $SIG{PIPE}='IGNORE'; local $SIG{XFSZ}='IGNORE';
+    my $rc=eval {Loomy::BridgeStream::_cli()};
+    if ($@) { print STDERR "Synthetic execution stream failed safely.\n"; exit 1 }
+    exit($rc//1);
+}
 
 my ($repo,$work)=@ARGV; die "usage: fixture REPO WORK\n" unless defined $work;
 $repo=abs_path($repo)//die "missing repo\n"; die "wrong repo\n" unless $repo eq $REPO;
@@ -133,15 +162,17 @@ my $base="$work/private-base"; my $project="$work/project"; mkdir($base,0700) or
     local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
     local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return kill(0,$p) ? "linux:$p" : undef };
     local $ENV{TMPDIR}=$base;
-    pipe(my $read,my $write) or die $!; my $sponsor=$$; my $lease=fork(); die $! unless defined $lease;
-    if (!$lease) { close $read; open STDOUT,'>&',$write or exit 1; close $write; my $rc=eval {Loomy::BridgeStream::lease($project,$sponsor)}; exit($@ ? 1 : $rc) }
-    close $write; my $dir=<$read>; die 'lease failed' unless defined $dir; chomp $dir;
+    my $sponsor=$$; pipe(my $read,my $write) or die $!; my $maker=fork(); die $! unless defined $maker;
+    if (!$maker) { close $read; open STDOUT,'>&',$write or exit 1; close $write; my $rc=eval {Loomy::BridgeStream::create($project,$sponsor)}; exit($@ ? 1 : $rc) }
+    close $write; my $dir=<$read>; die 'create failed' unless defined $dir; chomp $dir; close($read); waitpid($maker,0);
+    # The sponsor (this process) takes the lifetime lock exactly like the shell's FD 9.
+    sysopen my $own,"$dir/lock",O_RDWR|O_NOFOLLOW or die $!; flock($own,LOCK_EX|LOCK_NB) or die 'claim failed';
     my $ctx=Loomy::BridgeStream::_metadata($dir,1);
-    check((-d $dir) && ($ctx->{meta}{pid}==$lease),'lease metadata and lifetime lock');
+    check((-d $dir) && ($ctx->{meta}{pid}==$sponsor),'lease metadata and lifetime lock');
     my $h=Loomy::BridgeStream::_open_member($ctx,'events',1); emit($h,'synthetic-canary'); Loomy::BridgeStream::_finish_member($ctx,'events',$h);
     $h=Loomy::BridgeStream::_open_member($ctx,'events',0); check(contents($h) eq 'synthetic-canary','checked owned writer and reader'); Loomy::BridgeStream::_finish_member($ctx,'events',$h);
     check(((stat("$dir/events"))[2]&07777)==0600,'private scratch file mode');
-    close($ctx->{lock}); close($read); waitpid($lease,0); check($?==0 && !-e $dir,'closing lease after workers reaped removes all scratch');
+    Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); check(!-e $dir,'cleanup after workers reaped removes all scratch');
     local $ENV{TMPDIR}=$project; my $unsafe=eval {Loomy::BridgeStream::_base($project);1}; check(!$unsafe,'in-project inherited TMPDIR refuses without fallback');
 }
 print "PASS $count bridge-stream parser and localized lifecycle checks\n";

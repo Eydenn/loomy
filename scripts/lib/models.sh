@@ -837,20 +837,40 @@ ai_delegate_error() {
 
 # ai_model_probe <claude|codex> <model>: one tiny real call ("OK"), without tools; true when the model answers.
 ai_model_probe() {
-  local tmpf rc=0
+  local rc=0
   AI_PROBE_STATUS=0
   AI_PROBE_OUTPUT=""
   if [[ "$1" == "claude" ]]; then
     AI_PROBE_OUTPUT="$(cd "${TMPDIR:-/tmp}" && _ai_probe_run claude -p "Reply exactly: OK" --output-format json --max-turns 1 --model "$2" --effort low --tools "" --strict-mcp-config 2>&1 </dev/null)" || rc=$?
     AI_PROBE_STATUS=$rc
-    (( rc == 0 )) && grep -q '"is_error":false' <<<"$AI_PROBE_OUTPUT"
+    (( rc == 0 )) || return 1
   else
-    tmpf="$(mktemp)"
-    AI_PROBE_OUTPUT="$(_ai_probe_run codex exec -m "$2" -c model_reasoning_effort=low -s read-only --skip-git-repo-check --ephemeral -o "$tmpf" "Reply exactly: OK" </dev/null 2>&1)" || rc=$?
+    AI_PROBE_OUTPUT="$(_ai_probe_run codex exec --json -m "$2" -c model_reasoning_effort=low -s read-only --skip-git-repo-check --ephemeral "Reply exactly: OK" </dev/null 2>&1)" || rc=$?
     AI_PROBE_STATUS=$rc
-    if (( rc == 0 )) && grep -q OK "$tmpf"; then rc=0; else rc=1; fi
-    rm -f "$tmpf"; return "$rc"
+    (( rc == 0 )) || return 1
   fi
+  # The launcher retains at most 64 KiB. Incomplete or oversized framing fails
+  # closed rather than trusting an incidental OK in progress/error text.
+  printf '%s' "$AI_PROBE_OUTPUT" | perl -MJSON::PP -e '
+    my $family=shift; my ($answer,$completed,$failed)=(0,0,0);
+    while (<STDIN>) {
+      my $e=eval {decode_json($_)}; next unless ref($e) eq "HASH";
+      if ($family eq "claude") {
+        next unless ($e->{type}//"") eq "result";
+        $failed=1 if $e->{is_error};
+        $answer=1 if !$e->{is_error} && defined($e->{result}) && !ref($e->{result}) && $e->{result}=~/\A\s*OK\s*\z/;
+        $completed=1;
+      } else {
+        my $type=$e->{type}//"";
+        $failed=1 if $type eq "turn.failed";
+        $completed=1 if $type eq "turn.completed";
+        my $item=$e->{item};
+        $answer=1 if $type eq "item.completed" && ref($item) eq "HASH"
+          && ($item->{type}//"") eq "agent_message" && defined($item->{text}) && !ref($item->{text}) && $item->{text}=~/\A\s*OK\s*\z/;
+      }
+    }
+    exit($answer && $completed && !$failed ? 0 : 1);
+  ' "$1"
 }
 # Re-probe rejected models on session start / doctor, including entries expired at library load.
 ai_models_reprobe() {

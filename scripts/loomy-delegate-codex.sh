@@ -114,26 +114,20 @@ if [[ "$SANDBOX" == workspace-write ]] && git -C "$ROOT" rev-parse --is-inside-w
 fi
 loomy_cli_check codex "$ROLE" "$MODEL" || exit $?
 run_codex() {
-  unset LOOMY_RESUME_DESCRIPTOR LOOMY_FAILOVER_FROM LOOMY_TASK_REF
-  loomy_cli_bridge_exec codex "$ROLE" "$1" -- exec -m "$1" -c "model_reasoning_effort=$EFFORT" -s "$SANDBOX" -C "$ROOT" \
-    --skip-git-repo-check --ephemeral --json -o "$TMP/last" "$PROMPT" </dev/null
+  ai_delegate_run codex "$LOOMY_CLI_BIN" exec -m "$1" -c "model_reasoning_effort=$EFFORT" -s "$SANDBOX" -C "$ROOT" \
+    --skip-git-repo-check --ephemeral --json -o "$TMP/last" "$PROMPT"
 }
 # Preserve the existing provider-file protocol inside the owned scratch only.
 ai_bridge_stream write "$TMP" last </dev/null
-ai_delegate_stream_start
-set +e
-run_codex "$MODEL" >&7 2>&8 7>&- 8>&- 9<&- &
-CHILD_PID=$!
-exec 7>&- 8>&-
-wait "$CHILD_PID"; STATUS=$?
-CHILD_PID=""
-TRANSPORT_FAILED=0
-ai_delegate_stream_wait || TRANSPORT_FAILED=1
-(( TRANSPORT_FAILED == 0 )) || STATUS=1
+unset LOOMY_BRIDGE_LINK_FILE
+if ai_journal_enabled "$ROOT" && ai_journal_prepare "$ROOT"; then
+  LOOMY_BRIDGE_LINK_FILE="$(ai_journal_file "$ROOT")"; export LOOMY_BRIDGE_LINK_FILE
+fi
+run_codex "$MODEL"
 PARSE_STATUS=0
 ai_bridge_stream parse codex "$TMP" "$STATUS" || PARSE_STATUS=$?
 ai_delegate_stream_facts || { TRANSPORT_FAILED=1; PARSE_STATUS=1; }
-set -e
+ERROR_CLASS=other
 # Storage/framing failures are never provider refusals and never trigger a paid retry.
 if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
   (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
@@ -141,34 +135,27 @@ if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
 elif [[ "$AI_ERROR_FAILED" == 1 ]]; then
   (( STATUS != 0 )) || STATUS=1
   ERROR_CLASS="$(printf '%s' "$AI_ERROR_TEXT" | ai_model_error_class_stdin)"
-  case "$ERROR_CLASS" in
-    saturated) ai_provider_refusal codex "$AI_ERROR_TEXT"; ai_delegate_provider_guard codex saturated ;;
-    model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard codex model ;;
-  esac
 fi
 DURATION=$(( $(date +%s) - STARTED ))
 T_IN="${T_IN:-0}"; T_CACHED="${T_CACHED:-0}"; T_OUT="${T_OUT:-0}"
 COST="$(ai_cost_estimate "$MODEL" "$(( T_IN - T_CACHED ))" "$T_CACHED" "$T_OUT")"
+case "$ERROR_CLASS" in
+  saturated) ai_provider_refusal codex "$AI_ERROR_TEXT"; ai_delegate_provider_guard codex saturated ;;
+  model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard codex model ;;
+esac
 ai_delegate_changed_files
 RESULT="ok"; [[ $STATUS -eq 0 ]] || RESULT="error"
 FORMAT_JSON=""
 if [[ "$DFORMAT" == structured && "$RESULT" == ok ]]; then
   FORMAT_JSON="$(ai_bridge_stream read "$TMP" result | ai_result_json_stdin "$ROLE")"
 fi
-loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"codex\",\"role\":\"$ROLE\",\"family\":\"codex\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$T_IN,\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":${COST:-0},\"cost_source\":\"estimate\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-FINAL_WRITTEN=1
-# Private capture has its own bounded stdin protocol and independent policy check.
-if (( PARSE_STATUS == 0 )); then ai_bridge_stream read "$TMP" result | ai_delegate_memory_record_stdin "$RESULT"
-else ai_delegate_memory_record "$RESULT"; fi
-
 if [[ $STATUS -ne 0 ]]; then
   t "loomy-delegate-codex: codex exec failed (code %s). Last log lines:" "$STATUS" >&2; echo >&2
-  ai_bridge_stream read "$TMP" events | tail -20 >&2
-  ai_bridge_stream read "$TMP" stderr | tail -20 >&2
-  exit "$STATUS"
+  # The parser keeps a separate 64 KiB diagnostic window, including stderr.
+  # `tail -20` could allocate an arbitrary single-line provider frame.
+  [[ -z "$AI_ERROR_TEXT" ]] || printf '%s\n' "$AI_ERROR_TEXT" >&2
+  (( PARSE_STATUS == 0 )) || ai_bridge_stream write "$TMP" result </dev/null
 fi
-ai_bridge_stream read "$TMP" result
-printf '\n'
 if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 ]]; then
   if [[ "$CHANGED" != 0 ]]; then
     t "loomy-delegate-codex: the working tree changed — review with 'git diff' before accepting:" >&2; echo >&2
@@ -176,3 +163,9 @@ if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 ]]; then
   else t "loomy-delegate-codex: no file modified." >&2; echo >&2; fi
 fi
 t "loomy-delegate-codex: %ss · input tokens %s (%s cached), output %s · estimated cost \$%s" "$DURATION" "$T_IN" "$T_CACHED" "$T_OUT" "${COST:-?}" >&2; echo >&2
+# No success receipt or terminal event exists until delivery and cleanup pass.
+if [[ "$RESULT" == ok ]]; then ai_delegate_deliver result raw || exit 1
+else ai_delegate_deliver none raw error || exit 1; fi
+loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"codex\",\"role\":\"$ROLE\",\"family\":\"codex\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$T_IN,\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":${COST:-0},\"cost_source\":\"estimate\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
+FINAL_WRITTEN=1
+exit "$STATUS"

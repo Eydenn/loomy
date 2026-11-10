@@ -1,259 +1,516 @@
 #!/usr/bin/env python3
-"""Bounded synthetic R2-T2 measurements; never invokes a real provider.
+"""Hermetic bridge lifecycle/RSS checks, without real provider calls.
 
-The default mode checks the public bridges in a native venue able to verify
-process birth and boot identity. --parser-only measures the production parser
-through its module fixture without weakening the production lease checks.
+--synthetic-identity uses a private Perl launcher with module-local identity
+functions. Its bridge coverage is synthetic and never native acceptance.
+Each RSS sample runs in a fresh worker and uses a child high-water mark.
 """
-
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
-
+import time
 
 REPO = Path(__file__).resolve().parents[2]
+FIXTURE = REPO / 'tests/fixtures/content-bridge-stream.pl'
 CHUNK = 65536
 CAPTURE_LIMIT = 1048576
 RSS_GROWTH_LIMIT = 32 * 1048576
+DIAGNOSTIC_LIMIT = 2 * CHUNK + 16384
+TASK_CANARY = 'R2_PRIVATE_TASK_CANARY_90c8b714'
+RESULT_CANARY = 'R2_PRIVATE_RESULT_CANARY_235ee714'
+ERROR_CANARY = 'R2_PRIVATE_ERROR_CANARY_072fc9ad'
 
 
-def rss_bytes():
-    value = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    return int(value if sys.platform == "darwin" else value * 1024)
+def rss_bytes(usage):
+    return int(usage.ru_maxrss if sys.platform == 'darwin' else usage.ru_maxrss * 1024)
 
 
 def expected_result(size, newline=False):
     digest = hashlib.sha256()
-    block = b"x" * CHUNK
-    remaining = size
-    while remaining:
-        count = min(remaining, CHUNK)
-        digest.update(block[:count])
-        remaining -= count
+    while size:
+        count = min(size, CHUNK)
+        digest.update(b'x' * count)
+        size -= count
     if newline:
-        digest.update(b"\n")
+        digest.update(b'\n')
     return digest.hexdigest()
 
 
-def isolated_env(work):
+def isolated_env(work, synthetic=False):
     env = {
-        "PATH": f"{REPO}/tests/stubs:/usr/bin:/bin:/usr/sbin:/sbin",
-        "HOME": str(work / "home"),
-        "XDG_CONFIG_HOME": str(work / "config"),
-        "XDG_STATE_HOME": str(work / "state"),
-        "XDG_CACHE_HOME": str(work / "cache"),
-        "XDG_RUNTIME_DIR": str(work / "runtime"),
-        "TMPDIR": str(work / "scratch-base"),
-        "CODEX_HOME": str(work / "codex"),
-        "CLAUDE_CONFIG_DIR": str(work / "claude"),
-        "LOOMY_HOME": str(REPO),
-        "LOOMY_CODEX_BIN": str(REPO / "tests/stubs/codex"),
-        "LOOMY_TEST_GUARD": "1",
-        "LOOMY_TEST_STUBS": str(REPO / "tests/stubs"),
-        "LOOMY_LANG": "en",
-        "LOOMY_UI_LANG": "en",
-        "LOOMY_CATALOG_CHECK": "0",
-        "LOOMY_NO_AUTOUPDATE": "1",
-        "LOOMY_NO_REPAIR": "1",
-        "LOOMY_START_WATCH": "0",
-        "NO_COLOR": "1",
-        "LC_ALL": "C",
-        "TZ": "UTC",
+        'PATH': f'{REPO}/tests/stubs:/usr/bin:/bin:/usr/sbin:/sbin',
+        'HOME': str(work / 'home'), 'XDG_CONFIG_HOME': str(work / 'config'),
+        'XDG_STATE_HOME': str(work / 'state'), 'XDG_CACHE_HOME': str(work / 'cache'),
+        'XDG_RUNTIME_DIR': str(work / 'runtime'), 'TMPDIR': str(work / 'scratch-base'),
+        'CODEX_HOME': str(work / 'codex'), 'CLAUDE_CONFIG_DIR': str(work / 'claude'),
+        'LOOMY_HOME': str(REPO), 'LOOMY_CODEX_BIN': str(REPO / 'tests/stubs/codex'),
+        'LOOMY_TEST_GUARD': '1', 'LOOMY_TEST_STUBS': str(REPO / 'tests/stubs'),
+        'LOOMY_TEST_GUARD_LOG': str(work / 'guard.log'), 'LOOMY_LANG': 'en',
+        'LOOMY_UI_LANG': 'en', 'LOOMY_CATALOG_CHECK': '0', 'LOOMY_NO_AUTOUPDATE': '1',
+        'LOOMY_NO_REPAIR': '1', 'LOOMY_START_WATCH': '0', 'LOOMY_BRIDGE_OK': '1',
+        'STUB_LOG': str(work / 'provider-calls'), 'STUB_START_FILE': str(work / 'provider-starts'),
+        'STUB_PID_FILE': str(work / 'provider.pid'), 'NO_COLOR': '1', 'LC_ALL': 'C', 'TZ': 'UTC',
     }
-    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
-                "XDG_RUNTIME_DIR", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+    # All components use current wall time; no historical native/fixture clock
+    # leaks into grants, provider resets or bridge journal events.
+    for key in ('HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+                'XDG_RUNTIME_DIR', 'TMPDIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'):
         Path(env[key]).mkdir(mode=0o700, parents=True)
-    (work / "config/loomy").mkdir(mode=0o700)
-    (work / "config/loomy/config").write_text("plan_claude=pro\nplan_codex=business\n")
-    return env
+    (work / 'config/loomy').mkdir(mode=0o700)
+    (work / 'config/loomy/config').write_text('plan_claude=pro\nplan_codex=business\n')
+    root = work / 'project'
+    (root / '.loomy').mkdir(mode=0o700, parents=True)
+    (root / '.loomy/brief.md').write_text('---\nai_mode: SOLO\nai_lead: codex\nbudget: equilibre\n---\n')
+    env['LOOMY_PROJECT_ROOT'] = str(root)
+    if synthetic:
+        launcher = work / 'synthetic-bin'
+        launcher.mkdir(mode=0o700)
+        perl = launcher / 'perl'
+        perl.write_text("#!/bin/sh\nexec /usr/bin/perl '" + str(FIXTURE) + "' --identity-cli \"$@\"\n")
+        perl.chmod(0o700)
+        env['PATH'] = str(launcher) + ':' + env['PATH']
+    return env, root
 
 
 def fixture_grant(root, env):
-    # The existing test grant uses the real transaction with localized human
-    # input doubles; production origin/TTY requirements remain unchanged.
     program = r'''
-require shift;
-my $root=shift;
+require shift; my $root=shift;
 no warnings "redefine";
 local *Loomy::ContentPolicy::human_tty=sub {1};
 local *Loomy::ContentPolicy::_answer=sub {return 1};
+local *Loomy::ContentPolicy::_message=sub {return "fixture"};
 Loomy::ContentPolicy::first_use($root);
 die "fixture grant failed" unless
-  Loomy::ContentPolicy::policy_snapshot($root)->{private_results} eq "on";
-'''
-    subprocess.run(["/usr/bin/perl", "-e", program,
-                    str(REPO / "scripts/lib/content-policy.pl"), str(root)],
-                   env=env, check=True, stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
++  Loomy::ContentPolicy::policy_snapshot($root)->{private_results} eq "on";
+'''.replace('\n+', '\n')
+    subprocess.run(['/usr/bin/perl', '-e', program, str(REPO / 'scripts/lib/content-policy.pl'), str(root)],
+                   env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20)
 
 
-def stream_command(command, env, cwd):
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def provider_pids(env):
+    path = Path(env['STUB_START_FILE'])
+    return [int(line.split()[-1]) for line in path.read_text().splitlines() if line.strip()] if path.exists() else []
+
+
+def stop_owned(process, env):
+    # Only this Popen and PIDs recorded by its trusted provider stubs are used.
+    # No shared process/session census or broad cleanup is permitted.
+    for pid in provider_pids(env) + [process.pid]:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pid, sig)
+            except ProcessLookupError:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+
+
+def stream_command(command, env, cwd, action=None, broken_output=False, slow_output=False, timeout=90):
     process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
-    tail = bytearray()
-    timed_out = []
+    totals = {'caller_bytes': 0, 'stderr_bytes': 0}
+    tail, digest, expired = bytearray(), hashlib.sha256(), []
 
-    def stop_owned_group():
-        timed_out.append(True)
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
+    def read_output():
+        while True:
+            chunk = process.stdout.read(CHUNK)
+            if not chunk:
+                return
+            totals['caller_bytes'] += len(chunk)
+            digest.update(chunk)
+            if slow_output:
+                time.sleep(.002)
 
-    timeout = threading.Timer(120, stop_owned_group)
-    timeout.start()
-
-    def stderr_reader():
+    def read_error():
         while True:
             chunk = process.stderr.read(CHUNK)
             if not chunk:
-                break
+                return
+            totals['stderr_bytes'] += len(chunk)
             tail.extend(chunk)
             del tail[:-CHUNK]
 
-    reader = threading.Thread(target=stderr_reader)
-    reader.start()
-    digest = hashlib.sha256()
-    total = 0
-    while True:
-        chunk = process.stdout.read(CHUNK)
-        if not chunk:
-            break
-        total += len(chunk)
-        digest.update(chunk)
-    status = process.wait()
-    timeout.cancel()
-    reader.join()
-    process.stdout.close()
-    process.stderr.close()
-    if timed_out:
-        status = 124
-    return status, total, digest.hexdigest(), tail.decode("utf-8", "replace")
+    def expire():
+        expired.append(True)
+        stop_owned(process, env)
+
+    readers = [threading.Thread(target=read_error)]
+    if broken_output:
+        process.stdout.close()
+    else:
+        readers.append(threading.Thread(target=read_output))
+    for reader in readers:
+        reader.start()
+    timer = threading.Timer(timeout, expire)
+    timer.start()
+    action_result = None
+    try:
+        if action:
+            action_result = action(process, env, cwd)
+        while True:
+            try:
+                _, status, usage = os.wait4(process.pid, 0)
+                break
+            except InterruptedError:
+                continue
+        process.returncode = os.waitstatus_to_exitcode(status)
+    except BaseException:
+        stop_owned(process, env)
+        process.wait(timeout=10)
+        raise
+    finally:
+        timer.cancel()
+        for reader in readers:
+            reader.join(timeout=10)
+        if any(reader.is_alive() for reader in readers):
+            stop_owned(process, env)
+            raise AssertionError('owned output pipes remained open after bridge exit')
+        if not broken_output:
+            process.stdout.close()
+        process.stderr.close()
+    assert not expired, 'owned bridge timed out'
+    return dict(totals, exit=process.returncode, caller_sha256=digest.hexdigest(),
+                stderr_tail=tail.decode('utf-8', 'replace'), rss_bytes=rss_bytes(usage), action=action_result)
 
 
-def sample(provider, size, capture, parser_only):
-    with tempfile.TemporaryDirectory(prefix="loomy-r2-bench-", dir="/tmp") as name:
+def events(root):
+    path = root / '.loomy/logs/events.jsonl'
+    return [json.loads(line) for line in path.read_bytes().splitlines()] if path.exists() else []
+
+
+def lifecycle_facts(root):
+    rows = events(root)
+    starts = [row for row in rows if row.get('type') == 'delegation_start']
+    ends = [row for row in rows if row.get('type') == 'delegation']
+    by_id = {row['id']: row for row in starts}
+    assert len(by_id) == len(starts), 'duplicate start identity'
+    assert len({row['id'] for row in ends}) == len(ends), 'duplicate terminal identity'
+    for row in ends:
+        assert row['id'] in by_id, 'terminal without start'
+        for key in ('id', 'role', 'family', 'model', 'effort', 'requested', 'requested_model', 'off_routing', 'sandbox'):
+            assert row.get(key) == by_id[row['id']].get(key), f'terminal {key} drift'
+    assert not [row for row in rows if row.get('type') == 'usage'], 'duplicate bridge accounting row'
+    for path in (root / '.loomy').rglob('*'):
+        if path.is_file() and 'private-results-v1' not in path.parts:
+            for canary in (TASK_CANARY, RESULT_CANARY, ERROR_CANARY):
+                assert canary.encode() not in path.read_bytes(), f'content in structural {path.name}'
+    return starts, ends
+
+
+def scratch_removed(env):
+    return not any(Path(env['TMPDIR']).iterdir())
+
+
+def bridge_command(provider):
+    return ['/bin/bash', str(REPO / f'scripts/loomy-delegate-{provider}.sh'),
+            'reviewer', '--effort', 'low', TASK_CANARY]
+
+
+def assert_complete(root, env, result, successful=True):
+    starts, ends = lifecycle_facts(root)
+    assert len(starts) == len(ends) == 1, 'expected one start and one terminal'
+    assert len(provider_pids(env)) == 1, 'provider retried or not launched'
+    assert (result['exit'] == 0) == successful, result['stderr_tail'][-1600:]
+    assert (ends[0]['status'] == 'ok') == successful, 'terminal success disagrees with delivery/cleanup'
+    assert scratch_removed(env), 'owned scratch remains'
+    guard = Path(env['LOOMY_TEST_GUARD_LOG'])
+    assert not guard.exists() or not guard.stat().st_size, 'trusted provider guard rejected call'
+    return ends[0]
+
+
+def sample(provider, size, capture, parser_only=False, synthetic=False):
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-bench-', dir='/tmp') as name:
         work = Path(name).resolve()
-        env = isolated_env(work)
+        env, root = isolated_env(work, synthetic)
+        mode = 'parser' if parser_only else 'synthetic-bridge' if synthetic else 'native-bridge-stub'
         if parser_only:
-            command = ["/usr/bin/perl", str(REPO / "tests/fixtures/content-bridge-stream.pl"),
-                       "--parse-bench", provider, str(size), "1" if capture == "on" else "0"]
-            completed = subprocess.run(command, env=env, cwd=work, capture_output=True,
-                                       timeout=300)
-            if completed.returncode:
-                return {"status": "failed", "exit": completed.returncode,
-                        "reason": completed.stderr[-CHUNK:].decode("utf-8", "replace")}
-            facts = json.loads(completed.stdout)
+            done = subprocess.run(['/usr/bin/perl', str(FIXTURE), '--parse-bench', provider,
+                                   str(size), '1' if capture == 'on' else '0'],
+                                  env=env, cwd=work, capture_output=True, timeout=180)
+            assert done.returncode == 0, done.stderr[-1600:].decode('utf-8', 'replace')
+            facts = json.loads(done.stdout)
             facts.update(provider=provider, size=size, capture=capture,
-                         rss_bytes=rss_bytes(), mode="parser")
-            facts["passed"] = (
-                facts.get("status") == 0
-                and facts.get("result_bytes") == size
-                and facts.get("result_sha256") == expected_result(size)
-                and facts.get("max_read_bytes", CHUNK + 1) <= CHUNK
-                and facts.get("error_window_bytes", CHUNK + 1) <= CHUNK
-                and facts.get("capture_bytes", CAPTURE_LIMIT + 2) <= CAPTURE_LIMIT + 1
-            )
+                         rss_bytes=rss_bytes(resource.getrusage(resource.RUSAGE_CHILDREN)), mode=mode)
+            assert facts['status'] == 0 and facts['result_bytes'] == size
+            assert facts['result_sha256'] == expected_result(size)
+            assert facts['max_read_bytes'] <= CHUNK and facts['error_window_bytes'] <= CHUNK
+            assert facts['capture_bytes'] <= CAPTURE_LIMIT + 1
+            assert facts['capture_available'] == int(capture == 'on' and size <= CAPTURE_LIMIT)
+            facts['passed'] = True
             return facts
-        root = work / "project"
-        (root / ".loomy").mkdir(mode=0o700, parents=True)
-        if capture == "on":
+        if capture == 'on':
             fixture_grant(root, env)
-        env.update(STUB_STREAM_BYTES=str(size), STUB_STREAM_SCENARIO="success")
+        env.update(STUB_STREAM_BYTES=str(size), STUB_STREAM_SCENARIO='success')
         expected_claude = None
-        if provider == "claude":
-            producer = ["/usr/bin/perl", str(REPO / "tests/fixtures/content-bridge-stream.pl"),
-                        "--produce", "claude", str(size), "success"]
-            code, count, digest, _ = stream_command(producer, env, work)
-            if code:
-                raise RuntimeError("synthetic Claude producer failed")
-            expected_claude = count, digest
-        command = ["/bin/bash", str(REPO / f"scripts/loomy-delegate-{provider}.sh"),
-                   "reviewer", "synthetic bounded stream benchmark"]
-        status, total, digest, error = stream_command(command, env, root)
-        result = {"provider": provider, "size": size, "capture": capture,
-                  "mode": "bridge", "exit": status, "caller_bytes": total,
-                  "caller_sha256": digest, "rss_bytes": rss_bytes()}
-        if status:
-            result.update(passed=False, reason=error)
-            return result
-        # Compare Claude's raw envelope without decoding its large result.
-        result["passed"] = ((total, digest) == expected_claude if provider == "claude"
-                            else total == size + 1
-                            and digest == expected_result(size, newline=True))
-        result["scratch_removed"] = not any(Path(env["TMPDIR"]).iterdir())
-        result["passed"] &= result["scratch_removed"]
-        journal = root / ".loomy/logs/events.jsonl"
-        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-        result["starts"] = sum(event.get("type") == "delegation_start" for event in events)
-        result["terminals"] = sum(event.get("type") == "delegation" for event in events)
-        result["passed"] &= result["starts"] == result["terminals"] == 1
-        if capture == "on" and size >= CAPTURE_LIMIT:
-            private = root / ".loomy/memory/private-results-v1"
-            result["oversize_not_retained"] = not private.exists() or not any(private.iterdir())
-            result["oversize_visible"] = "Private result unavailable" in error
-            result["passed"] &= result["oversize_not_retained"] and result["oversize_visible"]
+        if provider == 'claude':
+            produced = stream_command(['/usr/bin/perl', str(FIXTURE), '--produce', 'claude', str(size), 'success'], env, work)
+            assert produced['exit'] == 0, 'synthetic Claude producer failed'
+            expected_claude = produced['caller_bytes'], produced['caller_sha256']
+        result = stream_command(bridge_command(provider), env, root, slow_output=True)
+        terminal = assert_complete(root, env, result)
+        if provider == 'claude':
+            assert (result['caller_bytes'], result['caller_sha256']) == expected_claude, 'Claude caller bytes changed'
+        else:
+            assert result['caller_bytes'] == size + 1 and result['caller_sha256'] == expected_result(size, True), 'Codex caller bytes changed'
+        expected_tokens = (200, 80, 40) if provider == 'claude' else (1000, 400, 200)
+        assert tuple(terminal.get(key) for key in ('tokens_in', 'tokens_cached', 'tokens_out')) == expected_tokens, 'accounting changed'
+        private = root / '.loomy/memory/private-results-v1'
+        bodies = list(private.glob('[!.]*.json')) if private.exists() else []
+        if capture == 'on' and size >= CAPTURE_LIMIT:
+            # The start-of-run record keeps only the task; no body may carry result bytes.
+            assert not any(json.loads(body.read_text()).get('result') for body in bodies), 'oversize private result retained'
+            assert any(text in result['stderr_tail'] for text in ('result not saved / original task required', 'Private result unavailable')), 'oversize capture not visibly unavailable'
+        elif capture == 'on':
+            assert len(bodies) == 1 and json.loads(bodies[0].read_text())['result'] == 'x' * size, 'private capture bytes changed'
+        else:
+            assert not any(json.loads(body.read_text()).get('result') for body in bodies), 'capture-off result retained'
+        result.pop('stderr_tail')
+        result.pop('action')
+        result.update(provider=provider, size=size, capture=capture, mode=mode, passed=True,
+                      starts=1, terminals=1, scratch_removed=True,
+                      private_capture='unavailable-oversize' if capture == 'on' and size >= CAPTURE_LIMIT else capture)
         return result
+
+
+def wait_started(process, env, root):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if provider_pids(env) and any(row.get('type') == 'delegation_start' for row in events(root)):
+            return
+        if process.poll() is not None:
+            raise AssertionError('bridge exited before fixture started')
+        time.sleep(.025)
+    raise AssertionError('provider fixture did not start')
+
+
+def inspect_open_files(pids, scratch):
+    if Path('/proc/self/fd').is_dir():
+        regular = unlinked = 0
+        for pid in pids:
+            for fd in Path(f'/proc/{pid}/fd').glob('*'):
+                try:
+                    info, target = fd.stat(), str(fd.resolve())
+                except (FileNotFoundError, PermissionError):
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    regular += 1
+                    if info.st_nlink == 0:
+                        unlinked += 1
+                        assert str(scratch) in target, 'unlinked file outside scratch'
+        return {'status': 'inspected-owned-pids', 'regular': regular, 'unlinked': unlinked}
+    lsof = shutil.which('lsof') or ('/usr/sbin/lsof' if Path('/usr/sbin/lsof').exists() else None)
+    if lsof:
+        try:
+            done = subprocess.run([lsof, '-a', '-p', ','.join(map(str, pids)), '-Fpnftk'], capture_output=True, timeout=5)
+            if done.returncode == 0 and b'tREG' in done.stdout:
+                return {'status': 'inspected-owned-pids', 'regular': done.stdout.count(b'tREG'), 'unlinked': done.stdout.count(b'k0\n')}
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {'status': 'not-run', 'reason': 'owned-PID open-file inspection unavailable'}
+
+
+def lifecycle_case(provider, scenario, synthetic):
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-life-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_STREAM_BYTES='200000', STUB_STREAM_SCENARIO=scenario)
+        if scenario == 'late-exit':
+            env.update(STUB_STREAM_SCENARIO='success', STUB_STREAM_EXIT='23')
+        if scenario == 'delivery-failure':
+            env['STUB_STREAM_SCENARIO'] = 'success'
+        if scenario == 'cleanup-failure':
+            assert synthetic, 'cleanup fault is module-local only'
+            env.update(STUB_STREAM_SCENARIO='success', LOOMY_FIXTURE_FAULT='cleanup')
+        result = stream_command(bridge_command(provider), env, root, broken_output=scenario == 'delivery-failure')
+        starts, ends = lifecycle_facts(root)
+        assert len(starts) == len(ends) == len(provider_pids(env)) == 1, 'failure retried or duplicated lifecycle'
+        assert result['exit'] != 0 and ends[0]['status'] != 'ok', 'failure recorded as success'
+        if scenario not in ('delivery-failure', 'cleanup-failure'):
+            assert result['caller_bytes'] == 0, 'failed body leaked to caller'
+        assert result['stderr_bytes'] <= DIAGNOSTIC_LIMIT, 'failure diagnostic not bounded'
+        assert scratch_removed(env) == (scenario != 'cleanup-failure'), 'cleanup fault/lifecycle mismatch'
+        assert not any(alive(pid) for pid in provider_pids(env)), 'provider survived failure'
+        return {'provider': provider, 'scenario': scenario, 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True, 'exit': result['exit'], 'caller_bytes': result['caller_bytes'],
+                'stderr_bytes': result['stderr_bytes'], 'starts': 1, 'terminals': 1}
+
+
+def signal_case(provider, sig, synthetic):
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-signal-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_HOLD='1', STUB_STREAM_BYTES='0')
+
+        def interrupt(process, environment, project):
+            wait_started(process, environment, project)
+            scratch = list(Path(environment['TMPDIR']).iterdir())
+            assert len(scratch) == 1 and stat.S_IMODE(scratch[0].stat().st_mode) == 0o700
+            for path in scratch[0].iterdir():
+                assert stat.S_IMODE(path.stat().st_mode) == (0o700 if path.is_dir() else 0o600)
+            census = inspect_open_files([process.pid] + provider_pids(environment), scratch[0])
+            process.send_signal(sig)
+            return census
+
+        result = stream_command(bridge_command(provider), env, root, action=interrupt, timeout=45)
+        if sig == signal.SIGKILL:
+            assert result['exit'] == -signal.SIGKILL and result['caller_bytes'] == 0
+            starts, ends = lifecycle_facts(root)
+            assert len(starts) == 1 and not ends, 'SIGKILL invented terminal event'
+            deadline = time.monotonic() + 12
+            while any(alive(pid) for pid in provider_pids(env)) and time.monotonic() < deadline:
+                time.sleep(.05)
+            assert not any(alive(pid) for pid in provider_pids(env)), 'SIGKILL orphaned provider'
+            # The surviving Loomy helper notices the dead sponsor, stops/reaps the provider group and
+            # removes the scratch itself; a stale directory is otherwise reaped by the next bridge.
+            deadline = time.monotonic() + 12
+            while not scratch_removed(env) and time.monotonic() < deadline:
+                time.sleep(.05)
+            env.pop('STUB_HOLD')
+            for key in ('STUB_START_FILE', 'STUB_PID_FILE'):
+                env[key] += '.recovery'
+            recovered = stream_command(bridge_command(provider), env, root)
+            assert recovered['exit'] == 0 and scratch_removed(env), 'next bridge did not recover stale scratch'
+            starts, ends = lifecycle_facts(root)
+            assert len(starts) == 2 and len(ends) == 1 and ends[0]['status'] == 'ok'
+        else:
+            assert result['exit'] == 128 + sig.value, 'signal exit status changed'
+            terminal = assert_complete(root, env, result, successful=False)
+            assert terminal['status'] == 'interrupted' and terminal['signal'] == sig.value
+            assert result['caller_bytes'] == 0
+        return {'provider': provider, 'scenario': sig.name, 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True, 'exit': result['exit'], 'open_file_inspection': result['action']}
+
+
+def refusal_case(provider, handover, synthetic):
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-quota-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        if provider == 'codex':
+            env['STUB_CODEX_CREDITS_DEPLETED'] = '1'
+        else:
+            env.update(STUB_CLAUDE_RESULT_ERROR='workspace_member_credits_depleted', STUB_CLAUDE_ERROR_EXIT='75')
+        if not handover:
+            env['LOOMY_FAILOVER_FROM'] = 'claude' if provider == 'codex' else 'codex'
+        result = stream_command(bridge_command(provider), env, root)
+        starts, ends = lifecycle_facts(root)
+        count = 2 if handover else 1
+        assert len(starts) == len(ends) == len(provider_pids(env)) == count, 'handover/75 count changed'
+        assert scratch_removed(env), 'handover/75 scratch remains'
+        assert result['exit'] == (0 if handover else 75), 'handover/75 exit changed'
+        assert [row['status'] for row in ends] == (['handed_over', 'ok'] if handover else ['paused'])
+        assert ('handed to' in result['stderr_tail']) == handover
+        if not handover:
+            assert result['caller_bytes'] == 0 and 'PAUSED:' in result['stderr_tail']
+        return {'provider': provider, 'scenario': 'handover-once' if handover else 'exit75-once',
+                'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub', 'passed': True,
+                'exit': result['exit'], 'starts': count, 'terminals': count}
+
+
+def native_preflight():
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-native-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work)
+        env['STUB_STREAM_BYTES'] = '0'
+        result = stream_command(bridge_command('codex'), env, root)
+        if result['exit'] == 0:
+            assert_complete(root, env, result)
+            return {'status': 'ready', 'passed': True, 'mode': 'native-bridge-stub'}, 0
+        assert 'Execution scratch could not be created safely; delegation not started.' in result['stderr_tail'], 'unexpected native preflight failure'
+        assert not provider_pids(env) and result['caller_bytes'] == 0, 'native refusal launched provider'
+        return {'status': 'blocked', 'passed': True, 'mode': 'native-fail-closed', 'native_integration': 'NOT RUN',
+                'reason': 'native identity probes unavailable'}, 3
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--parser-only", action="store_true")
-    parser.add_argument("--sizes", default="0,1048576,67108864")
-    parser.add_argument("--providers", default="claude,codex")
-    parser.add_argument("--capture", choices=("off", "on", "both"), default="both")
-    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    for flag in ('parser-only', 'synthetic-identity', 'lifecycle-only', 'native-preflight-only'):
+        parser.add_argument('--' + flag, action='store_true')
+    parser.add_argument('--sizes', default='0,1048576,67108864')
+    parser.add_argument('--providers', default='claude,codex')
+    parser.add_argument('--capture', choices=('off', 'on', 'both'), default='both')
+    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.native_preflight_only:
+        record, code = native_preflight()
+        print(json.dumps(record, sort_keys=True), flush=True)
+        return code
     if args.worker:
-        print(json.dumps(sample(args.providers, int(args.sizes), args.capture,
-                                args.parser_only), sort_keys=True))
-        return
-    sizes = [int(value) for value in args.sizes.split(",")]
-    if any(size < 0 for size in sizes):
-        parser.error("sizes must be nonnegative")
-    captures = ("off", "on") if args.capture == "both" else (args.capture,)
-    records = []
-    passed = True
-    for provider in args.providers.split(","):
-        if provider not in ("claude", "codex"):
-            parser.error("providers must be claude,codex")
+        print(json.dumps(sample(args.providers, int(args.sizes), args.capture, args.parser_only, args.synthetic_identity), sort_keys=True), flush=True)
+        return 0
+    providers = args.providers.split(',')
+    if any(provider not in ('claude', 'codex') for provider in providers):
+        parser.error('providers must be claude,codex')
+    if args.lifecycle_only:
+        passed = True
+        for provider in providers:
+            scenarios = ['malformed', 'oversize-meta', 'late-fail', 'late-exit', 'stderr-large', 'delivery-failure']
+            if args.synthetic_identity:
+                scenarios += ['cleanup-failure']
+            cases = [(scenario, lambda p=provider, s=scenario: lifecycle_case(p, s, args.synthetic_identity)) for scenario in scenarios]
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGKILL):
+                cases.append((sig.name, lambda p=provider, s=sig: signal_case(p, s, args.synthetic_identity)))
+            for handover in (False, True):
+                cases.append(('handover-once' if handover else 'exit75-once', lambda p=provider, h=handover: refusal_case(p, h, args.synthetic_identity)))
+            for scenario, run in cases:
+                try:
+                    record = run()
+                except Exception as error:
+                    record = {'provider': provider, 'scenario': scenario, 'passed': False,
+                              'mode': 'synthetic-bridge' if args.synthetic_identity else 'native-bridge-stub', 'reason': str(error)[-CHUNK:]}
+                print(json.dumps(record, sort_keys=True), flush=True)
+                passed &= record['passed']
+        return 0 if passed else 1
+    sizes = [int(value) for value in args.sizes.split(',')]
+    if any(size < 0 or size > 134217728 for size in sizes):
+        parser.error('sizes must be between 0 and 128 MiB')
+    captures = ('off', 'on') if args.capture == 'both' else (args.capture,)
+    records, passed = [], True
+    for provider in providers:
         for capture in captures:
             for size in sizes:
-                command = [sys.executable, str(Path(__file__).resolve()), "--worker",
-                           "--providers", provider, "--sizes", str(size),
-                           "--capture", capture]
+                command = [sys.executable, str(Path(__file__).resolve()), '--worker', '--providers', provider, '--sizes', str(size), '--capture', capture]
                 if args.parser_only:
-                    command.append("--parser-only")
-                done = subprocess.run(command, capture_output=True, text=True, timeout=360)
-                if done.returncode:
-                    record = {"provider": provider, "size": size, "capture": capture,
-                              "passed": False, "reason": done.stderr[-CHUNK:]}
-                else:
-                    record = json.loads(done.stdout)
+                    command.append('--parser-only')
+                if args.synthetic_identity:
+                    command.append('--synthetic-identity')
+                done = subprocess.run(command, capture_output=True, text=True, timeout=240)
+                record = (json.loads(done.stdout) if done.returncode == 0 else
+                          {'provider': provider, 'size': size, 'capture': capture, 'passed': False, 'reason': done.stderr[-CHUNK:]})
                 records.append(record)
                 print(json.dumps(record, sort_keys=True), flush=True)
-                passed &= bool(record.get("passed"))
-            measured = {r["size"]: r for r in records
-                        if r.get("provider") == provider and r.get("capture") == capture
-                        and r.get("passed")}
+                passed &= bool(record.get('passed'))
+            measured = {record['size']: record for record in records if record.get('provider') == provider and record.get('capture') == capture and record.get('passed')}
             if 1048576 in measured and 67108864 in measured:
-                growth = measured[67108864]["rss_bytes"] - measured[1048576]["rss_bytes"]
+                growth = measured[67108864]['rss_bytes'] - measured[1048576]['rss_bytes']
                 within_limit = growth <= RSS_GROWTH_LIMIT
-                print(json.dumps({"provider": provider, "capture": capture,
-                                  "rss_growth_bytes": growth,
-                                  "rss_limit_bytes": RSS_GROWTH_LIMIT,
-                                  "passed": within_limit}, sort_keys=True), flush=True)
+                print(json.dumps({'provider': provider, 'capture': capture, 'mode': measured[1048576]['mode'],
+                                  'rss_growth_bytes': growth, 'rss_limit_bytes': RSS_GROWTH_LIMIT, 'passed': within_limit}, sort_keys=True), flush=True)
                 passed &= within_limit
-    sys.exit(0 if passed else 1)
+    return 0 if passed else 1
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except Exception as error:
+        print(json.dumps({'passed': False, 'reason': str(error)[-CHUNK:]}, sort_keys=True), file=sys.stderr)
+        sys.exit(1)

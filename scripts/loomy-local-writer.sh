@@ -47,21 +47,27 @@ command -v claude >/dev/null 2>&1 || { echo "claude CLI not found" >&2; exit 1; 
 [[ -n "$ROOT" ]] || ROOT="$(ai_project_root)"
 
 SCRATCH_LIB="$SCRIPT_DIR/lib/bridge-stream.pl"
-SCRATCH_PID=""; child=""; TMP=""
+child=""; TMP=""; JOURNAL_STARTED=0; ID=""; BODY=""; STARTED=0
 _loomy_local_finish() {
   local status="$1" cleanup=0
   trap - EXIT INT TERM HUP QUIT ALRM USR1 USR2
   if [[ -n "$child" ]]; then
-    # The launch runner stops and reaps its provider group before returning.
+    # The transport helper stops and reaps its provider group before returning.
     kill -TERM "$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
     child=""
   fi
-  exec 9<&-
-  if [[ -n "$SCRATCH_PID" ]]; then wait "$SCRATCH_PID" || cleanup=$?; SCRATCH_PID=""; fi
+  if [[ -n "$TMP" ]]; then perl "$SCRATCH_LIB" cleanup "$TMP" || cleanup=$?; TMP=""; fi
+  exec 9>&-
   if (( cleanup != 0 )); then
     t "Execution scratch cleanup incomplete; retry cleanup on the next bridge start." >&2; echo >&2
     (( status != 0 )) || status=1
+  fi
+  if (( JOURNAL_STARTED )); then
+    local result=ok
+    (( status == 0 )) || result=error
+    (( status < 128 )) || result=interrupted
+    loomy_cli_end "$ROOT" "\"type\":\"delegation\",$BODY,\"status\":\"$result\",\"duration_s\":$(( $(date +%s)-STARTED )),\"profile\":\"-\",\"sandbox\":\"text-only\",\"tokens_in\":0,\"tokens_out\":0,\"cost_usd\":0,\"cost_source\":\"local\",\"files_changed\":0"
   fi
   exit "$status"
 }
@@ -81,20 +87,32 @@ tv LOOMY_BRIDGE_UI_LEFT "Unverifiable execution scratch was left untouched."
 tv LOOMY_BRIDGE_UI_HOLD "Execution scratch cleanup is pending verified worker quiescence."
 tv LOOMY_BRIDGE_UI_STREAM "Execution stream failed safely."
 export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
-exec 9< <(perl "$SCRATCH_LIB" lease "$ROOT" "$$")
-SCRATCH_PID=$!
-IFS= read -r TMP <&9 && [[ -n "$TMP" ]] || exit 1
+loomy_cli_check local documenter "$MODEL" || exit $?
+TMP="$(perl "$SCRATCH_LIB" create "$ROOT" "$$")" && [[ -n "$TMP" ]] || exit 1
+exec 9<>"$TMP/lock" || exit 1
+perl "$SCRATCH_LIB" claim "$TMP" || exit 1
 export -n TMPDIR
 TMPDIR="$TMP"
 # The provider has a fresh configuration folder inside the owned scratch lease.
-perl "$SCRATCH_LIB" mkdir "$TMP" config 9<&- || exit 1
+perl "$SCRATCH_LIB" mkdir "$TMP" config || exit 1
 CFG="$TMP/config"
-ANTHROPIC_BASE_URL="$URL" ANTHROPIC_AUTH_TOKEN="$TOKEN" ANTHROPIC_API_KEY="" CLAUDE_CONFIG_DIR="$CFG" \
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_MAX_CONTEXT_TOKENS=60000 LOOMY_CLI_OUTPUT_DIR="$TMP" \
-  loomy_cli_run local documenter "$MODEL" -- -p --model "$MODEL" --tools "" --strict-mcp-config "$TASK" </dev/null 9<&- 2>/dev/null &
+source "$SCRIPT_DIR/lib/journal.sh"
+ID="${LOOMY_CLI_ID:-$(perl -e 'printf "d%d-%d-%06x",time,$$,rand(2**24)')}"
+export LOOMY_DELEGATION=1 LOOMY_PARENT_ID="${LOOMY_PARENT_ID:-$ID}" LOOMY_ATTEMPT="${LOOMY_ATTEMPT:-$ID}"
+STARTED="$(date +%s)"
+BODY="\"id\":$(ai_json_str "$ID"),\"bridge\":\"local\",\"family\":\"local\",\"role\":\"documenter\",\"model\":$(ai_json_str "$MODEL"),\"effort\":$(ai_json_str "${EFFORT:-${LOOMY_CLI_EFFORT:-}}")"
+export ANTHROPIC_BASE_URL="$URL" ANTHROPIC_AUTH_TOKEN="$TOKEN" ANTHROPIC_API_KEY="" CLAUDE_CONFIG_DIR="$CFG"
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 CLAUDE_CODE_MAX_CONTEXT_TOKENS=60000
+printf '%s\0' "$LOOMY_CLI_BIN" -p --model "$MODEL" --tools "" --strict-mcp-config "$TASK" \
+  | perl "$SCRATCH_LIB" run local "$TMP" 2>/dev/null &
 child=$!
+loomy_cli_end "$ROOT" "\"type\":\"delegation_start\",$BODY,\"pid\":$child"
+JOURNAL_STARTED=1
 rc=0; wait "$child" || rc=$?; child=""
-size="$(perl "$SCRATCH_LIB" size "$TMP" output trim-final-lfs 9<&-)" || exit 1
+(( rc == 0 )) || { echo "local model failed (code $rc)" >&2; exit 1; }
+rc="$(perl "$SCRATCH_LIB" status "$TMP")" || exit 1
+size="$(perl "$SCRATCH_LIB" size "$TMP" events trim-final-lfs)" || exit 1
 (( rc == 0 && size > 0 )) || { echo "local model failed (code $rc)" >&2; exit 1; }
-perl "$SCRATCH_LIB" read "$TMP" output trim-final-lfs 9<&- || exit 1
-printf '\n'
+perl "$SCRATCH_LIB" finish "$TMP" events trim-final-lfs 4>&1 >/dev/null || exit 1
+TMP=""
+exec 9>&-

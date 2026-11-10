@@ -198,6 +198,10 @@ sub read_input {
             $buffer=substr($buffer,$end+1); die "invalid memory input\n" if ++$i>20; $parts[$i]='';
         }
     }
+    if ($op eq 'save' || $op eq 'save-native') {
+        my $fields=$op eq 'save' ? 4 : 7;
+        die "invalid memory input\n" unless $i==$fields && $parts[$i] eq '';
+    }
     return map {decode('UTF-8',$_,FB_CROAK)} @parts;
 }
 sub assert_dirs {

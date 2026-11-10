@@ -134,7 +134,6 @@ ai_delegate_scratch_start claude || exit 1
 LOOMY_CLI_SESSION_ID="$(perl -e 'printf "%08x-%04x-4%03x-8%03x-%012x",rand(2**32),rand(2**16),rand(2**12),rand(2**12),rand(2**48)')"
 export LOOMY_CLI_SESSION_ID
 run_claude() {
-  unset LOOMY_RESUME_DESCRIPTOR LOOMY_FAILOVER_FROM LOOMY_TASK_REF
   local isolation_args=() settings='{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}'
   case "$ISOLATION" in
     bare) isolation_args=(--bare) ;;
@@ -148,11 +147,11 @@ run_claude() {
   if (( WRITES )); then
     # Like Codex's workspace-write sandbox: file edits accepted in the project, shell commands only inside Claude
     # Code's sandbox (filesystem limited to the project, no network); anything else is refused, never asked.
-    loomy_cli_bridge_exec claude "$ROLE" "$1" -- -p "$PROMPT" --session-id "$LOOMY_CLI_SESSION_ID" --output-format json --max-turns "$MAX_TURNS" \
+    ai_delegate_run claude "$LOOMY_CLI_BIN" -p "$PROMPT" --session-id "$LOOMY_CLI_SESSION_ID" --output-format json --max-turns "$MAX_TURNS" \
       --model "$1" --effort "$EFFORT" --permission-mode acceptEdits \
       --settings "$settings" ${isolation_args[@]+"${isolation_args[@]}"}
   else
-    loomy_cli_bridge_exec claude "$ROLE" "$1" -- -p "$PROMPT" --session-id "$LOOMY_CLI_SESSION_ID" --output-format json --max-turns "$MAX_TURNS" \
+    ai_delegate_run claude "$LOOMY_CLI_BIN" -p "$PROMPT" --session-id "$LOOMY_CLI_SESSION_ID" --output-format json --max-turns "$MAX_TURNS" \
       --model "$1" --effort "$EFFORT" \
       --disallowedTools "Edit,Write,NotebookEdit" ${isolation_args[@]+"${isolation_args[@]}"}
   fi
@@ -165,21 +164,15 @@ if [[ "$SANDBOX" == workspace-write ]] && git -C "$ROOT" rev-parse --is-inside-w
   SNAPSHOT_READY=1
 fi
 loomy_cli_check claude "$ROLE" "$MODEL" || exit $?
-ai_delegate_stream_start
-set +e
-run_claude "$MODEL" >&7 2>&8 7>&- 8>&- 9<&- &
-CHILD_PID=$!
-exec 7>&- 8>&-
-wait "$CHILD_PID"; STATUS=$?
-CHILD_PID=""
-TRANSPORT_FAILED=0
-ai_delegate_stream_wait || TRANSPORT_FAILED=1
-(( TRANSPORT_FAILED == 0 )) || STATUS=1
+loomy_cli_link "$ROOT" claude "$LOOMY_CLI_SESSION_ID"
+run_claude "$MODEL"
 PARSE_STATUS=0
 ai_bridge_stream parse claude "$TMP" "$STATUS" || PARSE_STATUS=$?
 ai_delegate_stream_facts || { TRANSPORT_FAILED=1; PARSE_STATUS=1; }
-set -e
-ai_bridge_stream read "$TMP" stderr >&2
+# Successful runs relay the provider diagnostics in full (checked, chunked); a failure shows only the
+# bounded 64 KiB error window printed below, never an arbitrary-size stderr.
+[[ $STATUS -ne 0 || "$AI_ERROR_FAILED" == 1 ]] || ai_bridge_stream read "$TMP" stderr >&2
+ERROR_CLASS=other
 # Internal transport/parser failures never poison provider state or pay for a retry.
 if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
   (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
@@ -187,10 +180,6 @@ if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
 elif [[ "$AI_ERROR_FAILED" == 1 ]]; then
   (( STATUS != 0 )) || STATUS=1
   ERROR_CLASS="$(printf '%s' "$AI_ERROR_TEXT" | ai_model_error_class_stdin)"
-  case "$ERROR_CLASS" in
-    saturated) ai_provider_refusal claude "$AI_ERROR_TEXT"; ai_delegate_provider_guard claude saturated ;;
-    model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard claude model ;;
-  esac
 fi
 DURATION=$(( $(date +%s) - STARTED ))
 T_IN="${T_IN:-0}"; T_CACHED="${T_CACHED:-0}"; T_CWRITE="${T_CWRITE:-0}"; T_OUT="${T_OUT:-0}"
@@ -203,32 +192,32 @@ if [[ "${COST_UNKNOWN:-0}" == 1 ]]; then
     COST_SRC=estimate
   fi
 fi
+case "$ERROR_CLASS" in
+  saturated) ai_provider_refusal claude "$AI_ERROR_TEXT"; ai_delegate_provider_guard claude saturated ;;
+  model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard claude model ;;
+esac
 RESULT=ok; [[ $STATUS -eq 0 ]] || RESULT=error
 FORMAT_JSON=""
 if [[ "$DFORMAT" == structured && "$RESULT" == ok ]]; then
   FORMAT_JSON="$(ai_bridge_stream read "$TMP" result | ai_result_json_stdin "$ROLE")"
 fi
 ai_delegate_changed_files
-loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"claude\",\"role\":\"$ROLE\",\"family\":\"claude\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$(( T_IN + T_CACHED + T_CWRITE )),\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":$COST,\"cost_source\":\"$COST_SRC\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-FINAL_WRITTEN=1
-if (( PARSE_STATUS == 0 )); then ai_bridge_stream read "$TMP" result | ai_delegate_memory_record_stdin "$RESULT"
-else ai_delegate_memory_record "$RESULT"; fi
 t "loomy-delegate-claude: %ss · input tokens %s (%s cached), output %s · cost \$%s" "$DURATION" "$(( T_IN + T_CACHED + T_CWRITE ))" "$T_CACHED" "$T_OUT" "$(awk -v c="$COST" 'BEGIN { printf "%.4f", c }')" >&2; echo >&2
 if [[ $STATUS -ne 0 ]]; then
   [[ -z "$AI_ERROR_TEXT" ]] || printf '%s\n' "$AI_ERROR_TEXT" >&2
-  exit "$STATUS"
+  (( PARSE_STATUS == 0 )) || ai_bridge_stream write "$TMP" result </dev/null
 fi
-# Preserve each existing successful caller format without whole-answer captures.
-if [[ "${LOOMY_FAILOVER_FROM:-}" == codex ]]; then
-  ai_bridge_stream read "$TMP" result
-else
-  ai_bridge_stream read "$TMP" events trim-final-lf
-fi
-printf '\n'
 if (( WRITES )) && [[ "$SNAPSHOT_READY" == 1 ]]; then
   if [[ "$CHANGED" != 0 ]]; then
     t "loomy-delegate-claude: the working tree changed — review with 'git diff' before accepting:" >&2; echo >&2
     ai_delegate_changed_file_text >&2
   else t "loomy-delegate-claude: no file modified." >&2; echo >&2; fi
 fi
+# Preserve raw Claude envelopes and the existing text-only handover result.
+# Checked delivery and cleanup precede every terminal success record.
+if [[ "$RESULT" != ok ]]; then ai_delegate_deliver none raw error || exit 1
+elif [[ "${LOOMY_FAILOVER_FROM:-}" == codex ]]; then ai_delegate_deliver result raw || exit 1
+else ai_delegate_deliver events trim-final-lfs || exit 1; fi
+loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"claude\",\"role\":\"$ROLE\",\"family\":\"claude\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$(( T_IN + T_CACHED + T_CWRITE )),\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":$COST,\"cost_source\":\"$COST_SRC\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
+FINAL_WRITTEN=1
 exit "$STATUS"

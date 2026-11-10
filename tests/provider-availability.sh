@@ -2,6 +2,7 @@
 # shellcheck disable=SC2016  # Single-quoted programs expand in the child Bash.
 # Provider availability regressions, isolated from real accounts and without network/tokens.
 set -uo pipefail
+umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d "/tmp/loomy-provider-tests.XXXXXX")"
@@ -10,6 +11,9 @@ source "$REPO/tests/lib/guard.sh"
 # shellcheck source=lib/content-grant.sh
 source "$REPO/tests/lib/content-grant.sh"
 for v in $(env | sed -nE 's/^((LOOMY|AI|DELEGATE|STUB)_[A-Z0-9_]*|CLAUDE_PROJECT_DIR|CODEX_HOME)=.*/\1/p'); do case "$v" in LOOMY_TEST_GUARD|LOOMY_TEST_STUBS|LOOMY_TEST_GUARD_LOG) continue ;; esac; unset "$v"; done
+# Journal append uses wall time; native read/rotation must use that same clock.
+# STUB_NOW below controls quota arithmetic only, never the journal clock.
+unset LOOMY_NATIVE_NOW
 mkdir -p "$WORK/bin" "$WORK/tmp" "$WORK/home" "$WORK/config/loomy" "$WORK/project/.loomy" "$WORK/codex/sessions"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" CODEX_HOME="$WORK/codex" TMPDIR="$WORK/tmp"
 export PATH="$WORK/bin:$HERE/stubs:/usr/bin:/bin:/usr/sbin:/sbin" LOOMY_CODEX_BIN="$HERE/stubs/codex"

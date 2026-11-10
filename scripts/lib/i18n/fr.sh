@@ -2475,5 +2475,9 @@ _t_fr() {
     'Unsupported provider output framing; execution boundary remains unverified.') _T='Format de sortie du fournisseur non pris en charge ; le périmètre d’exécution reste non vérifié.' ;;
     'Provider-created files: not verified; release gate pending.') _T='Fichiers créés par le fournisseur : non vérifiés ; validation avant publication en attente.' ;;
     '- Execution scratch may contain raw provider output until delegation cleanup.') _T='- Les fichiers temporaires d’exécution peuvent contenir la sortie brute du fournisseur jusqu’au nettoyage de la délégation.' ;;
+    'local model token contains an invalid header character') _T='Le jeton du modèle local contient un caractère interdit dans un en-tête.' ;;
+    'Unverifiable execution scratch was left untouched.') _T='Les fichiers temporaires d’exécution non vérifiables ont été laissés intacts.' ;;
+    'Execution scratch cleanup is pending verified worker quiescence.') _T='Le nettoyage des fichiers temporaires d’exécution attend la vérification de l’arrêt des processus de travail.' ;;
+    'Execution stream failed safely.') _T='Le flux d’exécution a été interrompu de façon sûre.' ;;
   esac
 }

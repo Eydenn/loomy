@@ -1,0 +1,509 @@
+# Private execution scratch and bounded provider transport. No provider is run here.
+package Loomy::BridgeStream;
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
+use Encode qw(encode decode FB_CROAK FB_QUIET);
+use Fcntl qw(:DEFAULT :flock :mode O_NOFOLLOW O_NONBLOCK F_GETFL F_SETFL);
+use IO::Handle;
+use JSON::PP ();
+use POSIX qw(uname);
+use Time::HiRes qw(sleep);
+
+our $CHUNK = 65536;
+our $ERROR_LIMIT = 65536;
+our $CAPTURE_LIMIT = 1048576;
+our $KEY_LIMIT = 256;
+our $META_LIMIT = 1048576;
+our $NODE_LIMIT = 8192;
+our $DEPTH_LIMIT = 64;
+my $JSON = JSON::PP->new->utf8->canonical;
+my @FILES = qw(events last stderr result facts error capture request output before after before-files after-files quiescent);
+my $DIAG = "Execution scratch could not be created safely; delegation not started.\n";
+my $LEASE_PREFIX = 'execution-';
+sub _diagnostic { my ($key,$english)=@_; return ($ENV{"LOOMY_BRIDGE_UI_$key"}//$english)."\n" }
+
+sub _fail { die "unsafe execution scratch\n" }
+sub _same_inode { my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1] }
+sub _idstat { my ($s)=@_; return [@$s[0,1,2,3,4]] }
+sub _matches {
+    my ($s,$id,$type)=@_;
+    return @$s && ref($id) eq 'ARRAY' && @$id==5 && $s->[0]==$id->[0] && $s->[1]==$id->[1]
+        && $s->[2]==$id->[2] && ($type eq 'dir' || $s->[3]==$id->[3]) && $s->[4]==$id->[4]
+        && $s->[4]==$< && ($s->[2]&07777)==($type eq 'dir' ? 0700 : 0600)
+        && ($type eq 'dir' ? S_ISDIR($s->[2]) : S_ISREG($s->[2]) && $s->[3]==1);
+}
+sub _write {
+    my ($h,$bytes)=@_;
+    while (length $bytes) {
+        my $part=substr($bytes,0,$CHUNK,'');
+        my $n=syswrite($h,$part);
+        die "execution stream write failed\n" unless defined($n) && $n==length($part);
+    }
+}
+sub _read_chunk {
+    my ($h)=@_; my $b=''; my $n=sysread($h,$b,$CHUNK);
+    die "execution stream read failed\n" unless defined $n;
+    return $n ? $b : undef;
+}
+sub _close { close($_[0]) or die "execution stream close failed\n" }
+sub _bounded_file {
+    my ($path,$limit)=@_;
+    sysopen my $h,$path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my $b=''; while (defined(my $s=_read_chunk($h))) { $b.=$s; _fail() if length($b)>$limit }
+    _close($h); return $b;
+}
+sub _command {
+    my (@args)=@_; my $pid=open my $h,'-|'; _fail() unless defined $pid;
+    if (!$pid) { local $ENV{LC_ALL}='C'; open STDERR,'>','/dev/null' or POSIX::_exit(1); exec(@args) or POSIX::_exit(1) }
+    my $out=''; while (defined(my $b=_read_chunk($h))) { $out.=$b; _fail() if length($out)>4096 }
+    my $ok=close($h); return ($ok ? 0 : $? >> 8,$out);
+}
+sub _machine {
+    my (undef,$host)=uname(); _fail() unless defined($host) && length($host) && length($host)<=255;
+    my ($boot,$namespace);
+    if ($^O eq 'linux') {
+        $boot=_bounded_file('/proc/sys/kernel/random/boot_id',256); chomp $boot;
+        _fail() unless $boot =~ /\A[0-9a-f-]{36}\z/;
+        $namespace=readlink('/proc/self/ns/pid') // _fail();
+        _fail() unless $namespace =~ /\Apid:\[[0-9]+\]\z/;
+    } elsif ($^O eq 'darwin') {
+        my ($rc,$s)=_command('/usr/sbin/sysctl','-n','kern.boottime');
+        _fail() if $rc || $s !~ /\{\s*sec\s*=\s*([0-9]+),\s*usec\s*=\s*([0-9]+)\s*\}/;
+        $boot="$1:$2"; $namespace='darwin-host';
+    } else { _fail() }
+    return {host=>$host,boot=>$boot,namespace=>$namespace};
+}
+sub _birth {
+    my ($pid)=@_; _fail() unless defined($pid) && $pid =~ /\A[1-9][0-9]{0,9}\z/;
+    if ($^O eq 'linux') {
+        my $p="/proc/$pid/stat";
+        if (!lstat($p)) { return undef if $!{ENOENT}; _fail() }
+        my $s=_bounded_file($p,4096);
+        _fail() unless $s =~ /\A[0-9]+ \(.*\) (.*)\z/s;
+        my @v=split /\s+/,$1;
+        _fail() unless @v>19 && $v[19] =~ /\A[0-9]+\z/;
+        return "linux:$v[19]";
+    }
+    my ($rc,$s)=_command('/bin/ps','-p',$pid,'-o','lstart=');
+    $s =~ s/^\s+|\s+$//g;
+    if ($rc || !length $s) { return undef if !kill(0,$pid) && $!{ESRCH} && !length($s); _fail() }
+    _fail() unless $s =~ /\A[A-Z][a-z]{2} [A-Z][a-z]{2}\s+[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}\z/;
+    return "darwin:$s";
+}
+sub _valid_birth { return defined($_[0]) && !ref($_[0]) && $_[0] =~ /\A(?:linux:[0-9]+|darwin:[A-Za-z0-9 :]{24,32})\z/ }
+sub _under { return $_[0] eq $_[1] || index($_[0],"$_[1]/")==0 }
+sub _chain {
+    my ($path,$canonical)=@_; my $p='';
+    for my $c (split m{/+},$path) {
+        next unless length $c; _fail() if $c eq '.' || $c eq '..'; $p.="/$c";
+        my @s=lstat($p); _fail() unless @s;
+        if (S_ISLNK($s[2])) {
+            _fail() unless !$canonical && $s[4]==0 && ($p eq '/tmp' || $p eq '/var');
+            next;
+        }
+        _fail() unless S_ISDIR($s[2]) && ($s[4]==0 || $s[4]==$<);
+        my $sticky=$s[4]==0 && ($s[2]&01000) && (abs_path($p)//'') eq (abs_path('/tmp')//'');
+        _fail() if ($s[2]&0022) && !$sticky;
+    }
+}
+sub _base {
+    my ($root)=@_; $root=abs_path($root)//_fail();
+    _fail() if $root =~ /[\x00-\x1f\x7f]/;
+    my $base;
+    if (exists $ENV{TMPDIR}) { $base=$ENV{TMPDIR}; _fail() unless length $base }
+    elsif ($^O eq 'darwin') {
+        my ($rc,$s)=_command('/usr/bin/getconf','DARWIN_USER_TEMP_DIR'); _fail() if $rc;
+        $s =~ s/\n\z//; $base=$s;
+    } elsif ($^O eq 'linux') {
+        my $x=$ENV{XDG_RUNTIME_DIR}//''; my @x=length($x) ? lstat($x) : ();
+        if (@x && S_ISDIR($x[2]) && $x[4]==$< && ($x[2]&07777)==0700) { $base=$x }
+        else {
+            $base="/tmp/loomy-$<";
+            unless (lstat($base)) { my $u=umask 0077; my $ok=mkdir($base,0700); umask $u; _fail() unless $ok }
+        }
+    } else { _fail() }
+    _fail() unless defined($base) && $base =~ m{\A/} && $base !~ /[\x00-\x1f\x7f]/;
+    $base =~ s{/+\z}{}; _fail() unless length $base;
+    _chain($base,0);
+    my @s=lstat($base); _fail() unless @s && S_ISDIR($s[2]) && $s[4]==$< && ($s[2]&07777)==0700;
+    my $real=abs_path($base)//_fail(); _chain($real,1);
+    _fail() if _under($real,$root);
+    # Read-only policy is the sole identity/policy reader. It cannot create or repair state.
+    my $lib=abs_path(__FILE__); $lib =~ s{/[^/]+$}{};
+    require "$lib/content-policy.pl";
+    my $snapshot=Loomy::ContentPolicy::policy_snapshot($root);
+    _fail() unless ref($snapshot) eq 'HASH';
+    for my $p ("$root/.loomy", "$root/.loomy/logs") {
+        my $r=abs_path($p); _fail() if defined($r) && _under($real,$r);
+    }
+    # Common home sync roots are excluded even when they are outside this project.
+    my @pw=getpwuid($<); _fail() unless @pw && defined($pw[7]);
+    for my $p ('Library/Mobile Documents','Library/CloudStorage','Dropbox','Google Drive','OneDrive') {
+        my $r=abs_path($pw[7]."/$p");
+        _fail() if defined($r) && _under($real,$r);
+    }
+    sysopen my $h,$real,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my @f=stat($h); _fail() unless _same_inode(\@s,\@f) && _matches(\@f,_idstat(\@s),'dir');
+    return ($real,$h,_idstat(\@f),$root);
+}
+sub _check_dir {
+    my ($path,$id)=@_; my @s=lstat($path); _fail() unless _matches(\@s,$id,'dir');
+    _chain($path,1); return 1;
+}
+sub _open_member {
+    my ($ctx,$name,$write)=@_;
+    _fail() unless exists $ctx->{meta}{files}{$name};
+    _check_dir($ctx->{dir},$ctx->{meta}{directory});
+    my $p="$ctx->{dir}/$name"; my @s=lstat($p); my $id=$ctx->{meta}{files}{$name};
+    _fail() unless _matches(\@s,$id,'file');
+    sysopen my $h,$p,($write ? O_RDWR : O_RDONLY)|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my @f=stat($h); _fail() unless _matches(\@f,$id,'file');
+    if ($write) { truncate($h,0) && seek($h,0,0) or _fail() }
+    return $h;
+}
+sub _finish_member {
+    my ($ctx,$name,$h)=@_; my @s=stat($h); _fail() unless _matches(\@s,$ctx->{meta}{files}{$name},'file');
+    _close($h); _check_dir($ctx->{dir},$ctx->{meta}{directory});
+    @s=lstat("$ctx->{dir}/$name"); _fail() unless _matches(\@s,$ctx->{meta}{files}{$name},'file');
+}
+sub _metadata {
+    my ($dir,$live)=@_; _fail() unless defined($dir) && $dir =~ m{\A/} && $dir !~ /[\x00-\x1f\x7f]/;
+    my $real=abs_path($dir)//_fail(); _fail() unless $real eq $dir; _chain($real,1);
+    my @d=lstat($real); _fail() unless @d && S_ISDIR($d[2]) && $d[4]==$< && ($d[2]&07777)==0700;
+    sysopen my $lock,"$real/lock",O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my @ls=lstat("$real/lock"); my @lf=stat($lock);
+    _fail() unless _same_inode(\@ls,\@lf) && S_ISREG($lf[2]) && $lf[4]==$< && $lf[3]==1 && ($lf[2]&07777)==0600;
+    my $header=''; while (defined(my $b=_read_chunk($lock))) { $header.=$b; _fail() if length($header)>4096 }
+    my $att=eval {$JSON->decode($header)}; _fail() unless ref($att) eq 'HASH' && ref($att->{metadata}) eq 'ARRAY' && ($att->{sha256}//'') =~ /\A[0-9a-f]{64}\z/;
+    my @ms=lstat("$real/metadata"); _fail() unless _matches(\@ms,$att->{metadata},'file');
+    sysopen my $mh,"$real/metadata",O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my @mf=stat($mh); _fail() unless _matches(\@mf,$att->{metadata},'file');
+    my $raw=''; while (defined(my $b=_read_chunk($mh))) { $raw.=$b; _fail() if length($raw)>16384 } _close($mh);
+    _fail() unless sha256_hex($raw) eq $att->{sha256};
+    my $m=eval {$JSON->decode($raw)}; _fail() unless ref($m) eq 'HASH' && ($m->{version}//0)==1 && ($m->{uid}//-1)==$<
+        && _valid_birth($m->{birth}) && _valid_birth($m->{sponsor_birth}) && ref($m->{files}) eq 'HASH'
+        && keys(%{$m->{files}})==@FILES && !grep {!exists($m->{files}{$_})} @FILES;
+    _fail() unless _matches(\@d,$m->{directory},'dir') && _matches(\@lf,$m->{lock},'file');
+    _check_dir($m->{base},$m->{base_identity});
+    my $machine=_machine();
+    for (qw(host boot namespace)) { _fail() unless defined($m->{$_}) && $m->{$_} eq $machine->{$_} }
+    for (qw(pid sponsor)) { _fail() unless defined($m->{$_}) && $m->{$_} =~ /\A[1-9][0-9]{0,9}\z/ }
+    if ($live) {
+        _fail() unless (_birth($m->{pid})//'') eq $m->{birth} && (_birth($m->{sponsor})//'') eq $m->{sponsor_birth};
+        if (flock($lock,LOCK_EX|LOCK_NB)) { flock($lock,LOCK_UN); _fail() }
+        _fail() unless $!{EWOULDBLOCK} || $!{EAGAIN};
+    }
+    return {dir=>$real,meta=>$m,lock=>$lock,metadata_identity=>$att->{metadata}};
+}
+sub _tree_cleanup {
+    my ($path,$top,$verify)=@_; my @s=lstat($path); _fail() unless @s && $s[4]==$<;
+    if (S_ISDIR($s[2])) {
+        _fail() unless ($s[2]&07777)==0700;
+        sysopen my $dh,$path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail(); my @f=stat($dh); _fail() unless _same_inode(\@s,\@f);
+        sysopen my $cwd,'.',O_RDONLY or _fail(); chdir($dh) or _fail();
+        if ($top && !$verify) {
+            # Keep recovery evidence until all provider-created and raw members have been removed.
+            for my $n ('config',@FILES,'metadata','lock') { _tree_cleanup($n,0,0) if lstat($n) }
+        } else {
+            opendir my $d,'.' or _fail();
+            while (defined(my $n=readdir($d))) { next if $n eq '.' || $n eq '..'; _tree_cleanup($n,0,$verify) }
+            closedir($d) or _fail();
+        }
+        chdir($cwd) or _fail(); _close($cwd);
+        my @after=lstat($path); _fail() unless _same_inode(\@s,\@after);
+        _close($dh); rmdir($path) or _fail() unless $verify;
+    } else {
+        _fail() unless S_ISREG($s[2]) && $s[3]==1 && ($s[2]&07777)==0600;
+        sysopen my $h,$path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail(); my @f=stat($h); _fail() unless _same_inode(\@s,\@f);
+        my @after=lstat($path); _fail() unless _same_inode(\@s,\@after); unlink($path) or _fail() unless $verify; _close($h);
+    }
+}
+sub _cleanup {
+    my ($ctx,$stale)=@_; _check_dir($ctx->{dir},$ctx->{meta}{directory});
+    _check_dir($ctx->{meta}{base},$ctx->{meta}{base_identity});
+    for my $n (@FILES) { my @s=lstat("$ctx->{dir}/$n"); next if $stale && !@s; _fail() unless _matches(\@s,$ctx->{meta}{files}{$n},'file') }
+    my @s=lstat("$ctx->{dir}/metadata"); _fail() unless _matches(\@s,$ctx->{metadata_identity},'file');
+    @s=lstat("$ctx->{dir}/lock"); _fail() unless _matches(\@s,$ctx->{meta}{lock},'file');
+    # Provider-created config is restricted to the separately pinned private directory.
+    @s=lstat("$ctx->{dir}/config"); _fail() unless ($stale && !@s) || _matches(\@s,$ctx->{meta}{config},'dir');
+    my %allowed=map {$_=>1} (@FILES,qw(metadata lock config));
+    opendir my $members,$ctx->{dir} or _fail();
+    while (defined(my $n=readdir($members))) { next if $n eq '.' || $n eq '..'; _fail() unless $allowed{$n} }
+    closedir($members) or _fail();
+    sysopen my $base,$ctx->{meta}{base},O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
+    my @bs=stat($base); _fail() unless _matches(\@bs,$ctx->{meta}{base_identity},'dir');
+    sysopen my $cwd,'.',O_RDONLY or _fail(); chdir($base) or _fail();
+    my ($leaf)=$ctx->{dir}=~m{/([^/]+)\z};
+    _tree_cleanup($leaf,1,1); _tree_cleanup($leaf,1,0);
+    chdir($cwd) or _fail(); _close($cwd); _close($base);
+}
+sub _reap {
+    my ($base)=@_; opendir my $d,$base or _fail(); my $reported=0;
+    while (defined(my $n=readdir($d))) {
+        next unless $n =~ /\A\Q$LEASE_PREFIX\E[0-9a-f]{32}\z/;
+        my $ctx=eval {_metadata("$base/$n",0)};
+        if (!$ctx) { $reported=1; next }
+        unless (flock($ctx->{lock},LOCK_EX|LOCK_NB)) { next }
+        # A dead owner alone says nothing about reparented provider workers.
+        my $q=eval {my $h=_open_member($ctx,'quiescent',0); my $b=_read_chunk($h)//''; _finish_member($ctx,'quiescent',$h); $b};
+        unless (defined($q) && $q eq "workers-stopped-and-reaped\n") { $reported=1; next }
+        # Any existing PID is skipped, including reuse. Death is never inferred from a birth mismatch.
+        my $dead=eval {!defined(_birth($ctx->{meta}{pid})) && !defined(_birth($ctx->{meta}{sponsor}))};
+        if (!$dead || $@) { $reported=1; next }
+        eval {_cleanup($ctx,1);1} or $reported=1;
+    }
+    closedir($d) or _fail();
+    print STDERR _diagnostic('LEFT','Unverifiable execution scratch was left untouched.') if $reported;
+}
+sub lease {
+    my ($root,$sponsor)=@_; local $SIG{PIPE}='IGNORE'; local $SIG{XFSZ}='IGNORE';
+    my $machine=_machine(); my $birth=_birth($$)//_fail(); my $sb=_birth($sponsor)//_fail();
+    my ($base,$bh,$bid,$realroot)=_base($root); _reap($base);
+    sysopen my $random,'/dev/urandom',O_RDONLY|O_NOFOLLOW or _fail(); my $r='';
+    my $n=sysread($random,$r,16); _close($random); _fail() unless defined($n) && $n==16;
+    my $dir="$base/$LEASE_PREFIX".unpack('H*',$r);
+    _check_dir($base,$bid); my $u=umask 0077; my $made=mkdir($dir,0700); umask $u; _fail() unless $made;
+    my (@ds,$lock,%ids,$config); my $ctx; my $creation_mask=umask 0077; my $ok=eval {
+        @ds=lstat($dir); _fail() unless S_ISDIR($ds[2]) && $ds[4]==$< && ($ds[2]&07777)==0700;
+        sysopen $lock,"$dir/lock",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or _fail(); flock($lock,LOCK_EX) or _fail();
+        for my $name (@FILES) { sysopen my $h,"$dir/$name",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or _fail(); my @s=stat($h); $ids{$name}=_idstat(\@s); _close($h) }
+        mkdir("$dir/config",0700) or _fail(); my @cs=lstat("$dir/config");
+        my @ls=stat($lock); my $meta={version=>1,uid=>$<,pid=>$$,birth=>$birth,sponsor=>0+$sponsor,sponsor_birth=>$sb,
+            %$machine,root=>$realroot,base=>$base,base_identity=>$bid,directory=>_idstat(\@ds),lock=>_idstat(\@ls),config=>_idstat(\@cs),files=>\%ids};
+        sysopen my $mh,"$dir/metadata",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or _fail(); my @ms=stat($mh);
+        my $raw=$JSON->encode($meta); _write($mh,$raw); _close($mh);
+        _write($lock,$JSON->encode({metadata=>_idstat(\@ms),sha256=>sha256_hex($raw)}));
+        $ctx={dir=>$dir,meta=>$meta,lock=>$lock,metadata_identity=>_idstat(\@ms)};
+        _check_dir($base,$bid); _check_dir($dir,$meta->{directory}); 1;
+    };
+    umask $creation_mask;
+    if (!$ok) { die $DIAG }
+    my $stopping=0;
+    local $SIG{$_}=sub {$stopping=1} for qw(INT TERM HUP QUIT ALRM USR1 USR2);
+    _write(\*STDOUT,"$dir\n");
+    my $flags=fcntl(STDOUT,F_GETFL,0); _fail() unless defined($flags) && fcntl(STDOUT,F_SETFL,$flags|O_NONBLOCK);
+    my $closed=0;
+    while (!$stopping) {
+        my $alive=eval {(_birth($sponsor)//'') eq $sb}; last unless $alive;
+        my $w=syswrite(STDOUT,'.');
+        if (!defined $w) { if ($!{EPIPE}) { $closed=1; last } _fail() unless $!{EAGAIN} || $!{EWOULDBLOCK} }
+        elsif ($w!=1) { _fail() }
+        sleep 0.1;
+    }
+    # Only explicit pipe closure after the sponsor stopped/reaped its workers authorizes deletion.
+    # A killed sponsor cannot attest descendant quiescence; leave recovery evidence rather than guess.
+    unless ($closed) { print STDERR _diagnostic('HOLD','Execution scratch cleanup is pending verified worker quiescence.'); _close($lock); _close($bh); return 1 }
+    my $qh=_open_member($ctx,'quiescent',1); _write($qh,"workers-stopped-and-reaped\n"); _finish_member($ctx,'quiescent',$qh);
+    _cleanup($ctx); _close($lock); _close($bh); return 0;
+}
+
+# JSON strings are decoded incrementally; only selected scalar metadata is retained.
+sub _fill {
+    my ($p)=@_; return 1 if length $p->{buf}; return 0 if $p->{eof};
+    my $b=_read_chunk($p->{in}); if (!defined $b) { $p->{eof}=1; return 0 }
+    $p->{max_read}=length($b) if length($b)>$p->{max_read}; $p->{buf}=$b;
+    $p->{raw_window}.=$b; substr($p->{raw_window},0,length($p->{raw_window})-$ERROR_LIMIT,'') if length($p->{raw_window})>$ERROR_LIMIT;
+    return 1;
+}
+sub _peek { my ($p)=@_; return _fill($p) ? substr($p->{buf},0,1) : '' }
+sub _take { my ($p)=@_; die "invalid provider JSON\n" unless _fill($p); return substr($p->{buf},0,1,'') }
+sub _space { my ($p)=@_; while (_fill($p)) { $p->{buf}=~s/\A[ \t\r\n]+//; last if length($p->{buf}) } }
+sub _meta_add { my ($p,$n)=@_; $p->{metadata}+=$n; die "provider metadata exceeds limit\n" if $p->{metadata}>$META_LIMIT }
+sub _string {
+    my ($p,$sink,$limit)=@_; die "invalid provider JSON\n" unless _take($p) eq '"';
+    my ($out,$pending,$utf) = ('','',''); my $size=0;
+    my $emit=sub {
+        my ($b,$final)=@_; $size+=length($b); die "provider metadata exceeds limit\n" if defined($limit) && $size>$limit;
+        my $v=$utf.$b; my $copy=$v; eval {decode('UTF-8',$copy,FB_QUIET)};
+        die "invalid provider Unicode\n" if $@ || length($copy)>3;
+        my $valid=substr($v,0,length($v)-length($copy)); $utf=$copy;
+        if ($final) { die "invalid provider Unicode\n" if length $utf }
+        if ($sink) { $sink->($valid) if length $valid } else { $out.=$valid if defined $limit }
+    };
+    while (1) {
+        die "invalid provider JSON\n" unless _fill($p);
+        if ($p->{buf}=~s/\A([^"\\\x00-\x1f]+)//s) { $emit->($1,0); next }
+        my $c=_take($p);
+        if ($c eq '"') { $emit->('',1); return ($out,$size) }
+        die "invalid provider JSON\n" unless $c eq '\\';
+        my $e=_take($p); my %esc=('"'=>'"','\\'=>'\\','/'=>'/',b=>"\b",f=>"\f",n=>"\n",r=>"\r",t=>"\t");
+        if (exists $esc{$e}) { $emit->($esc{$e},0); next }
+        die "invalid provider escape\n" unless $e eq 'u';
+        my $hex=join('',map {_take($p)} 1..4); die "invalid provider escape\n" unless $hex =~ /\A[0-9a-fA-F]{4}\z/;
+        my $u=hex($hex);
+        if ($u>=0xd800 && $u<=0xdbff) {
+            die "invalid provider surrogate\n" unless _take($p) eq '\\' && _take($p) eq 'u';
+            my $low=join('',map {_take($p)} 1..4); die "invalid provider surrogate\n" unless $low =~ /\A[0-9a-fA-F]{4}\z/ && hex($low)>=0xdc00 && hex($low)<=0xdfff;
+            $u=0x10000+(($u-0xd800)<<10)+(hex($low)-0xdc00);
+        } elsif ($u>=0xdc00 && $u<=0xdfff) { die "invalid provider surrogate\n" }
+        $emit->(encode('UTF-8',chr($u)),0);
+    }
+}
+sub _selected {
+    my ($path)=@_; my $key=join('.',@$path);
+    return $key =~ /\A(?:type|subtype|is_error|total_cost_usd|costBasis|(?:usage\.)?(?:input_tokens|cached_input_tokens|cache_read_input_tokens|cache_creation_input_tokens|output_tokens|ephemeral_5m_input_tokens)|error\.message|message)\z/
+        || $key =~ /(?:\A|\.)costBasis\z/;
+}
+sub _record {
+    my ($p,$key,$value,$type)=@_;
+    if ($key =~ /(?:\A|\.)costBasis\z/) { $p->{cost_unknown}=1 if $type eq 'string' && $value eq 'unknown'; return }
+    _meta_add($p,length($key)); $p->{values}{$key}=$value; $p->{types}{$key}=$type;
+}
+sub _value {
+    my ($p,$path,$depth)=@_; die "provider metadata exceeds limit\n" if $depth>$DEPTH_LIMIT || ++$p->{nodes}>$NODE_LIMIT;
+    _space($p); my $c=_peek($p); my $key=join('.',@$path);
+    die "invalid provider numeric field\n" if ($c eq '{' || $c eq '[') && _selected($path)
+        && $key =~ /(?:\A|\.)(?:input_tokens|cached_input_tokens|cache_read_input_tokens|cache_creation_input_tokens|output_tokens|ephemeral_5m_input_tokens|total_cost_usd)\z/;
+    if ($c eq '{') {
+        _take($p); _space($p); return _take($p) if _peek($p) eq '}';
+        my %seen;
+        while (1) {
+            die "invalid provider object\n" unless _peek($p) eq '"'; my ($name,$bytes)=_string($p,undef,$KEY_LIMIT);
+            die "duplicate provider key\n" if $seen{$name}++;
+            _meta_add($p,$bytes+1); _space($p); die "invalid provider object\n" unless _take($p) eq ':';
+            _value($p,[@$path,$name],$depth+1); _space($p); my $s=_take($p); last if $s eq '}'; die "invalid provider object\n" unless $s eq ','; _space($p);
+        }
+    } elsif ($c eq '[') {
+        _take($p); _space($p); return _take($p) if _peek($p) eq ']'; my $i=0;
+        while (1) { _value($p,[@$path,$i++],$depth+1); _space($p); my $s=_take($p); last if $s eq ']'; die "invalid provider array\n" unless $s eq ','; _space($p) }
+    } elsif ($c eq '"') {
+        if ($p->{family} eq 'claude' && $key eq 'result') {
+            die "duplicate provider result\n" if $p->{result_seen}++;
+            _string($p,sub {_write($p->{result},$_[0]); $p->{result_bytes}+=length($_[0]); _window($p,$_[0])},undef);
+        } else {
+            my $selected=_selected($path); my ($v,$bytes)=_string($p,undef,$selected ? $ERROR_LIMIT : undef);
+            if ($selected) { _meta_add($p,$bytes); _record($p,$key,$v,'string') }
+        }
+    } else {
+        my $v=''; while ((_peek($p)//'') =~ /[A-Za-z0-9+\.\-]/ && length(_peek($p))) { $v.=_take($p); die "provider scalar exceeds limit\n" if length($v)>128 }
+        die "invalid provider scalar\n" unless $v =~ /\A(?:null|true|false|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\z/;
+        _meta_add($p,length($v)); _record($p,$key,$v,$v =~ /\A(?:true|false)\z/ ? 'boolean' : $v eq 'null' ? 'null' : 'number') if _selected($path);
+    }
+}
+sub _window { my ($p,$b)=@_; $p->{window}.=$b; substr($p->{window},0,length($p->{window})-$ERROR_LIMIT,'') if length($p->{window})>$ERROR_LIMIT }
+sub _num {
+    my ($v,$type)=@_; return 0 unless defined $v;
+    die "invalid provider token counter\n" unless ($type//'') eq 'number' && $v =~ /\A(?:0|[1-9][0-9]{0,15})\z/ && $v<=9007199254740991;
+    return 0+$v;
+}
+sub _cost {
+    my ($v,$type)=@_; return 0 unless defined $v;
+    die "invalid provider cost\n" unless ($type//'') eq 'number' && $v =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z/ && $v<=9007199254740991;
+    return 0+$v;
+}
+sub parse_handles {
+    my ($family,$events,$last,$stderr,$result,$error,$status)=@_;
+    die "unsupported provider\n" unless $family eq 'claude' || $family eq 'codex';
+    my $p={family=>$family,in=>$events,result=>$result,buf=>'',eof=>0,max_read=>0,metadata=>0,max_metadata=>0,nodes=>0,values=>{},types=>{},cost_unknown=>0,window=>'',raw_window=>'',result_bytes=>0,result_seen=>0,saw_json=>0};
+    my $facts={parse_ok=>1,failed=>$status ? 1 : 0,is_error=>0,tokens_in=>0,tokens_cached=>0,tokens_cwrite=>0,tokens_out=>0,cost_usd=>0,cost_unknown=>0,tokens_w5=>0,result_bytes=>0,capture_state=>'off'};
+    my $terminal=''; my $frames=0; my $saved_error='';
+    my $ok=eval {
+        while (1) {
+            _space($p); last unless length _peek($p);
+            die "invalid provider JSON root\n" unless _peek($p) eq '{';
+            $p->{saw_json}=1;
+            $p->{metadata}=0; $p->{nodes}=0; $p->{values}={}; $p->{types}={}; $p->{cost_unknown}=0; _value($p,[],0); ++$frames;
+            $p->{max_metadata}=$p->{metadata} if $p->{metadata}>$p->{max_metadata};
+            my $v=$p->{values}; my $t=$p->{types}; my $type=$v->{type}//'';
+            if ($family eq 'claude') {
+                die "multiple provider result objects\n" if $frames>1;
+                die "invalid provider result envelope\n" unless $type eq 'result' && ($t->{type}//'') eq 'string' && defined($v->{is_error}) && ($t->{is_error}//'') eq 'boolean';
+                $facts->{is_error}=($v->{is_error}//'') eq 'true' || ($v->{subtype}//'') =~ /\Aerror/ ? 1 : 0;
+                $facts->{tokens_in}=_num($v->{'usage.input_tokens'}//$v->{input_tokens},$t->{'usage.input_tokens'}//$t->{input_tokens});
+                $facts->{tokens_cached}=_num($v->{'usage.cache_read_input_tokens'}//$v->{cache_read_input_tokens},$t->{'usage.cache_read_input_tokens'}//$t->{cache_read_input_tokens});
+                $facts->{tokens_cwrite}=_num($v->{'usage.cache_creation_input_tokens'}//$v->{cache_creation_input_tokens},$t->{'usage.cache_creation_input_tokens'}//$t->{cache_creation_input_tokens});
+                $facts->{tokens_out}=_num($v->{'usage.output_tokens'}//$v->{output_tokens},$t->{'usage.output_tokens'}//$t->{output_tokens});
+                $facts->{tokens_w5}=_num($v->{'usage.ephemeral_5m_input_tokens'}//$v->{ephemeral_5m_input_tokens},$t->{'usage.ephemeral_5m_input_tokens'}//$t->{ephemeral_5m_input_tokens});
+                $facts->{cost_usd}=_cost($v->{total_cost_usd},$t->{total_cost_usd});
+                $facts->{cost_unknown}=$p->{cost_unknown};
+            } else {
+                if ($type eq 'turn.started') { $terminal=''; $saved_error='' }
+                if ($type eq 'error' || $type eq 'turn.failed') { $saved_error=$v->{'error.message'}//$v->{message}//$saved_error; substr($saved_error,0,length($saved_error)-$ERROR_LIMIT,'') if length($saved_error)>$ERROR_LIMIT }
+                if ($type eq 'turn.failed' || $type eq 'turn.completed') { $terminal=$type }
+                if ($type eq 'turn.completed') {
+                    $facts->{tokens_in}+=_num($v->{'usage.input_tokens'},$t->{'usage.input_tokens'}); $facts->{tokens_cached}+=_num($v->{'usage.cached_input_tokens'},$t->{'usage.cached_input_tokens'}); $facts->{tokens_out}+=_num($v->{'usage.output_tokens'},$t->{'usage.output_tokens'});
+                    for (qw(tokens_in tokens_cached tokens_out)) { die "provider token counter exceeds limit\n" if $facts->{$_}>9007199254740991 }
+                }
+            }
+        }
+        die "missing provider result\n" if $family eq 'claude' && !$p->{result_seen};
+        die "missing provider terminal event\n" if $family eq 'codex' && !$status && $terminal ne 'turn.completed';
+        1;
+    };
+    if (!$ok) {
+        die $@ if $@ =~ /execution stream (?:write|read|close) failed/;
+        if ($status && !$frames && !$p->{saw_json}) {
+            # A CLI may refuse before producing JSON; this is provider failure, not parser retry authority.
+            while (defined(my $b=_read_chunk($events))) { $p->{raw_window}.=$b; substr($p->{raw_window},0,length($p->{raw_window})-$ERROR_LIMIT,'') if length($p->{raw_window})>$ERROR_LIMIT }
+            $p->{window}=$p->{raw_window};
+        } else { $facts->{parse_ok}=0 }
+        $facts->{failed}=1;
+    }
+    $facts->{failed}=1 if $facts->{is_error} || $terminal eq 'turn.failed';
+    if ($family eq 'codex') {
+        die "missing provider result file\n" unless $last;
+        while (defined(my $b=_read_chunk($last))) { _write($result,$b); $p->{result_bytes}+=length($b) }
+        $p->{window}=$saved_error if length $saved_error;
+    }
+    if ($stderr) { while (defined(my $b=_read_chunk($stderr))) { _window($p,$b) } }
+    _write($error,$p->{window}) if $facts->{failed};
+    $facts->{result_bytes}=$p->{result_bytes}; $facts->{max_read_bytes}=$p->{max_read};
+    $facts->{error_window_bytes}=length($p->{window}); $facts->{metadata_max_bytes}=$p->{max_metadata};
+    return $facts;
+}
+sub _read_stream {
+    my ($h,$trim)=@_; my $pending=0;
+    while (defined(my $b=_read_chunk($h))) {
+        if (!$trim) { _write(\*STDOUT,$b); next }
+        if ($b =~ /[^\n]/) {
+            while ($pending) { my $n=$pending>$CHUNK ? $CHUNK : $pending; _write(\*STDOUT,"\n"x$n); $pending-=$n }
+            my $n=$b =~ s/(\n+)\z// ? length($1) : 0; _write(\*STDOUT,$b); $pending=$n;
+        } else { $pending+=length $b }
+    }
+}
+sub _trimmed_size {
+    my ($h)=@_; my @s=stat($h); my $end=$s[7];
+    while ($end) {
+        my $n=$end>$CHUNK ? $CHUNK : $end; seek($h,$end-$n,0) or _fail();
+        my $b=''; my $got=sysread($h,$b,$n); die "execution stream read failed\n" unless defined($got) && $got==$n;
+        my $lf=$b =~ /(\n+)\z/ ? length($1) : 0; $end-=$lf; last if $lf<$n;
+    }
+    seek($h,0,0) or _fail(); return $end;
+}
+sub _cli {
+    my ($cmd,@args)=@ARGV;
+    if (($cmd//'') eq 'lease') { my $rc=eval {lease(@args)}; if ($@) { print STDERR _diagnostic('CREATE',substr($DIAG,0,-1)); return 1 } return $rc }
+    my ($dir,$name,$option)=@args; my $ctx;
+    if (($cmd//'') eq 'parse') { ($option,$dir,$name)=@args }
+    $ctx=_metadata($dir,1);
+    if ($cmd eq 'write') {
+        my $h=_open_member($ctx,$name,1); while (defined(my $b=_read_chunk(\*STDIN))) { _write($h,$b) } _finish_member($ctx,$name,$h);
+    } elsif ($cmd eq 'read' || $cmd eq 'facts' || $cmd eq 'error') {
+        $name=$cmd if $cmd ne 'read'; my $h=_open_member($ctx,$name,0); _read_stream($h,($option//'') =~ /\Atrim-final-lfs?\z/); _finish_member($ctx,$name,$h); _close(\*STDOUT);
+    } elsif ($cmd eq 'path' || $cmd eq 'size') {
+        my $h=_open_member($ctx,$name,0); my @s=stat($h); my $size=($option//'') =~ /\Atrim-final-lfs?\z/ ? _trimmed_size($h) : $s[7]; _finish_member($ctx,$name,$h); _write(\*STDOUT,$cmd eq 'path' ? "$dir/$name\n" : "$size\n"); _close(\*STDOUT);
+    } elsif ($cmd eq 'mkdir') {
+        _fail() unless $name eq 'config'; my @s=lstat("$dir/config"); _fail() unless _matches(\@s,$ctx->{meta}{config},'dir');
+    } elsif ($cmd eq 'capture') {
+        my $limit=$name; _fail() unless defined($limit) && $limit =~ /\A[1-9][0-9]*\z/ && $limit<=$CAPTURE_LIMIT;
+        my $h=_open_member($ctx,'result',0); my $left=$limit+1;
+        while ($left) { my $b=''; my $n=sysread($h,$b,$left>$CHUNK ? $CHUNK : $left); die "execution stream read failed\n" unless defined $n; last unless $n; _write(\*STDOUT,$b); $left-=$n }
+        _finish_member($ctx,'result',$h); _close(\*STDOUT);
+    } elsif ($cmd eq 'parse') {
+        my ($family,$status)=($option,$name); _fail() unless defined($status) && $status =~ /\A[0-9]{1,3}\z/ && $status<=255;
+        my %h; for my $n (qw(events stderr)) { $h{$n}=_open_member($ctx,$n,0) }
+        $h{last}=_open_member($ctx,'last',0) if $family eq 'codex';
+        for my $n (qw(result error facts)) { $h{$n}=_open_member($ctx,$n,1) }
+        my $facts=parse_handles($family,@h{qw(events last stderr result error)},$status);
+        _write($h{facts},$JSON->encode($facts)); for my $n (keys %h) { _finish_member($ctx,$n,$h{$n}) }
+        return $facts->{parse_ok} ? 0 : 1;
+    } else { _fail() }
+    _close($ctx->{lock}); return 0;
+}
+unless (caller) {
+    local $SIG{PIPE}='IGNORE'; local $SIG{XFSZ}='IGNORE';
+    my $rc=eval {_cli()}; if ($@) { print STDERR _diagnostic('STREAM','Execution stream failed safely.'); exit 1 } exit($rc//1);
+}
+1;

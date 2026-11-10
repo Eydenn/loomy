@@ -2,6 +2,7 @@
 # Private results/receipts: fixture grants only, isolated accounts, no real CLI.
 # shellcheck disable=SC2016,SC1112  # child programs and literal French apostrophes
 set -uo pipefail
+umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d /tmp/loomy-content-memory.XXXXXX)"
@@ -13,6 +14,8 @@ for v in $(env | sed -nE 's/^((LOOMY|AI|DELEGATE|STUB)_[A-Z0-9_]*|CLAUDE_PROJECT
   case "$v" in LOOMY_TEST_* ) continue ;; esac
   unset "$v"
 done
+# Wall-stamped bridge events and native validation must use the same clock.
+unset LOOMY_NATIVE_NOW
 mkdir -p "$WORK/home" "$WORK/config/loomy" "$WORK/codex/sessions"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" CODEX_HOME="$WORK/codex"
 export LOOMY_HOME="$REPO" LOOMY_CODEX_BIN="$HERE/stubs/codex" LOOMY_LANG=en LOOMY_UI_LANG=en
@@ -35,6 +38,16 @@ policy() {
 }
 save() { _lm_save "$P" "$1" reviewer gpt-6-luna "${2:-ok}" "${3:-private task}" "${4:-SUMMARY: private summary
 NEXT: private next}"; }
+check 'stdin review classifier preserves outcome and incomplete evidence' bash -c '
+ source "$1/scripts/lib/models.sh"
+ actual=$(printf "STATUS: done\nSUMMARY: complete\nFINDINGS:\n- none\nNEXT: review\n" | ai_result_json_stdin reviewer)
+ [[ "$actual" == '\'',"format":"structured","outcome":"done","review":"incomplete"'\'' ]]
+' _ "$REPO"
+check 'stdin review classifier handles large lines with bounded metadata' bash -c '
+ source "$1/scripts/lib/models.sh"
+ actual=$(python3 -c '\''import sys; sys.stdout.write("x"*1048576+"\nSTATUS: partial\nSUMMARY: checked\nFINDINGS:\n- none\nTRIED:\n- streamed a large line -> preserved\nNEXT: review\n")'\'' | ai_result_json_stdin security)
+ [[ "$actual" == '\'',"format":"structured","outcome":"partial"'\'' ]]
+' _ "$REPO"
 project off
 save off >"$OUT" 2>&1
 check 'off creates a receipt without text or private store' python3 - "$P" <<'PY'
@@ -105,6 +118,15 @@ check 'full refusal exposes original-task requirement and actionable retry' bash
 project size; policy results_max_record_bytes=512
 big="$(printf '%01000d' 0)"; refusal="$(save oversize ok task "$big" 2>&1)"
 check 'oversize refuses whole result, never truncates' bash -c '[[ "$1" == *"result not saved / original task required"* && ! -e "$2/.loomy/memory/private-results-v1/oversize.json" && -f "$2/.loomy/memory/receipts-v1/oversize.json" ]]' _ "$refusal" "$P"
+check 'bridge stdin capture refuses the whole oversize stream with a receipt' bash -c '
+ source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/memory.sh"; source "$1/scripts/lib/usage.sh"
+ ROOT="$2"; DELEG_ID=stream-oversize; ROLE=reviewer; MODEL=gpt-6.1-sol; EFFORT=high; SANDBOX=read-only; STARTED=1
+ TASK="stream task"; LABEL_JSON=""; FORMAT_JSON=""
+ RESUME_DESCRIPTOR=$(printf "%s\0" "$ROLE" codex "$MODEL" "$EFFORT" "$SANDBOX" equilibre "" "" "" "" | _lm_backend descriptor "$ROOT")
+ python3 -c '\''import sys; sys.stdout.write("UNSAVED_STREAM_"*100000)'\'' | ai_delegate_memory_record_stdin ok >"$3" 2>&1
+ grep -q "result not saved / original task required" "$3" &&
+ [[ -f "$ROOT/.loomy/memory/receipts-v1/stream-oversize.json" && ! -e "$ROOT/.loomy/memory/private-results-v1/stream-oversize.json" ]]
+' _ "$REPO" "$P" "$WORK/stream-capture-output"
 project bytes; policy results_max_total_bytes=750
 save first paused; save second paused
 refusal="$(save third 2>&1)"

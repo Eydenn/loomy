@@ -6,6 +6,7 @@
 #   STUB_UNKNOWN_MODELS="…"   refuses those model ids (a model not released yet)
 #   STUB_ARGV_LOG=file        records the exact argument array as JSON
 #   STUB_RESULT_FILE=file    returns this verbatim result (also in structured mode)
+#   STUB_STREAM_BYTES=N     streams a synthetic bounded-memory framing fixture
 set -u
 if [[ -n "${STUB_ARGV_LOG:-}" ]]; then perl -MJSON::PP -e 'print encode_json(\@ARGV)' -- "$@" >"$STUB_ARGV_LOG"; fi
 if [[ -n "${STUB_LOG:-}" ]]; then (IFS=$'\t'; printf 'claude\t%s\n' "$*") >>"$STUB_LOG"; fi
@@ -24,6 +25,11 @@ if [[ -n "${STUB_SLEEP:-}" ]]; then
   sleep "$STUB_SLEEP" &
   stub_sleep_pid=$!
   wait "$stub_sleep_pid"
+fi
+if [[ -n "${STUB_STREAM_BYTES:-}" ]]; then
+  perl "${BASH_SOURCE[0]%/*}/../fixtures/content-bridge-stream.pl" --produce claude \
+    "$STUB_STREAM_BYTES" "${STUB_STREAM_SCENARIO:-success}"
+  exit $?
 fi
 if [[ -n "${STUB_CLAUDE_RESULT_ERROR:-}" ]]; then
   printf '%s' "$STUB_CLAUDE_RESULT_ERROR" | perl -MJSON::PP -0777 -ne 'print encode_json({type=>"result",is_error=>JSON::PP::true,result=>$_}),"\n"'

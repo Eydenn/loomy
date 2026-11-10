@@ -1,6 +1,96 @@
 #!/usr/bin/env bash
-# Records only the launch contract; no provider, personal data or network.
+# Launch, credential and isolated orchestration fixtures; never a real provider or allocator.
 set -eu
+[[ "${LOOMY_TEST_GUARD:-}" == 1 ]] || { echo 'launch fixture requires the test guard' >&2; exit 97; }
+case "${0##*/}" in
+  date)
+    # Explicit date conversion retains its supplied epoch; all current-time reads share one clock.
+    for arg in "$@"; do case "$arg" in -r|-d|-f) exec /bin/date "$@" ;; esac; done
+    case "$(/usr/bin/uname -s)" in
+      Darwin) exec /bin/date -r "${LOOMY_TEST_EPOCH:?}" "$@" ;;
+      *) exec /bin/date -d "@${LOOMY_TEST_EPOCH:?}" "$@" ;;
+    esac ;;
+  perl)
+    for arg in "$@"; do
+      if [[ -n "${STUB_LAUNCH_CANARY:-}" && "$arg" == *"$STUB_LAUNCH_CANARY"* ]]; then
+        echo 'content entered internal launch argv' >&2; exit 96
+      fi
+    done
+    [[ -z "${STUB_LAUNCH_ARGV_LOG:-}" ]] || printf 'internal-argv=clean\n' >>"$STUB_LAUNCH_ARGV_LOG"
+    if [[ "${STUB_LAUNCH_SCRATCH:-}" == 1 && "${1##*/}" == bridge-stream.pl ]]; then
+      shift; action="$1"; scratch="$2"; shift 2
+      # This deliberately tests caller orchestration only, without asserting allocator safety.
+      case "$action" in
+        lease)
+          scratch="$(mktemp -d "${TMPDIR:?}/local-fixture.XXXXXX")"
+          chmod 700 "$scratch"; (umask 077; : >"$scratch/output")
+          _fixture_finish() { trap - EXIT; rm -rf "$scratch"; }
+          trap _fixture_finish EXIT
+          trap '' PIPE
+          printf '%s\n' "$scratch"
+          while sleep 0.02; do printf '.\n' 2>/dev/null || break; done
+          exit 0 ;;
+        mkdir) mkdir -m 700 "$scratch/${1:?}"; exit 0 ;;
+        write)
+          if [[ "${STUB_LAUNCH_WRITE_FAIL:-}" == 1 ]]; then cat >/dev/null; exit 1; fi
+          cat >"$scratch/${1:?}"; exit 0 ;;
+        size|read)
+          [[ "${STUB_LAUNCH_MISSING_OUTPUT:-}" != 1 ]] || exit 1
+          exec /usr/bin/perl -e '
+            use strict; use warnings; my ($action,$file,$mode)=@ARGV;
+            open my $f,"<",$file or die; binmode $f; my $end=-s $f;
+            if (($mode//"") eq "trim-final-lfs") {
+              while ($end>0) {my $n=$end>65536 ? 65536 : $end; seek($f,$end-$n,0) or die;
+                read($f,my $s,$n)==$n or die; $s=~s/\n+\z//; $end-=($n-length($s)); last if length($s)}
+            }
+            if ($action eq "size") {print $end; exit}
+            seek($f,0,0) or die;
+            while ($end>0) {my $n=read($f,my $s,$end>65536 ? 65536 : $end); defined($n)&&$n or die; print $s or die; $end-=$n}
+            close STDOUT or die;
+          ' "$action" "$scratch/${1:?}" "${2:-}" ;;
+      esac
+      echo 'unsupported scratch orchestration fixture' >&2; exit 96
+    fi
+    exec /usr/bin/perl "$@" ;;
+  curl)
+    [[ "${1:-}" == -q ]] || exit 96
+    seen=0
+    while (( $# )); do
+      case "$1" in
+        --config) [[ "${2:-}" == - ]] || exit 96; seen=1; shift ;;
+        -H|--header) echo 'credential entered curl argv' >&2; exit 96 ;;
+      esac
+      [[ -z "${LM_API_TOKEN:-}" || "$1" != *"$LM_API_TOKEN"* ]] || exit 96
+      shift
+    done
+    (( seen )) || exit 96
+    IFS= read -r config || exit 96
+    [[ "$config" == "${STUB_LAUNCH_EXPECT_CONFIG:?}" ]] || exit 96
+    [[ -z "${STUB_LAUNCH_AUTH_LOG:-}" ]] || printf 'auth=config-stdin\n' >>"$STUB_LAUNCH_AUTH_LOG"
+    printf '%s\n' '{"data":[{"id":"embedding-only"},{"id":"user/local-model"}]}'
+    exit 0 ;;
+esac
+
+if [[ -n "${STUB_LAUNCH_EXPECT_TASK:-}" ]]; then
+  found=0
+  for arg in "$@"; do [[ "$arg" != "$STUB_LAUNCH_EXPECT_TASK" ]] || found=$((found+1)); done
+  (( found == 1 )) || exit 96
+  [[ -z "${STUB_LAUNCH_PROVIDER_LOG:-}" ]] || printf 'provider-task=exact\n' >>"$STUB_LAUNCH_PROVIDER_LOG"
+fi
+if [[ "${STUB_LAUNCH_EXPECT_LOCAL:-}" == 1 ]]; then
+  [[ $# == 7 && "$1" == -p && "$2" == --model && "$3" == user/local-model && "$4" == --tools && -z "$5" && "$6" == --strict-mcp-config && "$7" == "$STUB_LAUNCH_EXPECT_TASK" ]] || exit 96
+  [[ -z "${TMPDIR+x}" && -d "${CLAUDE_CONFIG_DIR:-}" && "${ANTHROPIC_AUTH_TOKEN:-}" == "$LM_API_TOKEN" ]] || exit 96
+  [[ "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" == 1 && "${CLAUDE_CODE_MAX_CONTEXT_TOKENS:-}" == 60000 ]] || exit 96
+fi
+if [[ "${STUB_LAUNCH_MODE:-}" == bytes ]]; then
+  exec /usr/bin/perl -e '
+    use strict; use warnings; binmode STDOUT;
+    my $left=$ENV{STUB_LAUNCH_BYTES}//0; my $block="x" x 65536;
+    while ($left>0) {my $n=$left>65536 ? 65536 : $left; print substr($block,0,$n) or die; $left-=$n}
+    print $ENV{STUB_LAUNCH_SUFFIX}//""; print "\n" x ($ENV{STUB_LAUNCH_FINAL_LFS}//0); close STDOUT or die;
+    exit($ENV{STUB_LAUNCH_EXIT}//0);
+  '
+fi
 printf 'delegation=%s\n' "${LOOMY_DELEGATION:-}"
 IFS= read -r input || true
 printf 'input=%s\n' "${input:-}"

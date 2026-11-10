@@ -2478,3 +2478,8 @@ Content boundary: structural storage; local checkpoint locators and private exec
 Unsupported provider output framing; execution boundary remains unverified.	Format de sortie du fournisseur non pris en charge ; le périmètre d’exécution reste non vérifié.
 Provider-created files: not verified; release gate pending.	Fichiers créés par le fournisseur : non vérifiés ; validation avant publication en attente.
 - Execution scratch may contain raw provider output until delegation cleanup.	- Les fichiers temporaires d’exécution peuvent contenir la sortie brute du fournisseur jusqu’au nettoyage de la délégation.
+# R2-T2
+local model token contains an invalid header character	Le jeton du modèle local contient un caractère interdit dans un en-tête.
+Unverifiable execution scratch was left untouched.	Les fichiers temporaires d’exécution non vérifiables ont été laissés intacts.
+Execution scratch cleanup is pending verified worker quiescence.	Le nettoyage des fichiers temporaires d’exécution attend la vérification de l’arrêt des processus de travail.
+Execution stream failed safely.	Le flux d’exécution a été interrompu de façon sûre.

@@ -6,6 +6,7 @@
 #   STUB_LOG=file  records each call (tab-separated arguments)
 #   STUB_RESULT_FILE=file    returns this verbatim result (also in structured mode)
 #   STUB_CODEX_VERSION=VERSION / STUB_CODEX_BROKEN_VERSION=1 controls the meta version query
+#   STUB_STREAM_BYTES=N     streams a synthetic bounded-memory framing fixture
 set -u
 if [[ -n "${STUB_LOG:-}" ]]; then (IFS=$'\t'; printf 'codex\t%s\n' "$*") >>"$STUB_LOG"; fi
 # Interactive session (without exec subcommand): nothing to simulate.
@@ -39,6 +40,11 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+if [[ -n "${STUB_STREAM_BYTES:-}" ]]; then
+  perl "${BASH_SOURCE[0]%/*}/../fixtures/content-bridge-stream.pl" --produce codex \
+    "$STUB_STREAM_BYTES" "${STUB_STREAM_SCENARIO:-success}" "$out"
+  exit $?
+fi
 # Provider-specific errors leave the other CLI usable for failover tests.
 if [[ -n "${STUB_CODEX_CREDITS_DEPLETED:-}" ]]; then
   echo '{"type":"error","message":"workspace_member_credits_depleted"}'; exit 1

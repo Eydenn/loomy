@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # START_MODEL/FINAL_WRITTEN are read by the shared lifecycle.
 # Hands a role to the Codex CLI (codex exec). Bash 3.2 compatible.
 # Used by a Claude Code lead agent in hybrid mode, or by a Codex lead agent to run a role on its routed model.
 #   Roles that write (executor, developer, documenter): workspace-write sandbox, changes land in the working tree.
@@ -95,137 +96,83 @@ DFORMAT="$(ai_delegation_format "$ROOT")"
 $(ai_result_contract)"
 
 loomy_guard_real_cli codex "$CODEX" || exit $?
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/delegate-codex.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
-
-BEFORE=""
-if [[ "$SANDBOX" == "workspace-write" ]] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  BEFORE="$(git -C "$ROOT" status --porcelain)"
-fi
-
-{ t "loomy-delegate-codex: role=%s model=%s effort=%s sandbox=%s profile=%s" "$ROLE" "$MODEL" "$EFFORT" "$SANDBOX" "$AI_PROFILE"; ai_delegate_banner_extra "$REQUESTED" "${O_WHY:-${LOOMY_REQUESTED_MODEL:-}}" "$OFF_ROUTING"; echo; } >&2
-
-if [[ "$SANDBOX" == workspace-write ]] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  ai_delegate_file_snapshot >"$TMP/before-files.json"
-fi
-
 DELEG_ID="$(ai_delegation_id)"
-# exec preserves the PID; a same-second handover must have a distinct lifecycle ID.
+# A same-second handover must have a distinct lifecycle ID.
 [[ -z "${LOOMY_FAILOVER_FROM:-}" ]] || DELEG_ID="$DELEG_ID-codex"
 export LOOMY_EVENT_PARENT_ID="${LOOMY_PARENT_ID:-}"
 export LOOMY_PARENT_ID="$DELEG_ID" LOOMY_ATTEMPT="$DELEG_ID"
 export LOOMY_CLI_MANAGED=1 LOOMY_CLI_ID="$DELEG_ID"
-STARTED="$(date +%s)"
-START_MODEL="$MODEL"
-CHILD_PID=""
-FINAL_WRITTEN=0
-delegate_start_exists() {
-  ai_journal_all "$ROOT" | grep -F "\"type\":\"delegation_start\",\"id\":\"$DELEG_ID\"" >/dev/null
-}
-delegate_final_exists() {
-  ai_journal_all "$ROOT" | grep -F "\"type\":\"delegation\",\"id\":\"$DELEG_ID\"" >/dev/null
-}
-delegate_stop_child() {
-  local attempts=0
-  [[ -n "$CHILD_PID" ]] || return 0
-  kill -TERM -- "-$CHILD_PID" 2>/dev/null || true
-  # The worker group gives its own CLI group 5 s (TERM, then KILL); wait longer than that so this KILL never
-  # pre-empts the worker's and leaves the CLI processes behind.
-  while kill -0 -- "-$CHILD_PID" 2>/dev/null && (( attempts < 40 )); do
-    sleep 0.2
-    attempts=$(( attempts + 1 ))
-  done
-  if kill -0 -- "-$CHILD_PID" 2>/dev/null; then kill -KILL -- "-$CHILD_PID" 2>/dev/null || true; fi
-  wait "$CHILD_PID" 2>/dev/null || true
-  CHILD_PID=""
-}
-delegate_finish() {
-  local signal="$1" exit_code="$2" duration signal_json=""
-  case "$signal" in
-    INT) signal_json=',"signal":2' ;;
-    TERM) signal_json=',"signal":15' ;;
-    HUP) signal_json=',"signal":1' ;;
-  esac
-  trap '' INT TERM HUP
-  trap - EXIT
-  delegate_stop_child
-  if (( ! FINAL_WRITTEN )) && delegate_start_exists && ! delegate_final_exists; then
-    duration=$(( $(date +%s) - STARTED )); (( duration >= 0 )) || duration=0
-    loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"codex\",\"role\":\"$ROLE\",\"family\":\"codex\",\"model\":\"$START_MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"interrupted\",\"outcome\":\"interrupted\"$signal_json,\"duration_s\":$duration,\"tokens_in\":0,\"tokens_cached\":0,\"tokens_out\":0,\"cost_usd\":0,\"cost_source\":\"estimate\",\"files_changed\":0$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-    FINAL_WRITTEN=1
-    ai_delegate_memory_record interrupted
-  fi
-  rm -rf "$TMP"
-  exit "$exit_code"
-}
-trap 'delegate_finish INT 130' INT
-trap 'delegate_finish TERM 143' TERM
-trap 'delegate_finish HUP 129' HUP
-trap 'delegate_finish EXIT "$?"' EXIT
+STARTED="$(date +%s)"; START_MODEL="$MODEL"
+ai_delegate_scratch_start codex || exit 1
+
+{ t "loomy-delegate-codex: role=%s model=%s effort=%s sandbox=%s profile=%s" "$ROLE" "$MODEL" "$EFFORT" "$SANDBOX" "$AI_PROFILE"; ai_delegate_banner_extra "$REQUESTED" "${O_WHY:-${LOOMY_REQUESTED_MODEL:-}}" "$OFF_ROUTING"; echo; } >&2
+
 ai_delegate_memory_start codex
+if [[ "$SANDBOX" == workspace-write ]] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  ai_delegate_file_snapshot | ai_bridge_stream write "$TMP" before-files
+  SNAPSHOT_READY=1
+fi
 loomy_cli_check codex "$ROLE" "$MODEL" || exit $?
 run_codex() {
   unset LOOMY_RESUME_DESCRIPTOR LOOMY_FAILOVER_FROM LOOMY_TASK_REF
   loomy_cli_bridge_exec codex "$ROLE" "$1" -- exec -m "$1" -c "model_reasoning_effort=$EFFORT" -s "$SANDBOX" -C "$ROOT" \
-    --skip-git-repo-check --ephemeral --json -o "$TMP/last.txt" "$PROMPT" </dev/null >"$TMP/log.txt" 2>&1
+    --skip-git-repo-check --ephemeral --json -o "$TMP/last" "$PROMPT" </dev/null
 }
+# Preserve the existing provider-file protocol inside the owned scratch only.
+ai_bridge_stream write "$TMP" last </dev/null
+ai_delegate_stream_start
 set +e
-run_codex "$MODEL" &
+run_codex "$MODEL" >&7 2>&8 7>&- 8>&- 9<&- &
 CHILD_PID=$!
+exec 7>&- 8>&-
 wait "$CHILD_PID"; STATUS=$?
 CHILD_PID=""
+TRANSPORT_FAILED=0
+ai_delegate_stream_wait || TRANSPORT_FAILED=1
+(( TRANSPORT_FAILED == 0 )) || STATUS=1
+PARSE_STATUS=0
+ai_bridge_stream parse codex "$TMP" "$STATUS" || PARSE_STATUS=$?
+ai_delegate_stream_facts || { TRANSPORT_FAILED=1; PARSE_STATUS=1; }
 set -e
-# Classify actual failed results only, never successful agent prose.
-ai_delegate_error codex "$TMP/log.txt" "$STATUS"
-if [[ "$AI_ERROR_FAILED" == 1 ]]; then
+# Storage/framing failures are never provider refusals and never trigger a paid retry.
+if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
+  (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
+  t "Execution scratch write failed; complete output unavailable." >&2; echo >&2
+elif [[ "$AI_ERROR_FAILED" == 1 ]]; then
   (( STATUS != 0 )) || STATUS=1
-  ERROR_CLASS="$(ai_model_error_class "$AI_ERROR_TEXT")"
+  ERROR_CLASS="$(printf '%s' "$AI_ERROR_TEXT" | ai_model_error_class_stdin)"
   case "$ERROR_CLASS" in
     saturated) ai_provider_refusal codex "$AI_ERROR_TEXT"; ai_delegate_provider_guard codex saturated ;;
     model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard codex model ;;
   esac
 fi
 DURATION=$(( $(date +%s) - STARTED ))
-
-# Usage reported by the "turn.completed" events of codex exec --json.
-read -r T_IN T_CACHED T_OUT < <(grep '"turn.completed"' "$TMP/log.txt" | awk '
-  { if (match($0, /"input_tokens":[0-9]+/)) i += substr($0, RSTART+15, RLENGTH-15)
-    if (match($0, /"cached_input_tokens":[0-9]+/)) c += substr($0, RSTART+22, RLENGTH-22)
-    if (match($0, /"output_tokens":[0-9]+/)) o += substr($0, RSTART+16, RLENGTH-16) }
-  END { printf "%d %d %d\n", i, c, o }')
+T_IN="${T_IN:-0}"; T_CACHED="${T_CACHED:-0}"; T_OUT="${T_OUT:-0}"
 COST="$(ai_cost_estimate "$MODEL" "$(( T_IN - T_CACHED ))" "$T_CACHED" "$T_OUT")"
-
-CHANGED=0
-if [[ $STATUS -eq 0 && "$SANDBOX" == "workspace-write" ]] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  AFTER="$(git -C "$ROOT" status --porcelain)"
-  CHANGED="$(diff <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") | grep -c '^> ' || true)"
-fi
-
-RESULT="ok"; [[ $STATUS -ne 0 ]] && RESULT="error"
+ai_delegate_changed_files
+RESULT="ok"; [[ $STATUS -eq 0 ]] || RESULT="error"
 FORMAT_JSON=""
-if [[ "$DFORMAT" == "structured" && "$RESULT" == "ok" ]]; then
-  FORMAT_JSON="$(ai_result_json "$ROLE" "$(cat "$TMP/last.txt" 2>/dev/null)")"
+if [[ "$DFORMAT" == structured && "$RESULT" == ok ]]; then
+  FORMAT_JSON="$(ai_bridge_stream read "$TMP" result | ai_result_json_stdin "$ROLE")"
 fi
 loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"codex\",\"role\":\"$ROLE\",\"family\":\"codex\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$T_IN,\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":${COST:-0},\"cost_source\":\"estimate\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
 FINAL_WRITTEN=1
-# Structural receipt and, when authorized, a separate private task/result.
-ai_delegate_memory_record "$RESULT" "$(cat "$TMP/last.txt" 2>/dev/null || true)"
+# Private capture has its own bounded stdin protocol and independent policy check.
+if (( PARSE_STATUS == 0 )); then ai_bridge_stream read "$TMP" result | ai_delegate_memory_record_stdin "$RESULT"
+else ai_delegate_memory_record "$RESULT"; fi
 
 if [[ $STATUS -ne 0 ]]; then
   t "loomy-delegate-codex: codex exec failed (code %s). Last log lines:" "$STATUS" >&2; echo >&2
-  tail -20 "$TMP/log.txt" >&2
+  ai_bridge_stream read "$TMP" events | tail -20 >&2
+  ai_bridge_stream read "$TMP" stderr | tail -20 >&2
   exit "$STATUS"
 fi
-
-cat "$TMP/last.txt"
-echo
-
-if [[ "$SANDBOX" == "workspace-write" ]] && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  if [[ "$CHANGED" != "0" ]]; then
+ai_bridge_stream read "$TMP" result
+printf '\n'
+if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 ]]; then
+  if [[ "$CHANGED" != 0 ]]; then
     t "loomy-delegate-codex: the working tree changed — review with 'git diff' before accepting:" >&2; echo >&2
-    diff <(printf '%s\n' "$BEFORE") <(printf '%s\n' "$AFTER") | sed -n 's/^> /  /p' >&2 || true
-  else
-    t "loomy-delegate-codex: no file modified." >&2; echo >&2
-  fi
+    ai_delegate_changed_file_text >&2
+  else t "loomy-delegate-codex: no file modified." >&2; echo >&2; fi
 fi
 t "loomy-delegate-codex: %ss · input tokens %s (%s cached), output %s · estimated cost \$%s" "$DURATION" "$T_IN" "$T_CACHED" "$T_OUT" "${COST:-?}" >&2; echo >&2

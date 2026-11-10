@@ -33,8 +33,11 @@ _sk_valid() { [[ "$1" =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; }
 # skills_line <name>: the catalog line of a skill (name|source|path|commit|license|auto|keywords|summary).
 skills_line() { _sk_valid "$1" || return 0; grep -v '^#' "$(skills_catalog)" | grep -v '^date=' | awk -F'|' -v n="$1" '$1 == n { print; exit }'; }
 
-# skills_lock_line <root> <name>: the lock line of a skill (name|source|path|commit|license|date|reason|analysis).
-skills_lock_line() { [[ -f "$1/.loomy/skills.lock" ]] && awk -F'|' -v n="$2" '$1 == n { print; exit }' "$1/.loomy/skills.lock"; return 0; }
+# skills_lock_line <root> <name>: a locally readable lock row, without migration.
+# New rows: name|source|path|commit|license|date|reason_code|analysis_code|script_count|network|deletes|commands|credentials.
+# Reason: user, project[:<closed type>], task:<positive ID>, legacy, unknown. Analysis: scanned, legacy, unknown.
+# Counts are unsigned decimal or unknown; capability flags are yes, no, unknown. The first six columns stay stable.
+skills_lock_line() { _sk_valid "$2" || return 0; [[ -f "$1/.loomy/skills.lock" ]] && awk -F'|' -v n="$2" '$1 == n { print; exit }' "$1/.loomy/skills.lock"; return 0; }
 
 # skills_installed <root> <name>: true when the lock holds it.
 skills_installed() { [[ -n "$(skills_lock_line "$1" "$2")" ]]; }
@@ -76,6 +79,7 @@ skills_auto_for_values() {
 # skills_auto_for <root>: compatibility wrapper for an existing brief, including the legacy traits fallback.
 skills_auto_for() {
   local r="$1" type traits d1
+  export -n type traits d1
   type="$(_sk_brief "$r" type)"; traits="$(_sk_brief "$r" traits)"; [[ -n "$traits" ]] || traits="$(_sk_brief "$r" sensitive)"
   d1="$(_sk_brief "$r" detail1)"
   skills_auto_for_values "$type" "$traits" "$d1"
@@ -86,6 +90,7 @@ skills_auto_for() {
 # installed yet.
 skills_suggest() {
   local r="$1" txt max="${3:-2}"
+  export -n txt
   # Lower case; every character that isn't a letter, a digit or . + # becomes a space: keywords match whole words.
   txt="$(builtin printf '%s' "$2" | tr '[:upper:]' '[:lower:]' | sed 's/[^[:alnum:]àâäçéèêëîïôöùûüÿœ.+#]/ /g')"
   builtin printf '%s\0' " $txt " | perl -e '
@@ -170,10 +175,10 @@ _sk_fetch() {
   return 0
 }
 
-# skills_analyse <folder>: what the skill can do on the machine, in one line (scripts, network, deletions, commands
-# run, credentials it asks for). Only the code it ships is searched (its instructions describe commands).
-skills_analyse() {
+# _sk_analyse_values <folder>: typed facts about shipped code, never generated analysis prose.
+_sk_analyse_values() {
   local d="$1" n net=no del=no run=no cred=no files
+  export -n files
   files="$(find "$d" -type f \( -name '*.py' -o -name '*.sh' -o -name '*.js' -o -name '*.ts' -o -name '*.mjs' -o -name '*.rb' \) 2>/dev/null)"
   n="$(printf '%s' "$files" | grep -c . || true)"
   if [[ -n "$files" ]]; then
@@ -184,8 +189,169 @@ skills_analyse() {
   # Credentials the skill asks the user for (an environment variable such as SENTRY_AUTH_TOKEN), read in its
   # instructions only: its reference documents quote keys as examples.
   grep -qsE '(^|[^A-Za-z0-9_])[A-Z][A-Z0-9]*_(AUTH_TOKEN|API_KEY|ACCESS_TOKEN|API_TOKEN)([^A-Za-z0-9_]|$)' "$d/SKILL.md" && cred=yes
-  printf '%s script(s) · network %s · deletes files %s · runs commands %s%s' "$n" "$net" "$del" "$run" "$( [[ "$cred" == yes ]] && echo " · credentials")"
+  builtin printf 'scanned|%s|%s|%s|%s|%s' "$n" "$net" "$del" "$run" "$cred"
 }
+
+# _sk_t: libraries also work when the caller has not loaded the interface translator.
+_sk_t() { if declare -F t >/dev/null; then t "$@"; else builtin printf -- "$@"; fi; }
+
+# _sk_project <reason|rewrite> [file] [name]: raw values enter only through stdin.
+# Rewrite projects every retained row before it reaches the atomic sibling, including old prose rows.
+_sk_project() {
+  perl -e '
+    use strict;
+    use warnings;
+    use Cwd qw(abs_path);
+    use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_NONBLOCK);
+    use IO::Handle;
+    use Time::HiRes qw(stat lstat);
+    sub reason {
+      my ($value)=@_; $value //= "";
+      return $value if $value =~ /\A(?:user|project|legacy|unknown|task:[1-9][0-9]{0,17}|project:(?:web|site|api|data|ai|mobile|desktop|cli|emails|custom))\z/;
+      return "user" if $value eq "added by the user" || $value eq "ajoutée par l\x27utilisateur";
+      return "task:$1" if $value =~ /\Atask #([1-9][0-9]{0,17}): /;
+      return "task:$1" if $value =~ /\Atâche #([1-9][0-9]{0,17}) : /;
+      return "project:$1" if $value =~ /\Aproject (web|site|api|data|ai|mobile|desktop|cli|emails|custom): /;
+      return "project:$1" if $value =~ /\Aprojet (web|site|api|data|ai|mobile|desktop|cli|emails|custom) : /;
+      return length($value) ? "legacy" : "unknown";
+    }
+    sub uint {
+      my ($value)=@_; return "unknown" unless defined($value) && $value =~ /\A[0-9]{1,10}\z/;
+      $value =~ s/\A0+(?=[0-9])//; return $value;
+    }
+    sub flag { return defined($_[0]) && $_[0] =~ /\A(?:yes|no|unknown)\z/ ? $_[0] : "unknown" }
+    sub project {
+      my ($row)=@_; $row =~ s/\r?\n\z//;
+      return "" if $row eq "";
+      my @f=split /\|/,$row,-1;
+      die "Invalid skills lock identity.\n" unless @f>=6
+        && $f[0] =~ /\A[a-z0-9][a-z0-9-]{0,63}\z/
+        && $f[1] =~ /\A(?:anthropic|openai)\z/
+        && length($f[2])<=256 && $f[2] =~ /\A[A-Za-z0-9._\/-]+\z/ && $f[2] !~ /\.\./ && $f[2] !~ m{\A/}
+        && $f[3] =~ /\A[0-9a-f]{7,40}\z/
+        && $f[4] =~ /\A[A-Za-z0-9][A-Za-z0-9.+-]{0,63}\z/
+        && $f[5] =~ /\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/;
+      my @facts=("legacy",("unknown")x5);
+      if (@f==13 && $f[7] =~ /\A(?:scanned|legacy|unknown)\z/) {
+        @facts=($f[7],uint($f[8]),map {flag($_)} @f[9..12]);
+      } elsif (@f==8 && $f[7] =~ /\A([0-9]{1,10}) script\(s\) · network (yes|no) · deletes files (yes|no) · runs commands (yes|no)( · credentials)?\z/) {
+        my @old=($1,$2,$3,$4,defined($5) ? "yes" : "no");
+        @facts=("legacy",uint($old[0]),@old[1..4]);
+      }
+      return join("|",@f[0..5],reason($f[6]),@facts)."\n";
+    }
+    sub same {
+      my ($a,$b)=@_; return !@$a && !@$b if !@$a || !@$b;
+      return !grep {$a->[$_] != $b->[$_]} (0,1,2,3,4,7,9,10);
+    }
+    sub regular {
+      my ($path)=@_; my @s=lstat($path); return \@s unless @s;
+      die "Unsafe skills lock file.\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0022);
+      return \@s;
+    }
+    sub directory {
+      my ($path,$expected)=@_; my @s=lstat($path);
+      die "Unsafe skills lock directory.\n" unless @s && S_ISDIR($s[2]) && $s[4]==$< && !($s[2]&0002);
+      die "Skills lock directory changed.\n" if $expected && ($s[0]!=$expected->[0] || $s[1]!=$expected->[1]);
+      return \@s;
+    }
+    my $mode=shift @ARGV;
+    my $input;
+    { local $/="\0"; $input=<STDIN> }
+    die "Invalid skills lock input.\n" unless defined($input) && $input =~ s/\0\z//;
+    if ($mode eq "reason") { print reason($input) or die "Skills reason output failed.\n"; exit }
+    die "Invalid skills lock operation.\n" unless $mode eq "rewrite";
+    my ($file,$name)=@ARGV;
+    die "Invalid skills lock name.\n" unless $name eq "" || $name =~ /\A[a-z0-9][a-z0-9-]{0,63}\z/;
+    my $replacement=length($input) ? project($input) : "";
+    die "Invalid skills lock replacement.\n" if length($replacement) && (split /\|/,$replacement,2)[0] ne $name;
+    my $dir=$file; $dir =~ s{/skills\.lock\z}{} or die "Invalid skills lock path.\n";
+    my $parent=directory($dir);
+    $dir=abs_path($dir) // die "Skills lock directory unavailable.\n";
+    directory($dir,$parent);
+    sysopen my $dh,$dir,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die "Skills lock directory unavailable.\n";
+    my @opened=stat($dh);
+    die "Skills lock directory changed.\n" unless @opened && $opened[0]==$parent->[0] && $opened[1]==$parent->[1];
+    chdir $dh or die "Skills lock directory unavailable.\n";
+    directory($dir,$parent);
+    my $before=regular("skills.lock"); my $lock;
+    if (@$before) {
+      sysopen $lock,"skills.lock",O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die "Skills lock read failed.\n";
+      die "Skills lock changed.\n" unless same($before,[stat($lock)]);
+    }
+    sysopen my $random,"/dev/urandom",O_RDONLY|O_NOFOLLOW or die "Skills lock random source unavailable.\n";
+    my $nonce="";
+    while (length($nonce)<12) {
+      my $n=sysread($random,my $bytes,12-length($nonce)); die "Skills lock random source unavailable.\n" unless defined($n) && $n>0;
+      $nonce.=$bytes;
+    }
+    close $random or die "Skills lock random source unavailable.\n";
+    my $tmp=".skills.lock.".unpack("H*",$nonce); my $mask=umask 0077;
+    my $created=sysopen(my $out,$tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600); umask $mask;
+    die "Skills lock write failed.\n" unless $created;
+    my $owned=[stat($out)];
+    my $ok=eval {
+      die "Unsafe skills lock file.\n" unless @$owned && S_ISREG($owned->[2]) && $owned->[3]==1 && $owned->[4]==$< && ($owned->[2]&0777)==0600;
+      if ($lock) {
+        while (my $row=<$lock>) {
+          next if length($name) && (split /\|/,$row,2)[0] eq $name;
+          print {$out} project($row) or die "Skills lock write failed.\n";
+        }
+        die "Skills lock read failed.\n" unless eof($lock);
+        die "Skills lock changed.\n" unless same($before,[stat($lock)]) && same($before,regular("skills.lock"));
+        close $lock or die "Skills lock close failed.\n";
+      }
+      print {$out} $replacement or die "Skills lock write failed.\n";
+      $out->flush && $out->sync or die "Skills lock write failed.\n";
+      my $written=[stat($out)]; close $out or die "Skills lock close failed.\n";
+      directory($dir,$parent);
+      die "Skills lock changed.\n" unless same($written,regular($tmp)) && same($before,regular("skills.lock"));
+      rename $tmp,"skills.lock" or die "Skills lock write failed.\n";
+      1;
+    }; my $error=$@;
+    close $out if defined(fileno($out));
+    if (!$ok) {
+      my @remaining=lstat($tmp);
+      unlink $tmp if @remaining && $remaining[0]==$owned->[0] && $remaining[1]==$owned->[1];
+      die $error;
+    }
+  ' "$@"
+}
+
+# skills_reason_code <reason>: only the installation origin and a structural task ID survive.
+skills_reason_code() { local reason="${1:-}"; export -n reason; builtin printf '%s\0' "$reason" | _sk_project reason; }
+
+# skills_reason_display <code>: local translated display, with legacy text readable until an explicit rewrite.
+skills_reason_display() {
+  case "${1:-}" in
+    user) _sk_t "added by the user" ;;
+    project) _sk_t "project setup" ;;
+    project:*) local type="${1#project:}"; case "$type" in web|site|api|data|ai|mobile|desktop|cli|emails|custom) _sk_t "project %s" "$type" ;; *) _sk_t "unknown installation reason" ;; esac ;;
+    task:*) local id="${1#task:}"; if [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]; then _sk_t "task #%s" "$id"; else _sk_t "unknown installation reason"; fi ;;
+    legacy) _sk_t "legacy installation" ;;
+    unknown|"") _sk_t "unknown installation reason" ;;
+    *) builtin printf '%s' "$1" ;;
+  esac
+}
+
+# skills_analysis_display <code|count|network|deletes|commands|credentials>: only typed facts are formatted.
+skills_analysis_display() {
+  local code n net del run cred
+  export -n code n net del run cred
+  IFS='|' read -r code n net del run cred < <(builtin printf '%s\n' "$1")
+  case "$code" in scanned|legacy|unknown) ;; *) _sk_t "analysis unavailable"; return 0 ;; esac
+  [[ "$n" =~ ^[0-9]{1,10}$ ]] || n=unknown
+  case "$net" in yes|no) ;; *) net=unknown ;; esac
+  case "$del" in yes|no) ;; *) del=unknown ;; esac
+  case "$run" in yes|no) ;; *) run=unknown ;; esac
+  case "$cred" in yes|no) ;; *) cred=unknown ;; esac
+  if [[ "$n|$net|$del|$run|$cred" == unknown\|unknown\|unknown\|unknown\|unknown ]]; then _sk_t "analysis unavailable"; return 0; fi
+  _sk_t "%s script(s) · network %s · deletes files %s · runs commands %s" "$( _sk_t "$n" )" "$( _sk_t "$net" )" "$( _sk_t "$del" )" "$( _sk_t "$run" )"
+  if [[ "$cred" == yes ]]; then _sk_t " · credentials"; elif [[ "$cred" == unknown ]]; then _sk_t " · credentials %s" "$( _sk_t unknown )"; fi
+}
+
+# skills_analyse <folder>: retain the readable API; persistence uses the typed scanner directly.
+skills_analyse() { skills_analysis_display "$(_sk_analyse_values "$1")"; }
 
 # _sk_with_lock <root> <command…>: runs the command with the project's skills lock held (one writer at a time).
 _sk_with_lock() {
@@ -196,19 +362,26 @@ _sk_with_lock() {
     if (( i > 50 )); then rm -rf "$l"; mkdir "$l" 2>/dev/null || return 1; break; fi
     sleep 0.1
   done
-  "$@"; rc=$?
+  if "$@"; then rc=0; else rc=$?; fi
   rmdir "$l" 2>/dev/null
   return $rc
 }
 
 # _sk_lock_write <root> <name> [line]: the lock without that skill, plus the new line when given.
 _sk_lock_write() {
-  local r="$1" name="$2" line="${3:-}" f tmp
+  local r="$1" name="$2" line="${3:-}" f
+  export -n line
   f="$r/.loomy/skills.lock"
   [[ -L "$f" || -L "$r/.loomy" ]] && return 1
-  tmp="$(mktemp "$r/.loomy/.skills.lock.XXXXXX")" || return 1
-  { if [[ -f "$f" ]]; then awk -F'|' -v n="$name" '$1 != n' "$f"; fi; if [[ -n "$line" ]]; then printf '%s\n' "$line"; fi; } >"$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$f"
+  builtin printf '%s\0' "$line" | _sk_project rewrite "$f" "$name"
+}
+
+# skills_lock_rewrite <root>: explicit operations adopt old rows; ordinary readers never do.
+skills_lock_rewrite() {
+  [[ -L "$1/.loomy" || -L "$1/.loomy/skills.lock" ]] && return 1
+  [[ -e "$1/.loomy/skills.lock" && ! -f "$1/.loomy/skills.lock" ]] && return 1
+  [[ -f "$1/.loomy/skills.lock" ]] || return 0
+  _sk_with_lock "$1" _sk_lock_write "$1" ""
 }
 
 # _sk_gitignore <root> <entry>: the entry in .gitignore once (created when missing, a newline added when needed).
@@ -239,6 +412,7 @@ _sk_gitignore() {
 skills_install() { local rc=0; SK_LAST=""; _sk_install "$@" || rc=1; return $rc; }
 _sk_install() {
   local r="$1" name="$2" reason="$3" force="${4:-}" fromlock="${5:-}" line src path commit lic tmp an d n=0 dirs
+  export -n reason line an
   _sk_valid "$name" || { SK_LAST="$name: invalid name"; return 1; }
   [[ -d "$r/.loomy" && ! -L "$r/.loomy" ]] || { SK_LAST="$name: not a Loomy project"; return 1; }
   if [[ -n "$fromlock" ]]; then
@@ -247,15 +421,16 @@ _sk_install() {
   else
     line="$(skills_line "$name")"; [[ -n "$line" ]] || { SK_LAST="$name: not in the catalog"; return 1; }
   fi
-  IFS='|' read -r _ src path commit lic _ <<<"$line"
+  IFS='|' read -r _ src path commit lic _ < <(builtin printf '%s\n' "$line")
+  reason="$(skills_reason_code "$reason")" || return 1
   if [[ "$lic" == proprietary && -z "$force" ]]; then SK_LAST="$name: proprietary licence, installed only on request (loomy skills add $name)"; return 1; fi
   if skills_installed "$r" "$name" && [[ -z "$force" ]]; then return 0; fi
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/loomy-skill.XXXXXX")" || return 1
   if ! _sk_fetch "$src" "$path" "$commit" "$tmp/s" || [[ ! -f "$tmp/s/SKILL.md" || -L "$tmp/s/SKILL.md" ]] || [[ -n "$(find "$tmp/s" -type l 2>/dev/null | head -1)" ]]; then
     rm -rf "$tmp"; SK_LAST="$name: download failed or not a valid skill"; return 1
   fi
-  an="$(skills_analyse "$tmp/s")"
-  if [[ "$an" == *credentials* && -z "$force" ]]; then rm -rf "$tmp"; SK_LAST="$name: needs credentials, installed only on request (loomy skills add $name)"; return 1; fi
+  an="$(_sk_analyse_values "$tmp/s")"
+  if [[ "$an" == *\|yes && -z "$force" ]]; then rm -rf "$tmp"; SK_LAST="$name: needs credentials, installed only on request (loomy skills add $name)"; return 1; fi
   dirs="$(_sk_dirs "$r" "$lic")"
   for d in $dirs; do
     _sk_safe_dir "$r" "$d/$name" || continue
@@ -271,9 +446,9 @@ _sk_install() {
   done
   rm -rf "$tmp"
   if [[ "$n" -ne "$(printf '%s\n' "$dirs" | grep -c .)" ]]; then SK_LAST="$name: not written in every skills folder (symbolic link?)"; return 1; fi
-  _sk_with_lock "$r" _sk_lock_write "$r" "$name" "$name|$src|$path|$commit|$lic|$(date +%Y-%m-%d)|${reason//|/ }|$an" || { SK_LAST="$name: lock not written"; return 1; }
+  _sk_with_lock "$r" _sk_lock_write "$r" "$name" "$name|$src|$path|$commit|$lic|$(date +%Y-%m-%d)|$reason|$an" || { SK_LAST="$name: lock not written"; return 1; }
   ai_journal_write "$r" "\"type\":\"skill\",\"event\":\"$( [[ -n "$fromlock" ]] && echo restored || echo added)\",\"name\":\"$name\",\"source\":\"$src\",\"reason_code\":\"installed\"" 2>/dev/null || true
-  SK_LAST="$name ($src${lic:+, $lic}): $reason · $an"
+  SK_LAST="$name ($src${lic:+, $lic}): $(skills_reason_display "$reason") · $(skills_analysis_display "$an")"
   return 0
 }
 
@@ -287,26 +462,28 @@ skills_remove() {
     _sk_safe_dir "$r" "$d/$name" || continue
     if [[ -d "$r/$d/$name" ]]; then rm -rf "${r:?}/$d/${name:?}"; fi
   done
-  _sk_with_lock "$r" _sk_lock_write "$r" "$name" || true
+  _sk_with_lock "$r" _sk_lock_write "$r" "$name" || { SK_LAST="$name: lock not written"; return 1; }
   ai_journal_write "$r" "\"type\":\"skill\",\"event\":\"removed\",\"name\":\"$name\",\"reason_code\":\"removed\"" 2>/dev/null || true
   return 0
 }
 
 # skills_sync <root>: the skills of the lock missing on this machine (another clone), installed again at their commit.
 skills_sync() {
-  local r="$1" name lic reason d miss
+  local r="$1" name lic reason d miss rc=0
+  export -n name lic reason
   [[ -f "$r/.loomy/skills.lock" ]] || return 0
   while IFS='|' read -r name _ _ _ lic _ reason _; do
     _sk_valid "$name" || continue
     miss=0; for d in $(_sk_dirs "$r" "$lic"); do [[ -f "$r/$d/$name/SKILL.md" ]] || miss=1; done
-    if (( miss )); then skills_install "$r" "$name" "$reason" force lock >/dev/null 2>&1 || true; fi
+    if (( miss )); then skills_install "$r" "$name" "$reason" force lock >/dev/null 2>&1 || rc=1; fi
   done < "$r/.loomy/skills.lock"
-  return 0
+  return $rc
 }
 
 # skills_updates <root>: "name old→new" for each installed skill whose catalog commit changed.
 skills_updates() {
   local r="$1" name commit line cur
+  export -n name line commit cur
   [[ -f "$r/.loomy/skills.lock" ]] || return 0
   while IFS='|' read -r name _ _ commit _; do
     _sk_valid "$name" || continue

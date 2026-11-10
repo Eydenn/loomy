@@ -212,10 +212,11 @@ sub _read {
     return ($raw,$s);
 }
 sub _atomic {
-    my ($ctx,$name,$bytes,$before)=@_; _assert_context($ctx);
+    my ($ctx,$name,$bytes,$before,$stage)=@_; _assert_context($ctx);
     die "content file changed\n" unless _same_or_absent($before,_private_stat($name));
-    my $tmp=".$name.$$-".unpack('H*',_random(8));
+    my $tmp=$stage//".$name.$$-".unpack('H*',_random(8));
     sysopen my $h,$tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n";
+    my $owned=[stat($h)];
     my $ok=eval {
         print {$h} $bytes or die "content write failed\n";
         $h->flush && $h->sync or die "content write failed\n";
@@ -225,7 +226,12 @@ sub _atomic {
         die "content file changed\n" unless _same($written,_private_stat($tmp));
         die "content file changed\n" unless _same_or_absent($before,_private_stat($name));
         rename $tmp,$name or die "content write failed\n"; 1;
-    }; my $err=$@; close $h if defined(fileno($h)); unlink $tmp unless $ok; die $err unless $ok;
+    }; my $err=$@; close $h if defined(fileno($h));
+    unless ($ok) {
+        my @left=lstat($tmp);
+        unlink $tmp if @left && $left[0]==$owned->[0] && $left[1]==$owned->[1];
+        die $err;
+    }
 }
 sub _same_or_absent { return !@{$_[0]} && !@{$_[1]} || _same(@_) }
 sub _random {
@@ -613,8 +619,8 @@ sub _find_label {
         for my $line (reverse @lines) {
             next if !length($line) || length($line)>4096;
             # Canonical local records allow a cheap exact-string prefilter.
-            # Whitespace in older/manual JSON still goes through the decoder.
-            next if index($line,$match->{needle})<0 && $line !~ /:\s+/;
+            # Whitespace or escaped identities in older/manual JSON still decode.
+            next if index($line,$match->{needle})<0 && $line !~ /:\s+/ && index($line,'\\')<0;
             my $r=eval {$JSON->decode($line)};
             next unless _valid_label($r,$c->{project_id});
             next if grep {($r->{$_}//'') ne $match->{$_}} grep {$_ ne 'needle'} keys %$match;
@@ -631,6 +637,39 @@ sub latest_label {
     return _find_label($c,{target_kind=>$kind,target_id=>$target,attempt_id=>$attempt,source=>$source,
         needle=>'"target_id":'.substr($JSON->encode([$target]),1,-1)});
 }
+# Compaction is a pressure-only, bounded rewrite of this store, never a scan of
+# journals or archives. Keep the last occurrence of an identical complete
+# record: keeping its first occurrence could change the latest scoped label.
+# Opaque/malformed lines remain byte-for-byte; distinct IDs are never merged.
+sub _compact_label_bytes {
+    my ($raw,$project)=@_; my (@kept,%seen);
+    for my $line (reverse split /(?<=\n)/,$raw) {
+        my $body=$line; $body=~s/\n\z//;
+        my $r=length($body)<=4096 ? eval {$JSON->decode($body)} : undef;
+        if (_valid_label($r,$project)) {
+            my $canonical=$JSON->encode($r);
+            next if $seen{$canonical}++;
+            $line=$canonical.($line=~/\n\z/ ? "\n" : '');
+        }
+        push @kept,$line;
+    }
+    return join '',reverse @kept;
+}
+sub _replace_label_bytes {
+    my ($c,$bytes,$before)=@_;
+    die "content file too large\n" if length($bytes)>1048576;
+    # One fixed, private sibling bounds crash leftovers to one staged store.
+    # The caller holds display-context.lock, so a verified leftover is from an
+    # interrupted replacement, never a concurrent writer or historical backup.
+    my $stage=".$LABELS.compact"; _assert_context($c);
+    my $old=_private_stat($stage);
+    if (@$old) {
+        die "content file too large\n" if $old->[7]>1048576;
+        die "content file changed\n" unless _same($old,_private_stat($stage));
+        unlink $stage or die "content write failed\n";
+    }
+    _atomic($c,$LABELS,$bytes,$before,$stage);
+}
 sub _save_label {
     my ($c,$p,$input,$last)=@_; die "invalid label scope\n" unless _scope($input,$c->{project_id});
     my %granted=map {$_=>1} @{_sources($p->{label_sources})};
@@ -643,6 +682,8 @@ sub _save_label {
             && length($text)<=$p->{label_max_graphemes} && length($text)<=$p->{label_max_bytes};
     } else {$text=sanitize_label($text,$p->{label_max_graphemes},$p->{label_max_bytes})}
     $last=latest_label($c,@$input{qw(target_kind target_id attempt_id source)}) if @_<4;
+    return label_ref($last) if $last && $last->{text} eq $text
+        && !grep {$last->{$_} ne $input->{$_}} qw(project_id target_kind target_id attempt_id source);
     my $previous=$last ? $last->{label_id} : '';
     my $r={version=>1,project_id=>$c->{project_id},(map {$_=>$input->{$_}} qw(target_kind target_id attempt_id)),
         label_id=>'l'.unpack('H*',_random(16)),text=>$text,source=>$source,
@@ -657,6 +698,17 @@ sub _save_label {
         if ($size) {seek $h,-1,2 or die "content read failed\n"; sysread($h,my $tail,1)==1 or die "content read failed\n"; $line="\n$line" if $tail ne "\n"}
     }
     if ($size+length($line)>$p->{label_store_max_bytes}) {
+        my ($raw,$read_before)=_read($LABELS,1048576);
+        die "content file changed\n" unless _same_or_absent($before,$read_before);
+        my $compact=_compact_label_bytes($raw//'',$c->{project_id});
+        $compact.="\n" if length($compact) && $compact!~/\n\z/;
+        # The append path may have prefixed a separator for an old partial row.
+        my $next=$compact.$JSON->encode($r)."\n";
+        if (length($next)<=$p->{label_store_max_bytes}) {
+            close $h or die "content read failed\n" if $h;
+            _replace_label_bytes($c,$next,$before);
+            return label_ref($r);
+        }
         my ($fact,$s)=_read($FULL,128); _atomic($c,$FULL,"display context full; label not saved\n",$s) unless defined $fact;
         die "display context full; label not saved\n";
     }
@@ -665,6 +717,8 @@ sub _save_label {
     die "content file changed\n" unless _same(_private_stat($LABELS),[stat($h)]);
     print {$h} $line or die "content write failed\n";
     $h->flush && $h->sync or die "content write failed\n";
+    _assert_context($c);
+    die "content file changed\n" unless _same([stat($h)],_private_stat($LABELS));
     close $h or die "content write failed\n"; return label_ref($r);
 }
 sub save_label {

@@ -2475,5 +2475,17 @@ _t_fr() {
     'Unsupported provider output framing; execution boundary remains unverified.') _T='Format de sortie du fournisseur non pris en charge ; le périmètre d’exécution reste non vérifié.' ;;
     'Provider-created files: not verified; release gate pending.') _T='Fichiers créés par le fournisseur : non vérifiés ; validation avant publication en attente.' ;;
     '- Execution scratch may contain raw provider output until delegation cleanup.') _T='- Les fichiers temporaires d’exécution peuvent contenir la sortie brute du fournisseur jusqu’au nettoyage de la délégation.' ;;
+    'manual') _T='manuel' ;;
+    'project setup') _T='configuration du projet' ;;
+    'project %s') _T='projet %s' ;;
+    'task #%s') _T='tâche #%s' ;;
+    'legacy installation') _T='installation historique' ;;
+    'unknown installation reason') _T='raison d'\''installation inconnue' ;;
+    '%s script(s) · network %s · deletes files %s · runs commands %s') _T='%s script(s) · réseau %s · supprime des fichiers %s · exécute des commandes %s' ;;
+    ' · credentials') _T=' · identifiants' ;;
+    'analysis unavailable') _T='analyse indisponible' ;;
+    'Skills not synchronized') _T='Skills non synchronisées' ;;
+    'Skills lock not written') _T='Verrou des skills non écrit' ;;
+    ' · credentials %s') _T=' · identifiants %s' ;;
   esac
 }

@@ -128,8 +128,72 @@ _assess_census() {
     print $json or exit 91;
   ' "$IS_GIT"
 }
-_assess_census_value() {
-  builtin printf '%s' "$CENSUS" | perl -MJSON::PP -e 'local $/; my $data=decode_json(<STDIN>); print $data->{$ARGV[0]}//""' "$1"
+_assess_value() {
+  builtin printf '%s' "$1" | perl -MJSON::PP -e 'local $/; my $data=decode_json(<STDIN>); print $data->{$ARGV[0]}//""' "$2"
+}
+_assess_census_value() { _assess_value "$CENSUS" "$1"; }
+
+# Git history/debt names use the same pipe-only boundary as the live census. External sort may spill text to
+# disk; retain an exact bounded map instead, and refuse the assessment on overflow rather than rank a prefix.
+# NUL-delimited keys preserve colons/newlines in paths. TODO counts follow each key as a decimal plus newline.
+_assess_ranked_names() {
+  perl -MJSON::PP -e '
+    my $mode=shift; exit 2 unless $mode =~ /\A(?:authors|hot|todo)\z/;
+    my ($name_cap,$key_cap,$key_bytes_cap,$counter_cap)=(4096,65536,4194304,2147483647);
+    my (%counts,$key,$bad); my ($pending,$key_bytes,$total)=("",0,0);
+    sub record_name {
+      my ($name,$count)=@_; return unless length $name;
+      return if $mode eq "hot" && $name =~ m{\A(?:\.loomy/|START\.md\z)};
+      if (!exists $counts{$name}) {
+        if (keys(%counts)>=$key_cap || $key_bytes+length($name)>$key_bytes_cap) { $bad=90; return }
+        $key_bytes+=length($name);
+      }
+      $counts{$name}+=$count;
+      $total+=$count;
+      $bad=90 if $counts{$name}>$counter_cap || $total>$counter_cap;
+    }
+    while (1) {
+      my $n=sysread(STDIN,my $chunk,65536); exit 91 unless defined $n; last unless $n;
+      next if $bad; $pending.=$chunk;
+      while ((my $end=index($pending,defined($key) ? "\n" : "\0"))>=0) {
+        my $part=substr($pending,0,$end,""); substr($pending,0,1,"");
+        if (defined $key) {
+          if ($part !~ /\A[0-9]{1,10}\z/) { $bad=91; last }
+          if ($part>$counter_cap) { $bad=90; last }
+          record_name($key,0+$part); undef $key;
+        } else {
+          if (length($part)>$name_cap) { $bad=90; last }
+          if ($mode eq "todo") { $key=$part }
+          else { record_name($part,1) }
+        }
+        last if $bad;
+      }
+      $bad=90 if length($pending)>(defined($key) ? 10 : $name_cap);
+      $pending="" if $bad;
+    }
+    exit $bad if $bad; exit 91 if length($pending) || defined($key);
+    my %out;
+    if ($mode eq "authors") { $out{AUTHORS}=scalar keys %counts }
+    else {
+      my @ranked=sort {$counts{$b}<=>$counts{$a} || $b cmp $a} keys %counts;
+      my $limit=$mode eq "hot" ? 8 : 5; splice @ranked,$limit if @ranked>$limit;
+      $out{TOP}=join(", ",map {"`$_` ($counts{$_})"} @ranked);
+      $out{TOTAL}=$total;
+    }
+    my $json=JSON::PP->new->canonical->ascii->encode(\%out); exit 90 if length($json)>1048576;
+    print $json or exit 91; close STDOUT or exit 91;
+  ' "$1"
+}
+_assess_metadata_failure() {
+  if (( $1 == 90 )); then t "Assessment unavailable: project metadata exceeds its in-memory limits." >&2
+  else t "Assessment unavailable: project metadata could not be read." >&2; fi
+  echo >&2; exit 1
+}
+_assess_todo_rows() {
+  local rc=0
+  git grep -I -c -z -w -E 'TODO|FIXME|HACK|XXX' -- . ':!.loomy' ':!START.md' 2>/dev/null || rc=$?
+  # Git grep uses 1 for a successful search without matches, 2+ for a read/usage failure.
+  (( rc == 0 || rc == 1 ))
 }
 CENSUS=""; census_rc=0
 CENSUS="$(_assess_file_names | _assess_census)" || census_rc=$?
@@ -255,7 +319,9 @@ if (( IS_GIT )) && git rev-parse HEAD >/dev/null 2>&1; then
   n_commits="$(git rev-list --count HEAD 2>/dev/null)"
   first="$(git log --reverse --format=%cs 2>/dev/null | head -1)"; last="$(git log -1 --format=%cs 2>/dev/null)"
   recent="$(git rev-list --count --since=90.days HEAD 2>/dev/null)"
-  n_authors="$(git log --format='%aN' 2>/dev/null | sort -u | grep -c . | tr -d ' ')"
+  metadata_rc=0; metadata="$(git log -z --format='%aN' 2>/dev/null | _assess_ranked_names authors)" || metadata_rc=$?
+  (( metadata_rc == 0 )) || _assess_metadata_failure "$metadata_rc"
+  n_authors="$(_assess_value "$metadata" AUTHORS)"
   GIT_LINES+=("$(t "Branch: %s · %s commits, from %s to %s · %s in the last 90 days" "$(git symbolic-ref --short HEAD 2>/dev/null || t "detached")" "$n_commits" "$first" "$last" "$recent")")
   GIT_LINES+=("$(t "Authors: %s (most active: %s)" "$n_authors" "$(git shortlog -sn --no-merges HEAD 2>/dev/null | head -5 | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "%s%s (%s)", (NR > 1 ? ", " : ""), $0, n }')")")
   remotes="$(git remote -v 2>/dev/null | awk '$3 == "(fetch)" { printf "%s%s %s", (n++ ? ", " : ""), $1, $2 }')"
@@ -265,8 +331,9 @@ if (( IS_GIT )) && git rev-parse HEAD >/dev/null 2>&1; then
   conv="$(git log -200 --format=%s 2>/dev/null | grep -cE '^(feat|fix|chore|docs|refactor|test|ci|build|perf|style)(\(.+\))?!?:' | tr -d ' ')"
   tot="$(git log -200 --format=%s 2>/dev/null | grep -c . | tr -d ' ')"
   (( tot > 0 )) && GIT_LINES+=("$(t "Conventional commits: %s of the last %s messages" "$conv" "$tot")")
-  HOT="$(git log --since=180.days --name-only --format= 2>/dev/null | grep -v '^$' | grep -vE '^(\.loomy/|START\.md$)' | sort | uniq -c | sort -rn | head -8 |
-    awk '{ n = $1; sub(/^ *[0-9]+ /, ""); printf "%s`%s` (%s)", (NR > 1 ? ", " : ""), $0, n }')"
+  metadata_rc=0; metadata="$(git log -z --since=180.days --name-only --format= 2>/dev/null | _assess_ranked_names hot)" || metadata_rc=$?
+  (( metadata_rc == 0 )) || _assess_metadata_failure "$metadata_rc"
+  HOT="$(_assess_value "$metadata" TOP)"
   [[ -n "$HOT" ]] && GIT_LINES+=("$(t "Most changed files (180 days): %s" "$HOT")")
   DIRTY="$(git status --porcelain 2>/dev/null | grep -v -E ' (\.loomy/|START\.md|\.gitignore|\.claude/|\.codex/)' | grep -c . | tr -d ' ')"
 fi
@@ -276,8 +343,9 @@ SENS="$(_assess_census_value SENS)"
 N_SENS="$(_assess_census_value N_SENS)"
 SECRETS="$(_assess_census_value SECRETS)"
 if (( IS_GIT )); then
-  TODO_N="$(git grep -I -c -w -E 'TODO|FIXME|HACK|XXX' -- . ':!.loomy' ':!START.md' 2>/dev/null | awk -F: '{ s += $NF } END { print s + 0 }')"
-  TODO_TOP="$(git grep -I -c -w -E 'TODO|FIXME|HACK|XXX' -- . ':!.loomy' ':!START.md' 2>/dev/null | sort -t: -k2 -rn | head -5 | awk -F: '{ printf "%s`%s` (%s)", (NR > 1 ? ", " : ""), $1, $2 }')"
+  metadata_rc=0; metadata="$(_assess_todo_rows | _assess_ranked_names todo)" || metadata_rc=$?
+  (( metadata_rc == 0 )) || _assess_metadata_failure "$metadata_rc"
+  TODO_N="$(_assess_value "$metadata" TOTAL)"; TODO_TOP="$(_assess_value "$metadata" TOP)"
   # Sizes from Git's index (fast on large repositories, safe with spaces in names).
   BIG="$(git ls-tree -r -l HEAD 2>/dev/null | awk -F '\t' -v mb="$(t "MB")" '{ split($1, a, " "); if (a[4] + 0 > 1048576) printf "%s`%s` (%.1f %s)", (n++ ? ", " : ""), $2, a[4] / 1048576, mb }' | cut -c1-400)"
 else

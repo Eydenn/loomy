@@ -2484,5 +2484,7 @@ _t_fr() {
     'Screen output could not be captured safely; run the command directly.') _T='La sortie n’a pas pu être récupérée de façon sûre ; lance la commande directement.' ;;
     'Assessment unavailable: filename census exceeds its in-memory limits.') _T='Évaluation indisponible : l’inventaire des fichiers dépasse les limites de mémoire.' ;;
     'Assessment unavailable: filename census could not be read.') _T='Évaluation indisponible : l’inventaire des fichiers n’a pas pu être lu.' ;;
+    'Assessment unavailable: project metadata exceeds its in-memory limits.') _T='Évaluation indisponible : les métadonnées du projet dépassent les limites de mémoire.' ;;
+    'Assessment unavailable: project metadata could not be read.') _T='Évaluation indisponible : les métadonnées du projet n’ont pas pu être lues.' ;;
   esac
 }

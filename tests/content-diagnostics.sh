@@ -224,6 +224,25 @@ is($repair[1]{version},'2.1.400','repair records the validated resulting version
 is_deeply([map {$_->{retry_count}} @repair],[0,1,2],'repair retries remain countable without labels or commands');
 is($repair[2]{version},'unknown','repair never stores arbitrary version output');
 ok(!-e "$work/config/loomy/logs/repair-claude.log",'repair creates no legacy raw log');
+my $repair_namespace="$work/config/loomy/logs/diagnostics-v1";
+my $repair_before=read_file("$repair_namespace/repair-claude.jsonl");
+chmod 0755,$repair_namespace or die $!;
+{
+  local $ENV{DIAG_WARNINGS}="$work/repair-warnings";
+  is(shell(<<'SH'),0,'repair preserves failed and successful readiness results when its receipt is refused');
+source "$1/scripts/lib/repair.sh"
+ui_info() { :; }; ui_warn() { printf '%s\n' "$*" >>"$DIAG_WARNINGS"; }; t() { printf "$@"; }
+ai_tool_state() { printf '%s\n' "$DIAG_STATE"; }
+DIAG_STATE='old 2.1.100 /REPAIR_PATH_CANARY'
+_rp_run claude update REPAIR_LABEL_CANARY 'exit 27'
+[[ $? == 1 ]] || exit 1
+DIAG_STATE='ok 2.1.400 /REPAIR_PATH_CANARY'
+_rp_run claude reinstall REPAIR_LABEL_CANARY 'exit 0'
+SH
+  is(read_file($ENV{DIAG_WARNINGS}),"Diagnostic receipt could not be saved.\n"x2,'each refused repair receipt produces a visible finite warning');
+}
+is(read_file("$repair_namespace/repair-claude.jsonl"),$repair_before,'failed repair receipt leaves previous receipt bytes unchanged');
+is((stat($repair_namespace))[2]&07777,0755,'repair never chmods an unsafe receipt namespace');
 
 # Trusted local desktop and installer doubles; forbidden entrypoints fail closed.
 for my $name (qw(pgrep tmux curl wget gh osascript)) {
@@ -265,18 +284,19 @@ STUB
 local $ENV{DIAG_CALLS}="$work/calls";
 my $desktop="$work/desktop";
 is(system('/usr/bin/perl',"$repo/tests/fixtures/resume-app.pl",$desktop,$ENV{HOME}),0,'desktop fixture uses only synthetic histories');
-my $desktop_code=<<'SH';
+my $desktop_setup=<<'SH';
 source "$1/scripts/lib/models.sh"
 source "$1/scripts/lib/ui.sh"
 source "$1/scripts/loomy-start.sh" --open-library
 SCRIPT_DIR="$1/scripts"; ROOT="$2/desktop"; TOOL=claude; MODEL=claude-opus-5-5; EFFORT=high; WATCH=0; PROMPT=DESKTOP_PROMPT_CANARY; tool_label='Claude Code'
-open_in_app
 SH
+my $desktop_code=$desktop_setup."\nopen_in_app\n";
 is(shell($desktop_code),0,'desktop resume succeeds with a trusted stub and long output');
 like(read_file($ENV{DIAG_CALLS}),qr/claude\t--desktop\t--resume\t88888888-8888-8888-8888-888888888888/,'desktop keeps the exact resume launch protocol');
 my $desktop_file="$desktop/.loomy/logs/diagnostics-v1/desktop-resume.jsonl";
 my @desktop=rows($desktop_file);
 is($desktop[-1]{exit_code},0,'desktop success receipt preserves the launch result');
+is((stat("$desktop/.loomy/logs/desktop-resume.historical"))[2]&07777,0644,'desktop resume success never chmods a historical diagnostic');
 {
   local $ENV{STUB_DESKTOP_FAIL}=23;
   is(shell($desktop_code),0,'desktop launch failure keeps the existing URL fallback');
@@ -286,11 +306,22 @@ is($desktop[-1]{exit_code},23,'desktop failure receipt keeps the exact launch st
 is($desktop[-1]{error_code},'launch_failed','desktop failure has a finite code');
 like(read_file($ENV{DIAG_CALLS}),qr/open\tclaude:\/\/code\/new\?folder=/,'desktop failure still opens the app link');
 is(read_file("$desktop/.loomy/logs/desktop-resume.historical"),"HISTORICAL_DIAGNOSTIC_CANARY\n",'desktop historical diagnostic is untouched');
+is((stat("$desktop/.loomy/logs/desktop-resume.historical"))[2]&07777,0644,'desktop URL fallback never chmods a historical diagnostic');
 put("$desktop/.loomy/brief.md","---\nname: Synthetic desktop\nai_mode: SOLO\nai_lead: claude\nbudget: equilibre\n---\n");
 put("$desktop/.loomy/state","phase=done\n");
 is(shell('bash "$1/scripts/loomy-start.sh" --root "$2/desktop" --app --no-watch >"$2/desktop-cli-output" 2>&1'),0,'full desktop CLI entrypoint succeeds using only trusted stubs');
 @desktop=rows($desktop_file);
 is($desktop[-1]{exit_code},0,'full desktop CLI entrypoint records structural success');
+my $desktop_before=read_file($desktop_file);
+chmod 0755,"$desktop/.loomy/logs/diagnostics-v1" or die $!;
+for my $status (0,23) {
+  local $ENV{STUB_DESKTOP_FAIL}=$status;
+  is(shell($desktop_setup.<<'SH'),0,"desktop launch result $status preserves existing success or URL fallback when its receipt is refused");
+open_in_app >"$2/desktop-receipt-warning" 2>&1
+SH
+  like(read_file("$work/desktop-receipt-warning"),qr/Diagnostic receipt could not be saved\./,'refused desktop receipt produces a visible finite warning');
+  is(read_file($desktop_file),$desktop_before,'failed desktop receipt leaves previous receipt bytes unchanged');
+}
 
 for my $status (0,31) {
   my $audit="$work/audit-$status"; mkdir $audit,0700 or die $!;
@@ -316,6 +347,19 @@ for my $status (0,31) {
   }
 }
 like(read_file($ENV{DIAG_CALLS}),qr/npx\t-y\tskills\tadd\thttps:\/\/github\.com\/cloudflare\/security-audit-skill\t--skill\tsecurity-audit\t-y/,'audit retains the authorized installer command');
+for my $status (0,31) {
+  my $audit="$work/audit-receipt-failure-$status";
+  my $namespace="$audit/.loomy/logs/diagnostics-v1";
+  make_path($namespace,{mode=>0700});
+  chmod 0755,$namespace or die $!;
+  my $previous=read_file("$work/audit-0/.loomy/logs/diagnostics-v1/skill-install.jsonl");
+  put("$namespace/skill-install.jsonl",$previous);
+  is(system('/usr/bin/git','init','-q',$audit),0,'receipt-failure audit uses a disposable Git repository');
+  local $ENV{STUB_INSTALL_EXIT}=$status;
+  is(shell('bash "$1/scripts/loomy-audit.sh" --root "$3" --yes --print --tool codex >"$2/audit-receipt-warning" 2>&1',$audit),0,"installer result $status preserves report/plan preparation when its receipt is refused");
+  like(read_file("$work/audit-receipt-warning"),qr/Diagnostic receipt could not be saved\./,'refused installer receipt produces a visible finite warning');
+  is(read_file("$namespace/skill-install.jsonl"),$previous,'failed installer receipt leaves previous receipt bytes unchanged');
+}
 
 my $encoded="$work/encoded";
 is(shell('source "$1/scripts/loomy-start.sh" --open-library; printf "A B\\n?&/日本語" | url_encode >"$2/encoded"'),0,'URL encoder accepts stdin bytes');
@@ -327,6 +371,24 @@ for my $size (65535,65536,65537,110592) {
 my $start=read_file("$repo/scripts/loomy-start.sh");
 like($start,qr/printf '%s' "\$PROMPT" \| url_encode/,'desktop prompt reaches the encoder through a pipe');
 unlike($start,qr/url_encode "\$PROMPT"/,'desktop prompt is absent from encoder argv');
+for my $failed_input (qw(prompt root)) {
+  local $ENV{DIAG_ENCODER_FAIL}=$failed_input;
+  my $calls_before=read_file($ENV{DIAG_CALLS});
+  is(shell($desktop_setup.<<'SH'),1,"desktop refuses partial $failed_input encoding when the encoder fails");
+url_encode() {
+  local input
+  input="$(cat)"
+  if [[ "$DIAG_ENCODER_FAIL" == prompt && "$input" == "$PROMPT" ]] ||
+     [[ "$DIAG_ENCODER_FAIL" == root && "$input" == "$ROOT" ]]; then
+    printf PARTIAL_URL_CANARY
+    return 74
+  fi
+  printf COMPLETE_URL_CANARY
+}
+open_in_app
+SH
+  is(read_file($ENV{DIAG_CALLS}),$calls_before,"failed $failed_input encoding launches no app or desktop session");
+}
 ok(!-s $ENV{LOOMY_TEST_GUARD_LOG},'no network, provider probe, pgrep or tmux entrypoint was used');
 done_testing();
 PERL

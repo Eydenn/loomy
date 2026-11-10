@@ -4,7 +4,7 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:---all}"
-case "$MODE" in --all|--shell-only) ;; *) printf 'usage: %s [--all|--shell-only]\n' "$0" >&2; exit 2 ;; esac
+case "$MODE" in --all|--shell-only|--launch-integration) ;; *) printf 'usage: %s [--all|--shell-only|--launch-integration]\n' "$0" >&2; exit 2 ;; esac
 if [[ "${2:-}" != --isolated ]]; then
   exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
     /bin/bash "$REPO/tests/content-ui-scratch.sh" "$MODE" --isolated
@@ -40,6 +40,45 @@ ko() { printf 'not ok %s\n' "$1" >&2; FAIL=$((FAIL+1)); }
 expect_equal() { if [[ "$2" == "$3" ]]; then ok "$1"; else ko "$1"; fi; }
 expect_has() { if builtin printf '%s' "$2" | grep -E -- "$3" >/dev/null; then ok "$1"; else ko "$1"; fi; }
 expect_lacks() { if builtin printf '%s' "$2" | grep -E -- "$3" >/dev/null; then ko "$1"; else ok "$1"; fi; }
+
+if [[ "$MODE" == --launch-integration ]]; then
+  printf '# Real launch.sh transport with trusted executable stubs; no quota or journal effects\n'
+  source "$REPO/scripts/lib/models.sh"
+  source "$REPO/scripts/lib/journal.sh"
+  source "$REPO/scripts/lib/feedback-triage.sh"
+  # Keep the actual resolver, trusted-stub guard, validated model check, loomy_cli_run and stream reader. Only
+  # quota/model-availability lookups are doubled; a transport defect must not be hidden by a function provider.
+  ai_provider_saturated() { return 1; }
+  ai_model_usable() { return 0; }
+  export LOOMY_JOURNAL=0 LOOMY_JOURNAL_TASKS=0 LOOMY_TEST_STUBS="$WORK/bin:$LOOMY_TEST_STUBS"
+  export LOOMY_CODEX_BIN="$WORK/bin/codex" TEST_LAUNCH_EFFECTS="$WORK/launch-effects"
+  export PATH="$WORK/bin:$PATH"
+  ROOT="$WORK/launch-root"; mkdir -p "$ROOT"
+  builtin printf '%s\n' '#!/usr/bin/perl' 'use JSON::PP;' \
+    'my $tool=$0 =~ /codex$/ ? "codex" : "claude";' \
+    'exit 99 if grep {/R2_LAUNCH_PROMPT_CANARY/} @ARGV;' \
+    'local $/; my $prompt=<STDIN>//""; my $ok=$prompt eq "R2_LAUNCH_PROMPT_CANARY";' \
+    'open my $log,">>",$ENV{TEST_LAUNCH_EFFECTS} or exit 99;' \
+    'print {$log} "$tool:",($ok ? "present" : length($prompt) ? "changed" : "empty"),"\n"; close $log or exit 99;' \
+    'exit 23 unless $ok;' \
+    'my $reply="21|cause|P2|question|reply";' \
+    'if ($tool eq "codex") {print encode_json({type=>"item.completed",item=>{type=>"agent_message",text=>$reply}}),"\n",encode_json({type=>"turn.completed"}),"\n"}' \
+    'else {print $reply}' >"$WORK/bin/codex"
+  cp "$WORK/bin/codex" "$WORK/bin/claude"
+  chmod 0700 "$WORK/bin/codex" "$WORK/bin/claude"
+  : >"$TEST_LAUNCH_EFFECTS"
+  RC=0; OUT="$(builtin printf '%s' R2_LAUNCH_PROMPT_CANARY | LOOMY_TRIAGE_AI=auto _fb_ai)" || RC=$?
+  printf '# Codex-path exit %s; trusted calls: %s\n' "$RC" "$(tr '\n' ',' <"$TEST_LAUNCH_EFFECTS")"
+  expect_equal 'real launcher returns the expected proposal' 0 "$RC"
+  expect_equal 'real Codex JSON launch receives the unchanged stdin prompt without fallback' codex:present "$(cat "$TEST_LAUNCH_EFFECTS")"
+  expect_equal 'real launcher preserves completed-agent-message output' '21|cause|P2|question|reply' "$OUT"
+  : >"$TEST_LAUNCH_EFFECTS"
+  RC=0; OUT="$(builtin printf '%s' R2_LAUNCH_PROMPT_CANARY | LOOMY_TRIAGE_AI=claude _fb_ai)" || RC=$?
+  expect_equal 'real Claude launch receives the unchanged stdin prompt' claude:present "$(cat "$TEST_LAUNCH_EFFECTS")"
+  expect_equal 'real Claude launch preserves the plain proposal' '21|cause|P2|question|reply' "$OUT"
+  printf '# Launch integration: %s passed, %s failed\n' "$PASS" "$FAIL"
+  (( FAIL == 0 )); exit $?
+fi
 
 printf '# Typed setup recommendations and pipe-only call sites\n'
 # Source only the pure planning function: running the wizard would install skills and write a real brief.
@@ -243,6 +282,95 @@ for TEST_CENSUS_CASE in path-overflow directory-limit directory-bytes; do
   expect_has "census $TEST_CENSUS_CASE explains unavailable result" "$OUT" 'filename census exceeds its in-memory limits'
   expect_lacks "census $TEST_CENSUS_CASE emits no partial recommendations" "$OUT" 'For the lead agent'
 done
+unset -f git
+
+printf '# Bounded history/debt rankings and exact refusal boundaries\n'
+eval "$(sed -n '/^_assess_ranked_names() {$/,/^}/p' "$REPO/scripts/loomy-assess.sh")"
+for OFFSET in -1 0 1; do
+  WANT=0; (( OFFSET <= 0 )) || WANT=90
+  RC=0; OUT="$(perl -e 'print "x" x (4096+shift),"\0"' -- "$OFFSET" | _assess_ranked_names hot)" || RC=$?
+  expect_equal "history name cap offset $OFFSET keeps its exact boundary" "$WANT" "$RC"
+  RC=0; OUT="$(perl -e 'printf "p%05d\0",$_ for 1..(65536+shift)' -- "$OFFSET" | _assess_ranked_names hot)" || RC=$?
+  expect_equal "history distinct-key cap offset $OFFSET keeps its exact boundary" "$WANT" "$RC"
+  RC=0; OUT="$(perl -e '
+    my $offset=shift;
+    for (0..1023) {print sprintf("%04d",$_),"x" x (4092-($_==1023 && $offset<0 ? 1 : 0)),"\0"}
+    print "z\0" if $offset>0;
+  ' -- "$OFFSET" | _assess_ranked_names hot)" || RC=$?
+  expect_equal "history aggregate-key-byte cap offset $OFFSET keeps its exact boundary" "$WANT" "$RC"
+  RC=0; OUT="$(perl -e 'print "file\0",2147483647+shift,"\n"' -- "$OFFSET" | _assess_ranked_names todo)" || RC=$?
+  expect_equal "debt counter cap offset $OFFSET keeps its exact boundary" "$WANT" "$RC"
+done
+RC=0; OUT="$(builtin printf 'a\0002147483646\nb\0001\n' | _assess_ranked_names todo)" || RC=$?
+expect_equal 'debt total accepts exactly the counter cap across files' 0 "$RC"
+RC=0; OUT="$(builtin printf 'a\0002147483646\nb\0002\n' | _assess_ranked_names todo)" || RC=$?
+expect_equal 'debt total rejects overflow across files' 90 "$RC"
+RC=0; OUT="$(_assess_ranked_names hot <"$WORK" 2>/dev/null)" || RC=$?
+expect_equal 'history reader refuses a failed input descriptor' 91 "$RC"
+RC=0; OUT="$(builtin printf 'file\000bad\n' | _assess_ranked_names todo)" || RC=$?
+expect_equal 'debt reader refuses malformed counts' 91 "$RC"
+RC=0; OUT="$(builtin printf 'file\0003' | _assess_ranked_names todo)" || RC=$?
+expect_equal 'debt reader refuses an incomplete record' 91 "$RC"
+OUT="$(perl -e 'printf "p%02d\0",$_ for 1..10' | _assess_ranked_names hot |
+  perl -MJSON::PP -e 'local $/; print decode_json(<STDIN>)->{TOP}')"
+expect_equal 'history retains exactly the highest eight paths in tie order' \
+  '`p10` (1), `p09` (1), `p08` (1), `p07` (1), `p06` (1), `p05` (1), `p04` (1), `p03` (1)' "$OUT"
+OUT="$(perl -e 'printf "p%d\0%d\n",$_,$_ for 1..7' | _assess_ranked_names todo |
+  perl -MJSON::PP -e 'local $/; my $data=decode_json(<STDIN>); print "$data->{TOTAL}:$data->{TOP}"')"
+expect_equal 'debt keeps the full total and exactly the highest five paths' \
+  '28:`p7` (7), `p6` (6), `p5` (5), `p4` (4), `p3` (3)' "$OUT"
+
+# Exercise the complete assessment history/debt branches without a Git index or commits. Any external sort is
+# now forbidden here, including the old author-name sort; the executable wrapper records only a finite code.
+builtin printf '%s\n' '#!/usr/bin/env bash' 'printf "external-sort\n" >>"$TEST_CENSUS_LOG"; exit 99' >"$WORK/bin/sort"
+git() {
+  case "${1:-} ${2:-}" in
+    'rev-parse --is-inside-work-tree') builtin printf 'true\n' ;;
+    'rev-parse --show-toplevel') builtin printf '%s\n' "$TEST_CENSUS_ROOT" ;;
+    'rev-parse HEAD') builtin printf 'fixture-head\n' ;;
+    'ls-files '*) builtin printf 'src/a.ts\000src/b.ts\000src/R2_FILENAME_CANARY.ts\000' ;;
+    'rev-list --count') builtin printf '3\n' ;;
+    'log --reverse'|'log -1') builtin printf '2026-01-01\n' ;;
+    'log -200') builtin printf 'feat: fixture\nfix: fixture\n' ;;
+    'log -z')
+      if [[ " $* " == *' --format=%aN '* ]]; then
+        [[ "${TEST_HISTORY_CASE:-normal}" != authors-read-error ]] || return 2
+        builtin printf 'Author A\000Author B\000Author A\000'
+      else
+        case "${TEST_HISTORY_CASE:-normal}" in
+          hot-read-error) builtin printf 'src/a.ts\000'; return 2 ;;
+          name-overflow) perl -e 'print "x" x 4097,"\0"'; return ;;
+        esac
+        builtin printf 'src/a.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/a.ts\000src/R2_FILENAME_CANARY.ts\000space name.ts\000.loomy/ignored.md\000START.md\000'
+      fi ;;
+    'shortlog -sn') builtin printf '2\tAuthor A\n1\tAuthor B\n' ;;
+    'symbolic-ref --short') builtin printf 'main\n' ;;
+    'branch -a') builtin printf '* main\n' ;;
+    'grep -I')
+      case "${TEST_HISTORY_CASE:-normal}" in todo-read-error) return 2 ;; no-todos) return 1 ;; esac
+      builtin printf 'src/a.ts\0002\nsrc/b.ts\0002\ncolon:part.ts\0003\n' ;;
+    'remote -v'|'status --porcelain'|'ls-tree -r') return 0 ;;
+    *) return 1 ;;
+  esac
+}
+export -f git
+: >"$TEST_CENSUS_LOG"
+OUT="$(PATH="$WORK/bin:$PATH" bash "$REPO/scripts/loomy-assess.sh" --root "$TEST_CENSUS_ROOT" --print)"
+expect_has 'history keeps the exact distinct author count' "$OUT" 'Authors: 2 \(most active: Author A \(2\), Author B \(1\)\)'
+expect_has 'history keeps exact counts and reverse-path tie order' "$OUT" 'Most changed files \(180 days\): `src/z.ts` \(3\), `src/b.ts` \(2\), `src/a.ts` \(2\), `src/R2_FILENAME_CANARY.ts` \(1\), `space name.ts` \(1\)'
+expect_has 'debt counts and tie order preserve colons in filenames' "$OUT" 'TODO / FIXME / HACK markers: 7 \(`colon:part.ts` \(3\), `src/b.ts` \(2\), `src/a.ts` \(2\)\)'
+expect_lacks 'history still excludes Loomy-owned paths' "$OUT" 'ignored.md|`START.md`'
+expect_equal 'history/debt use no external sort, regular scratch or raw filename argv' '' "$(cat "$TEST_CENSUS_LOG")"
+OUT="$(TEST_HISTORY_CASE=no-todos PATH="$WORK/bin:$PATH" bash "$REPO/scripts/loomy-assess.sh" --root "$TEST_CENSUS_ROOT" --print)"
+expect_has 'Git grep no-matches exit preserves the zero-debt result' "$OUT" 'TODO / FIXME / HACK markers: 0'
+for TEST_HISTORY_CASE in authors-read-error hot-read-error todo-read-error name-overflow; do
+  export TEST_HISTORY_CASE
+  RC=0; OUT="$(PATH="$WORK/bin:$PATH" bash "$REPO/scripts/loomy-assess.sh" --root "$TEST_CENSUS_ROOT" --print 2>&1)" || RC=$?
+  expect_equal "history/debt $TEST_HISTORY_CASE refuses the whole assessment" 1 "$RC"
+  expect_has "history/debt $TEST_HISTORY_CASE explains the unavailable result" "$OUT" 'Assessment unavailable: project metadata'
+  expect_lacks "history/debt $TEST_HISTORY_CASE emits no partial recommendation" "$OUT" 'For the lead agent'
+done
+unset TEST_HISTORY_CASE
 unset -f git
 printf '# Shell cases: %s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

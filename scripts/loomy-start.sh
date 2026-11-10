@@ -45,8 +45,10 @@ open_in_app() {
     return 3
   fi
   local ep ef
-  ep="$(printf '%s' "$PROMPT" | url_encode)"; ef="$(printf '%s' "$ROOT" | url_encode)"
-  [[ -n "$ep" && -n "$ef" ]] || { ui_warn "$(t "The app link could not be built")" "$(t "opening in the terminal")"; return 1; }
+  if ! ep="$(printf '%s' "$PROMPT" | url_encode)" ||
+     ! ef="$(printf '%s' "$ROOT" | url_encode)" || [[ -z "$ep" || -z "$ef" ]]; then
+    ui_warn "$(t "The app link could not be built")" "$(t "opening in the terminal")"; return 1
+  fi
   if [[ "$TOOL" == codex ]]; then
     if [[ -n "$session" ]]; then url="codex://threads/$session"; else url="codex://threads/new?prompt=$ep"; fi
   else

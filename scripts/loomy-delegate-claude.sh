@@ -169,14 +169,18 @@ run_claude "$MODEL"
 PARSE_STATUS=0
 ai_bridge_stream parse claude "$TMP" "$STATUS" || PARSE_STATUS=$?
 ai_delegate_stream_facts || { TRANSPORT_FAILED=1; PARSE_STATUS=1; }
-# Successful runs relay the provider diagnostics in full (checked, chunked); a failure shows only the
-# bounded 64 KiB error window printed below, never an arbitrary-size stderr.
-[[ $STATUS -ne 0 || "$AI_ERROR_FAILED" == 1 ]] || ai_bridge_stream read "$TMP" stderr >&2
+# The provider's own diagnostics reach the terminal only through the controls filter. A success relays them
+# in full (checked, chunked); a failure shows the bounded 64 KiB error window, never an arbitrary-size stderr.
+if [[ $STATUS -ne 0 || "$AI_ERROR_FAILED" == 1 ]]; then ai_delegate_diag_text "$AI_ERROR_TEXT"
+else ai_bridge_stream read "$TMP" stderr sanitize >&2 || true; fi
 ERROR_CLASS=other
 # Internal transport/parser failures never poison provider state or pay for a retry.
-if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
+if (( TRANSPORT_FAILED != 0 )); then
   (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
   t "Execution scratch write failed; complete output unavailable." >&2; echo >&2
+elif (( PARSE_STATUS != 0 )); then
+  (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
+  t "Provider output could not be parsed; complete output unavailable." >&2; echo >&2
 elif [[ "$AI_ERROR_FAILED" == 1 ]]; then
   (( STATUS != 0 )) || STATUS=1
   ERROR_CLASS="$(printf '%s' "$AI_ERROR_TEXT" | ai_model_error_class_stdin)"
@@ -203,21 +207,18 @@ if [[ "$DFORMAT" == structured && "$RESULT" == ok ]]; then
 fi
 ai_delegate_changed_files
 t "loomy-delegate-claude: %ss · input tokens %s (%s cached), output %s · cost \$%s" "$DURATION" "$(( T_IN + T_CACHED + T_CWRITE ))" "$T_CACHED" "$T_OUT" "$(awk -v c="$COST" 'BEGIN { printf "%.4f", c }')" >&2; echo >&2
-if [[ $STATUS -ne 0 ]]; then
-  [[ -z "$AI_ERROR_TEXT" ]] || printf '%s\n' "$AI_ERROR_TEXT" >&2
-  (( PARSE_STATUS == 0 )) || ai_bridge_stream write "$TMP" result </dev/null
-fi
+(( PARSE_STATUS == 0 )) || ai_bridge_stream write "$TMP" result </dev/null
+TRAILER=""
 if (( WRITES )) && [[ "$SNAPSHOT_READY" == 1 ]]; then
-  if [[ "$CHANGED" != 0 ]]; then
-    t "loomy-delegate-claude: the working tree changed — review with 'git diff' before accepting:" >&2; echo >&2
-    ai_delegate_changed_file_text >&2
-  else t "loomy-delegate-claude: no file modified." >&2; echo >&2; fi
+  ai_delegate_changed_trailer "loomy-delegate-claude: the working tree changed — review with 'git diff' before accepting:" || exit 1
 fi
-# Preserve raw Claude envelopes and the existing text-only handover result.
-# Checked delivery and cleanup precede every terminal success record.
-if [[ "$RESULT" != ok ]]; then ai_delegate_deliver none raw error || exit 1
-elif [[ "${LOOMY_FAILOVER_FROM:-}" == codex ]]; then ai_delegate_deliver result raw || exit 1
-else ai_delegate_deliver events trim-final-lfs || exit 1; fi
+# Preserve raw Claude envelopes and the existing text-only handover result; a failure keeps the base
+# behaviour of printing the (bounded) JSON envelope on stdout. Checked delivery and cleanup precede every
+# terminal success record; the changed-file list follows the answer on stderr as before.
+if [[ "$RESULT" != ok ]]; then ai_delegate_deliver events envelope error 0 "$TRAILER" || exit 1
+elif [[ "${LOOMY_FAILOVER_FROM:-}" == codex ]]; then ai_delegate_deliver result raw ok 0 "$TRAILER" || exit 1
+else ai_delegate_deliver events trim-final-lfs ok 0 "$TRAILER" || exit 1; fi
+if (( WRITES )) && [[ "$SNAPSHOT_READY" == 1 && "$CHANGED" == 0 ]]; then t "loomy-delegate-claude: no file modified." >&2; echo >&2; fi
 loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"claude\",\"role\":\"$ROLE\",\"family\":\"claude\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$(( T_IN + T_CACHED + T_CWRITE )),\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":$COST,\"cost_source\":\"$COST_SRC\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-FINAL_WRITTEN=1
+FINAL_WRITTEN=1; delegate_release
 exit "$STATUS"

@@ -129,9 +129,12 @@ ai_bridge_stream parse codex "$TMP" "$STATUS" || PARSE_STATUS=$?
 ai_delegate_stream_facts || { TRANSPORT_FAILED=1; PARSE_STATUS=1; }
 ERROR_CLASS=other
 # Storage/framing failures are never provider refusals and never trigger a paid retry.
-if (( TRANSPORT_FAILED != 0 || PARSE_STATUS != 0 )); then
+if (( TRANSPORT_FAILED != 0 )); then
   (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
   t "Execution scratch write failed; complete output unavailable." >&2; echo >&2
+elif (( PARSE_STATUS != 0 )); then
+  (( STATUS != 0 )) || STATUS=1; AI_ERROR_FAILED=1
+  t "Provider output could not be parsed; complete output unavailable." >&2; echo >&2
 elif [[ "$AI_ERROR_FAILED" == 1 ]]; then
   (( STATUS != 0 )) || STATUS=1
   ERROR_CLASS="$(printf '%s' "$AI_ERROR_TEXT" | ai_model_error_class_stdin)"
@@ -143,7 +146,9 @@ case "$ERROR_CLASS" in
   saturated) ai_provider_refusal codex "$AI_ERROR_TEXT"; ai_delegate_provider_guard codex saturated ;;
   model) ai_model_mark "$MODEL" ko; ai_delegate_provider_guard codex model ;;
 esac
-ai_delegate_changed_files
+# A failed run reports no file count (as before): only a finished run is compared with the snapshot.
+CHANGED=0
+if [[ $STATUS -eq 0 ]]; then ai_delegate_changed_files; fi
 RESULT="ok"; [[ $STATUS -eq 0 ]] || RESULT="error"
 FORMAT_JSON=""
 if [[ "$DFORMAT" == structured && "$RESULT" == ok ]]; then
@@ -153,19 +158,23 @@ if [[ $STATUS -ne 0 ]]; then
   t "loomy-delegate-codex: codex exec failed (code %s). Last log lines:" "$STATUS" >&2; echo >&2
   # The parser keeps a separate 64 KiB diagnostic window, including stderr.
   # `tail -20` could allocate an arbitrary single-line provider frame.
-  [[ -z "$AI_ERROR_TEXT" ]] || printf '%s\n' "$AI_ERROR_TEXT" >&2
+  ai_delegate_diag_text "$AI_ERROR_TEXT"
   (( PARSE_STATUS == 0 )) || ai_bridge_stream write "$TMP" result </dev/null
 fi
-if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 ]]; then
-  if [[ "$CHANGED" != 0 ]]; then
-    t "loomy-delegate-codex: the working tree changed — review with 'git diff' before accepting:" >&2; echo >&2
-    ai_delegate_changed_file_text >&2
-  else t "loomy-delegate-codex: no file modified." >&2; echo >&2; fi
+TRAILER=""
+if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 && $STATUS -eq 0 ]]; then
+  ai_delegate_changed_trailer "loomy-delegate-codex: the working tree changed — review with 'git diff' before accepting:" || exit 1
 fi
-t "loomy-delegate-codex: %ss · input tokens %s (%s cached), output %s · estimated cost \$%s" "$DURATION" "$T_IN" "$T_CACHED" "$T_OUT" "${COST:-?}" >&2; echo >&2
-# No success receipt or terminal event exists until delivery and cleanup pass.
-if [[ "$RESULT" == ok ]]; then ai_delegate_deliver result raw || exit 1
+# No success receipt or terminal event exists until delivery and cleanup pass. As before, the answer
+# comes first; then the changed-file list and the cost line on stderr (a failure prints neither).
+if [[ "$RESULT" == ok ]]; then ai_delegate_deliver result raw ok 0 "$TRAILER" || exit 1
 else ai_delegate_deliver none raw error || exit 1; fi
+if [[ "$RESULT" == ok ]]; then
+  if [[ "$SANDBOX" == workspace-write && "$SNAPSHOT_READY" == 1 && "$CHANGED" == 0 ]]; then
+    t "loomy-delegate-codex: no file modified." >&2; echo >&2
+  fi
+  t "loomy-delegate-codex: %ss · input tokens %s (%s cached), output %s · estimated cost \$%s" "$DURATION" "$T_IN" "$T_CACHED" "$T_OUT" "${COST:-?}" >&2; echo >&2
+fi
 loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"codex\",\"role\":\"$ROLE\",\"family\":\"codex\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"$RESULT\",\"duration_s\":$DURATION,\"tokens_in\":$T_IN,\"tokens_cached\":$T_CACHED,\"tokens_out\":$T_OUT,\"cost_usd\":${COST:-0},\"cost_source\":\"estimate\",\"files_changed\":$CHANGED$FAILOVER_JSON$FORMAT_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-FINAL_WRITTEN=1
+FINAL_WRITTEN=1; delegate_release
 exit "$STATUS"

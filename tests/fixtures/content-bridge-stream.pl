@@ -8,6 +8,7 @@ use File::Path qw(make_path);
 use File::Temp qw(tempdir tempfile);
 use FindBin;
 use JSON::PP ();
+use POSIX ();
 use Time::HiRes qw(sleep);
 
 my $REPO=abs_path("$FindBin::Bin/../..");
@@ -24,6 +25,17 @@ sub produce {
     die "invalid producer size\n" unless defined($size) && $size =~ /\A[0-9]+\z/ && $size<=134217728;
     local $SIG{PIPE}='IGNORE';
     if ($scenario eq 'stderr-large') { repeat_bytes(\*STDERR,200000,0); return 1 }
+    if ($scenario eq 'ansi' || $scenario eq 'ansi-ok') {
+        # Terminal control sequences (ESC/OSC/BEL, a raw C1 byte and an encoded C1) in provider diagnostics.
+        emit(\*STDERR,"\e]0;pwned\a\e[31mred\e[0m \x9b31m \xc2\x9b end\n");
+        if ($scenario eq 'ansi') {
+            emit(\*STDOUT,$family eq 'claude'
+                ? "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"fail \\u001b[31mred\\u001b[0m \\u009b \\u0007\"}\n"
+                : "{\"type\":\"turn.failed\",\"error\":{\"message\":\"fail \\u001b[31mred\\u001b[0m \\u009b\"}}\n");
+            return 1;
+        }
+        $scenario='success';
+    }
     if ($scenario eq 'quota') {
         emit(\*STDOUT,$family eq 'claude'
             ? "{\"type\":\"result\",\"is_error\":true,\"result\":\"workspace_member_credits_depleted\"}\n"
@@ -174,5 +186,114 @@ my $base="$work/private-base"; my $project="$work/project"; mkdir($base,0700) or
     check(((stat("$dir/events"))[2]&07777)==0600,'private scratch file mode');
     Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); check(!-e $dir,'cleanup after workers reaped removes all scratch');
     local $ENV{TMPDIR}=$project; my $unsafe=eval {Loomy::BridgeStream::_base($project);1}; check(!$unsafe,'in-project inherited TMPDIR refuses without fallback');
+}
+
+# --- R2-T2c: provider failure envelopes, diagnostics filter, base policy, identity, disk-full, group proof ---
+($f,$out,$err)=parse_case($work,'max-turns','claude',qq({"type":"result","subtype":"error_max_turns","is_error":true,"message":"max turns reached"}\n),'',1);
+check($f->{parse_ok} && $f->{failed} && $f->{is_error} && $err eq 'error_max_turns: max turns reached','Claude error_max_turns envelope without result is a provider failure with subtype and message');
+($f,$out,$err)=parse_case($work,'during-exec','claude',qq({"type":"result","subtype":"error_during_execution"}\n),'',1);
+check($f->{parse_ok} && $f->{failed} && $err eq 'error_during_execution','error subtype alone (no is_error) is a provider failure');
+($f)=parse_case($work,'still-garbage','claude','{"type":"result","subtype":"error_max_turns","is_error":tru',1);
+check(!$f->{parse_ok} && $f->{failed},'a real parser failure stays distinct (parse_ok=0)');
+
+{
+    my $st={carry=>''};
+    check(Loomy::BridgeStream::_clean_diag($st,"a\e]0;x\a\e[31mb\x9b\xc2\x9bc\td\r\n",1) eq "a]0;x[31mb?c\td\n",'C0, DEL and C1 controls stripped except tab and newline');
+    $st={carry=>''}; my $o=Loomy::BridgeStream::_clean_diag($st,"x\xc2",0); $o.=Loomy::BridgeStream::_clean_diag($st,"\x9by\xe6\x97",0); $o.=Loomy::BridgeStream::_clean_diag($st,"\xa5z",1);
+    check($o eq "xy\xe6\x97\xa5z",'C1 and multibyte sequences split across chunks are handled');
+    check(Loomy::BridgeStream::_clean_diag({carry=>''},"\x1b[2J\x1b]52;c;QQ==\x07",1) !~ /[\x00-\x08\x0b-\x1f\x7f]/,'no raw escape survives');
+}
+{
+    my $table="/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\nserver:/share on /Users/x/nfs (nfs, nodev, nosuid, mounted by user)\n//u\@host/s on /Users/x/smb (smbfs, nodev, nosuid, mounted by user)\n";
+    check(Loomy::BridgeStream::_mount_is_local('/private/var/folders/aa/T',$table),'local APFS base accepted');
+    check(!Loomy::BridgeStream::_mount_is_local('/Users/x/nfs/tmp',$table) && !Loomy::BridgeStream::_mount_is_local('/Users/x/smb',$table),'NFS and SMB bases rejected');
+    check(!Loomy::BridgeStream::_mount_is_local('/x',''),'no mount table entry is not local');
+    check(Loomy::BridgeStream::_fstype_is_local('ext2/ext3') && Loomy::BridgeStream::_fstype_is_local('tmpfs') && !Loomy::BridgeStream::_fstype_is_local('nfs') && !Loomy::BridgeStream::_fstype_is_local('fuseblk'),'Linux filesystem allowlist');
+    check(Loomy::BridgeStream::_acl_listing("drwx------+ 2 u s 64 Nov 10 .\n 0: user:x allow list\n") && !Loomy::BridgeStream::_acl_listing("drwx------@ 2 u s 64 Nov 10 .\n"),'ACL listing detected');
+    if ($^O eq 'darwin') {
+        my $acl="$work/acl-base"; mkdir($acl,0700) or die $!;
+        check(!Loomy::BridgeStream::_has_acl($acl),'plain directory has no ACL');
+        system('/bin/chmod','+a','everyone deny delete',$acl)==0 or die 'chmod +a failed';
+        check(Loomy::BridgeStream::_has_acl($acl),'macOS ACL on the base is detected');
+        local $ENV{TMPDIR}=$acl; my $ok=eval {Loomy::BridgeStream::_base($project);1}; check(!$ok,'ACL-bearing TMPDIR refuses without fallback');
+        system('/bin/chmod','-N',$acl);
+    }
+}
+sub make_lease {
+    my ($lproject,$lbase)=@_; local $ENV{TMPDIR}=$lbase; my $sponsor=$$; pipe(my $read,my $write) or die $!; my $maker=fork(); die $! unless defined $maker;
+    if (!$maker) { close $read; open STDOUT,'>&',$write or exit 1; close $write; my $rc=eval {Loomy::BridgeStream::create($lproject,$sponsor)}; exit($@ ? 1 : $rc) }
+    close $write; my $d=<$read>; die 'create failed' unless defined $d; chomp $d; close($read); waitpid($maker,0);
+    sysopen my $own,"$d/lock",O_RDWR|O_NOFOLLOW or die $!; flock($own,LOCK_EX|LOCK_NB) or die 'claim failed';
+    return ($d,$own);
+}
+# Identity must survive hostname, time zone and clock changes made while a delegation runs.
+{
+    my $rbase="$work/real-base"; my $rproject="$work/real-project"; mkdir($rbase,0700) or die $!; mkdir($rproject,0700) or die $!;
+    my ($dir,$own)=make_lease($rproject,$rbase);
+    my $ctx=Loomy::BridgeStream::_metadata($dir,1);
+    check($ctx->{meta}{pid}==$$,'real lease identity (no localized probes)');
+    if ($^O eq 'darwin') {
+        check($ctx->{meta}{boot} =~ /\A[0-9a-f-]{36}\z/ && $ctx->{meta}{host} =~ /\Adarwin:[0-9a-f-]{36}\z/,'Darwin identity is the boot-session UUID and kernel host UUID');
+        no warnings qw(redefine once);
+        local *Loomy::BridgeStream::uname=sub { return ('Darwin','renamed-after-network-change','','','') };
+        local $ENV{TZ}='Pacific/Kiritimati';
+        my $again=eval {Loomy::BridgeStream::_metadata($dir,1)};
+        check($again && $again->{meta}{host} eq $ctx->{meta}{host},'hostname and time-zone change mid-delegation keep the lease valid');
+        open my $src,'<',"$REPO/scripts/lib/bridge-stream.pl" or die $!; my $text=do {local $/; <$src>};
+        check($text !~ /kern\.boottime/,'no wall-clock derived boot time (clock step cannot invalidate the lease)');
+    }
+    my ($b1,$b2); { local $ENV{TZ}='Asia/Tokyo'; $b1=Loomy::BridgeStream::_birth($$) } { local $ENV{TZ}='America/Los_Angeles'; $b2=Loomy::BridgeStream::_birth($$) }
+    check(defined($b1) && $b1 eq $b2,'process birth is independent of the time zone');
+    Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); check(!-e $dir,'real lease cleaned');
+}
+# Quiescence is a fixed-size in-place record; provider group proof; residue recovery; disk-full run.
+{
+    no warnings 'redefine';
+    local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
+    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return defined($p) && $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "linux:$p" : undef };
+    my $qbase="$work/q-base"; my $qproject="$work/q-project"; mkdir($qbase,0700) or die $!; mkdir($qproject,0700) or die $!;
+    my ($dir,$own)=make_lease($qproject,$qbase); my $ctx=Loomy::BridgeStream::_metadata($dir,1);
+    Loomy::BridgeStream::_set_quiescent($ctx,0); my $size0=(stat("$dir/quiescent"))[7];
+    Loomy::BridgeStream::_set_quiescent($ctx,1); check($size0==(stat("$dir/quiescent"))[7] && Loomy::BridgeStream::_quiescent($ctx),'quiescence marker is rewritten in place at a fixed size');
+    # A leader that exited is proven gone; a live group is not.
+    my $gone=fork(); die unless defined $gone; if (!$gone) { POSIX::setpgid(0,0); POSIX::_exit(0) } waitpid($gone,0);
+    check(Loomy::BridgeStream::_provider_gone({pid=>$gone,pgid=>$gone,birth=>"linux:$gone"}),'exited provider group proven gone (ESRCH)');
+    my $live=fork(); die unless defined $live; if (!$live) { POSIX::setpgid(0,0); sleep 30; POSIX::_exit(0) } POSIX::setpgid($live,$live); sleep 0.1;
+    check(!Loomy::BridgeStream::_provider_gone({pid=>$live,pgid=>$live,birth=>"linux:$live"}),'live provider group is not gone');
+    check(Loomy::BridgeStream::_provider_gone({pid=>$live,pgid=>$live,birth=>"linux:0"}),'leader with a different birth means the group id was reused (original gone)');
+    kill('KILL',-$live); waitpid($live,0);
+    Loomy::BridgeStream::_set_quiescent($ctx,0);
+    my $h=Loomy::BridgeStream::_open_member($ctx,'provider',1); emit($h,$JSON->encode({version=>1,pid=>$live,pgid=>$live,watchdog=>$live,birth=>"linux:$live"})); Loomy::BridgeStream::_finish_member($ctx,'provider',$h);
+    check(Loomy::BridgeStream::_prove_quiescent($ctx,0) && Loomy::BridgeStream::_quiescent($ctx),'cleanup proves the dead group before marking quiescent');
+    Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); check(!-e $dir,'proven lease removed');
+
+    # Half-created or half-deleted leftovers are recovered only when no one holds the lock.
+    my $rb="$work/residue-base"; mkdir($rb,0700) or die $!; my $leaf='execution-'.('a'x32);
+    mkdir("$rb/$leaf",0700) or die $!; sysopen my $lk,"$rb/$leaf/lock",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die $!;
+    flock($lk,LOCK_EX|LOCK_NB) or die; check(!Loomy::BridgeStream::_residue($rb,$leaf) && -d "$rb/$leaf",'residue with a held lock is never removed (live creator)');
+    close($lk); check(Loomy::BridgeStream::_residue($rb,$leaf) && !-e "$rb/$leaf",'lock-only residue of a dead owner is removed');
+    mkdir("$rb/$leaf",0700) or die $!; check(!Loomy::BridgeStream::_residue($rb,$leaf) && -d "$rb/$leaf",'a fresh empty directory (creation window) is left alone');
+    sysopen my $x,"$rb/$leaf/unknown",O_RDWR|O_CREAT|O_EXCL,0600 or die $!; close $x; check(!Loomy::BridgeStream::_residue($rb,$leaf),'unknown members are never removed');
+
+    # Simulated full disk: provider writes fail until space is freed; the lease must stay reapable.
+    for my $mode (qw(freed full)) {
+        my $ebase="$work/e-base-$mode"; my $eproject="$work/e-project-$mode"; mkdir($ebase,0700) or die $!; mkdir($eproject,0700) or die $!;
+        my ($edir,$eown)=make_lease($eproject,$ebase); my $ectx=Loomy::BridgeStream::_metadata($edir,1);
+        my $armed=0; my $orig_write=\&Loomy::BridgeStream::_write; my $orig_open=\&Loomy::BridgeStream::_open_member; my $orig_finish=\&Loomy::BridgeStream::_finish_member;
+        local *Loomy::BridgeStream::_write=sub {
+            my ($fh,$bytes)=@_;
+            if ($armed && fileno($fh)>2) { my $pos=sysseek($fh,0,1)+0; die "execution stream write failed\n" if $pos+length($bytes)>(stat($fh))[7] }
+            return $orig_write->(@_);
+        };
+        local *Loomy::BridgeStream::_open_member=sub { my ($c,$n,$w,$k)=@_; $armed=0 if $mode eq 'freed' && $w && !$k && ($n eq 'events' || $n eq 'stderr') && $armed; return $orig_open->(@_) };
+        local *Loomy::BridgeStream::_finish_member=sub { my ($c,$n,$fh)=@_; my @r=$orig_finish->(@_); $armed=1 if $n eq 'provider'; return @r };
+        my $argv="$work/e-args-$mode"; open my $af,'>',$argv or die $!; print $af join("\0",$^X,'-e','print "x" x 70000; sleep 3'),"\0"; close $af;
+        open(my $saved,'<&',\*STDIN) or die $!; open(STDIN,'<',$argv) or die $!;
+        my $rc=Loomy::BridgeStream::run('text',$ectx); open(STDIN,'<&',$saved) or die $!;
+        check($rc==1 && Loomy::BridgeStream::_quiescent($ectx),"disk-full ($mode): run reports failure and still records quiescence");
+        check((stat("$edir/events"))[7]==0,"disk-full ($mode): raw output truncated first");
+        if ($mode eq 'freed') { my $raw=''; open my $rs,'<',"$edir/run-status" or die; $raw=do {local $/; <$rs>}; check(($JSON->decode($raw)->{reason}//'') eq 'storage',"disk-full ($mode): status written after space was freed") }
+        $armed=0; Loomy::BridgeStream::_cleanup($ectx); close($eown); close($ectx->{lock}); check(!-e $edir,"disk-full ($mode): scratch reapable and removed");
+    }
 }
 print "PASS $count bridge-stream parser and localized lifecycle checks\n";

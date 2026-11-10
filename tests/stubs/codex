@@ -8,6 +8,7 @@
 #   STUB_CODEX_VERSION=VERSION / STUB_CODEX_BROKEN_VERSION=1 controls the meta version query
 #   STUB_STREAM_BYTES=N     streams a synthetic bounded-memory framing fixture
 #   STUB_START_FILE=file    appends the actual provider PID once per call
+#   STUB_ENV_FILE=file      writes the provider's environment (one NAME=value per line)
 #   STUB_HOLD=1             waits until signalled; STUB_STREAM_EXIT=N overrides a successful fixture exit
 set -u
 if [[ -n "${STUB_LOG:-}" ]]; then (IFS=$'\t'; printf 'codex\t%s\n' "$*") >>"$STUB_LOG"; fi
@@ -25,6 +26,7 @@ if [[ -n "${STUB_SLEEP:-}" || "${STUB_HOLD:-}" == 1 ]]; then
 fi
 [[ -z "${STUB_PID_FILE:-}" ]] || printf '%s\n' "$$" >"$STUB_PID_FILE"
 [[ -z "${STUB_START_FILE:-}" ]] || printf '%s\n' "$$" >>"$STUB_START_FILE"
+[[ -z "${STUB_ENV_FILE:-}" ]] || env >"$STUB_ENV_FILE"
 if [[ "${STUB_HOLD:-}" == 1 ]]; then
   while :; do sleep 1 & stub_sleep_pid=$!; wait "$stub_sleep_pid"; done
 fi

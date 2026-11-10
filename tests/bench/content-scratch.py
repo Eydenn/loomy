@@ -345,7 +345,14 @@ def lifecycle_case(provider, scenario, synthetic):
         assert len(starts) == len(ends) == len(provider_pids(env)) == 1, 'failure retried or duplicated lifecycle'
         assert result['exit'] != 0 and ends[0]['status'] != 'ok', 'failure recorded as success'
         if scenario not in ('delivery-failure', 'cleanup-failure'):
-            assert result['caller_bytes'] == 0, 'failed body leaked to caller'
+            if provider == 'claude':
+                # Base behaviour: a failure prints the (bounded) provider envelope on stdout.
+                assert result['caller_bytes'] <= CAPTURE_LIMIT + 1, 'failure envelope not bounded'
+            else:
+                assert result['caller_bytes'] == 0, 'failed body leaked to caller'
+        if scenario in ('malformed', 'oversize-meta'):
+            assert 'Provider output could not be parsed' in result['stderr_tail'], 'parser failure not distinct'
+            assert 'scratch write failed' not in result['stderr_tail'], 'parser failure reported as storage failure'
         assert result['stderr_bytes'] <= DIAGNOSTIC_LIMIT, 'failure diagnostic not bounded'
         assert scratch_removed(env) == (scenario != 'cleanup-failure'), 'cleanup fault/lifecycle mismatch'
         assert not any(alive(pid) for pid in provider_pids(env)), 'provider survived failure'
@@ -398,6 +405,138 @@ def signal_case(provider, sig, synthetic):
             assert result['caller_bytes'] == 0
         return {'provider': provider, 'scenario': sig.name, 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
                 'passed': True, 'exit': result['exit'], 'open_file_inspection': result['action']}
+
+
+def read_env(path):
+    return dict(line.split('=', 1) for line in Path(path).read_text().splitlines() if '=' in line)
+
+
+def env_case(provider, synthetic):
+    """The provider sees LOOMY_DELEGATION=1 and the user's TMPDIR, never scratch or bridge-internal variables."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-env-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_STREAM_BYTES='0', STUB_ENV_FILE=str(work / 'provider.env'), TMP='/nonexistent-tmp',
+                   TEMP='/nonexistent-temp', TASK='exported-task', PROMPT='exported-prompt')
+        result = stream_command(bridge_command(provider), env, root)
+        assert_complete(root, env, result)
+        seen = read_env(work / 'provider.env')
+        assert seen.get('LOOMY_DELEGATION') == '1', 'provider is not marked as delegated'
+        assert seen.get('TMPDIR') == env['TMPDIR'], 'provider lost the original TMPDIR'
+        assert 'execution-' not in seen.get('TMPDIR', ''), 'provider received the scratch'
+        for key in ('TMP', 'TEMP', 'TASK', 'PROMPT', 'LOOMY_PROVIDER_TMPDIR'):
+            assert key not in seen, f'{key} reached the provider'
+        assert not [key for key in seen if key.startswith('LOOMY_BRIDGE_UI_')], 'bridge UI strings reached the provider'
+        for value in seen.values():
+            assert TASK_CANARY not in value, 'task content reached the provider environment'
+        return {'provider': provider, 'scenario': 'provider-env', 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True}
+
+
+def error_envelope_case(synthetic):
+    """A Claude error_max_turns envelope (no result string) is a provider failure, not a scratch failure."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-envelope-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        envelope = '{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":9,"message":"reached max turns"}'
+        env['STUB_CLAUDE_RAW'] = envelope
+        result = stream_command(bridge_command('claude'), env, root)
+        starts, ends = lifecycle_facts(root)
+        assert len(starts) == len(ends) == len(provider_pids(env)) == 1 and ends[0]['status'] == 'error'
+        assert result['exit'] != 0 and scratch_removed(env)
+        assert 'error_max_turns' in result['stderr_tail'] and 'reached max turns' in result['stderr_tail'], 'subtype/message not shown'
+        assert 'scratch write failed' not in result['stderr_tail'] and 'could not be parsed' not in result['stderr_tail']
+        assert result['caller_bytes'] == len(envelope) + 1, 'failure envelope not on stdout'
+        return {'provider': 'claude', 'scenario': 'error-max-turns-envelope', 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True}
+
+
+def enospc_case(provider, synthetic):
+    """Simulated full disk (file-size limit): checked write failure, then a reapable, cleaned scratch."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-enospc-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_STREAM_BYTES='200000', STUB_STREAM_SCENARIO='stderr-large')
+        command = ['/bin/bash', '-c', 'ulimit -f 100; exec "$@"', '_'] + bridge_command(provider)
+        result = stream_command(command, env, root)
+        starts, ends = lifecycle_facts(root)
+        assert len(starts) == len(ends) == len(provider_pids(env)) == 1 and ends[0]['status'] != 'ok'
+        assert result['exit'] != 0 and 'scratch write failed' in result['stderr_tail'], result['stderr_tail'][-800:]
+        assert scratch_removed(env), 'scratch left behind after a storage failure'
+        assert not any(alive(pid) for pid in provider_pids(env)), 'provider survived a storage failure'
+        return {'provider': provider, 'scenario': 'enospc-simulated', 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True}
+
+
+def ansi_case(provider, scenario, synthetic):
+    """Provider diagnostics never carry terminal control sequences to the user's terminal."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-ansi-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_STREAM_BYTES='10', STUB_STREAM_SCENARIO=scenario)
+        result = stream_command(bridge_command(provider), env, root)
+        raw = result['stderr_tail'].encode('utf-8', 'surrogateescape')
+        assert b'\x1b' not in raw and b'\x07' not in raw and b'\x9b' not in raw and '\x9b' not in result['stderr_tail'], 'control bytes reached stderr'
+        assert 'red' in result['stderr_tail'], 'diagnostic text was dropped instead of filtered'
+        return {'provider': provider, 'scenario': scenario, 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True}
+
+
+def ps_ppid(pid):
+    done = subprocess.run(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True, timeout=10)
+    return int(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
+
+
+def wait_gone(pids, seconds=15):
+    deadline = time.monotonic() + seconds
+    while any(alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(.05)
+    return not any(alive(pid) for pid in pids)
+
+
+def kill_case(provider, target, synthetic):
+    """helper: SIGKILL of the Loomy helper only; group: SIGKILL of the whole bridge group. No provider survives."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-kill-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env.update(STUB_HOLD='1', STUB_STREAM_BYTES='0')
+
+        def strike(process, environment, project):
+            wait_started(process, environment, project)
+            (provider_pid,) = provider_pids(environment)[:1]
+            helper = ps_ppid(provider_pid)
+            assert helper and helper != process.pid, 'helper process not identified'
+            if target == 'helper':
+                os.kill(helper, signal.SIGKILL)
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+            return provider_pid
+
+        result = stream_command(bridge_command(provider), env, root, action=strike, timeout=60)
+        provider_pid = result['action']
+        assert wait_gone([provider_pid]), 'provider orphaned after the helper/bridge died'
+        starts, ends = lifecycle_facts(root)
+        assert len(starts) == 1
+        if target == 'helper':
+            # The bridge shell survives: it records one failed terminal event and removes the scratch.
+            assert result['exit'] != 0 and len(ends) == 1 and ends[0]['status'] != 'ok'
+            assert scratch_removed(env), 'scratch left after helper death'
+        else:
+            assert result['exit'] == -signal.SIGKILL and not ends
+            # Nothing was left to clean in the killed group; the next bridge start reaps it (provider proven gone).
+            env.pop('STUB_HOLD')
+            for key in ('STUB_START_FILE', 'STUB_PID_FILE'):
+                env[key] += '.recovery'
+            deadline = time.monotonic() + 15
+            recovered = None
+            while time.monotonic() < deadline:
+                recovered = stream_command(bridge_command(provider), env, root)
+                if scratch_removed(env):
+                    break
+                time.sleep(.5)
+            assert recovered and recovered['exit'] == 0 and scratch_removed(env), 'stale scratch not reaped by the next bridge'
+        return {'provider': provider, 'scenario': f'{target}-sigkill', 'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub',
+                'passed': True}
 
 
 def refusal_case(provider, handover, synthetic):
@@ -468,6 +607,14 @@ def main():
             cases = [(scenario, lambda p=provider, s=scenario: lifecycle_case(p, s, args.synthetic_identity)) for scenario in scenarios]
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGALRM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGKILL):
                 cases.append((sig.name, lambda p=provider, s=sig: signal_case(p, s, args.synthetic_identity)))
+            cases.append(('provider-env', lambda p=provider: env_case(p, args.synthetic_identity)))
+            cases.append(('enospc-simulated', lambda p=provider: enospc_case(p, args.synthetic_identity)))
+            cases.append(('ansi', lambda p=provider: ansi_case(p, 'ansi', args.synthetic_identity)))
+            if provider == 'claude':
+                cases.append(('error-max-turns-envelope', lambda: error_envelope_case(args.synthetic_identity)))
+                cases.append(('ansi-ok', lambda p=provider: ansi_case(p, 'ansi-ok', args.synthetic_identity)))
+            for target in ('helper', 'group'):
+                cases.append((target + '-sigkill', lambda p=provider, t=target: kill_case(p, t, args.synthetic_identity)))
             for handover in (False, True):
                 cases.append(('handover-once' if handover else 'exit75-once', lambda p=provider, h=handover: refusal_case(p, h, args.synthetic_identity)))
             for scenario, run in cases:

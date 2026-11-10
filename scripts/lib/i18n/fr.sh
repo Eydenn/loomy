@@ -2479,5 +2479,7 @@ _t_fr() {
     'Unverifiable execution scratch was left untouched.') _T='Les fichiers temporaires d’exécution non vérifiables ont été laissés intacts.' ;;
     'Execution scratch cleanup is pending verified worker quiescence.') _T='Le nettoyage des fichiers temporaires d’exécution attend la vérification de l’arrêt des processus de travail.' ;;
     'Execution stream failed safely.') _T='Le flux d’exécution a été interrompu de façon sûre.' ;;
+    'Hint: TMPDIR, when set, must be a private (0700), local, ACL-free directory outside the project.') _T='Astuce : TMPDIR, s’il est défini, doit être un dossier privé (0700), local, sans ACL et hors du projet.' ;;
+    'Provider output could not be parsed; complete output unavailable.') _T='La sortie du fournisseur n’a pas pu être analysée ; sortie complète indisponible.' ;;
   esac
 }

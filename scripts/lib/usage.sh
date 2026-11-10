@@ -298,29 +298,36 @@ ai_delegate_changed_file_text() {
 ai_delegate_scratch_start() {
   BRIDGE_FAMILY="$1"; TMP=""; SCRATCH_CLAIMED=0; CHILD_PID=""
   BRIDGE_ORIGINAL_TMPDIR_SET="${TMPDIR+x}"; BRIDGE_ORIGINAL_TMPDIR="${TMPDIR:-}"
-  FINAL_WRITTEN=0; SNAPSHOT_READY=0
+  FINAL_WRITTEN=0; SNAPSHOT_READY=0; DELEGATE_CRITICAL=0; DELEGATE_PENDING=""
+  # An inherited export attribute must not carry these into the provider: TMP would be the
+  # scratch (Node falls back to it), TASK and PROMPT are task content.
+  export -n TMP TASK PROMPT 2>/dev/null || true
+  # The provider gets the user's own TMPDIR (when it had one) through the helper, never the scratch.
+  if [[ -n "$BRIDGE_ORIGINAL_TMPDIR_SET" ]]; then export LOOMY_PROVIDER_TMPDIR="$BRIDGE_ORIGINAL_TMPDIR"
+  else unset LOOMY_PROVIDER_TMPDIR; fi
   tv LOOMY_BRIDGE_UI_CREATE "Execution scratch could not be created safely; delegation not started."
+  tv LOOMY_BRIDGE_UI_CREATE_HINT "Hint: TMPDIR, when set, must be a private (0700), local, ACL-free directory outside the project."
   tv LOOMY_BRIDGE_UI_LEFT "Unverifiable execution scratch was left untouched."
   tv LOOMY_BRIDGE_UI_HOLD "Execution scratch cleanup is pending verified worker quiescence."
   tv LOOMY_BRIDGE_UI_STREAM "Execution stream failed safely."
   tv LOOMY_BRIDGE_UI_CAPTURE_OFF "Private result unavailable: capture was not authorized."
   tv LOOMY_BRIDGE_UI_CAPTURE_LARGE "Private result unavailable: result exceeds the capture limit; complete output was delivered."
   tv LOOMY_BRIDGE_UI_CAPTURE_FAILED "Private result unavailable: capture failed; complete output was delivered."
-  export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
+  export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_CREATE_HINT LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
   export LOOMY_BRIDGE_UI_CAPTURE_OFF LOOMY_BRIDGE_UI_CAPTURE_LARGE LOOMY_BRIDGE_UI_CAPTURE_FAILED
   trap '' PIPE XFSZ
   ulimit -c 0 || return 1
   trap 'delegate_finish EXIT "$?"' EXIT
-  trap 'delegate_finish INT 130' INT
-  trap 'delegate_finish TERM 143' TERM
-  trap 'delegate_finish HUP 129' HUP
-  trap 'delegate_finish QUIT 131' QUIT
-  trap 'delegate_finish ALRM 142' ALRM
-  trap 'delegate_finish USR1 "$((128 + $(kill -l USR1)))"' USR1
-  trap 'delegate_finish USR2 "$((128 + $(kill -l USR2)))"' USR2
+  trap 'delegate_signal INT 130' INT
+  trap 'delegate_signal TERM 143' TERM
+  trap 'delegate_signal HUP 129' HUP
+  trap 'delegate_signal QUIT 131' QUIT
+  trap 'delegate_signal ALRM 142' ALRM
+  trap 'delegate_signal USR1 "$((128 + $(kill -l USR1)))"' USR1
+  trap 'delegate_signal USR2 "$((128 + $(kill -l USR2)))"' USR2
+  # The helper prints the localized refusal and its hint on stderr itself.
   if ! TMP="$(ai_bridge_stream create "$ROOT" "$$")" || [[ -z "$TMP" ]]; then
-    t "Execution scratch could not be created safely; delegation not started." >&2; echo >&2
-    return 1
+    TMP=""; return 1
   fi
   exec 9<> "$TMP/lock" || return 1
   ai_bridge_stream claim "$TMP" || return 1
@@ -329,6 +336,17 @@ ai_delegate_scratch_start() {
   # while provider children never receive this scratch directory as TMPDIR.
   export -n TMPDIR
   TMPDIR="$TMP"
+}
+# Between the start of the final delivery and the terminal record a signal must not rewrite a
+# saved receipt as "interrupted": it is held and acted on once the terminal event is written.
+delegate_signal() {
+  if (( DELEGATE_CRITICAL )); then DELEGATE_PENDING="$1:$2"; return 0; fi
+  delegate_finish "$1" "$2"
+}
+delegate_release() {
+  local pending="$DELEGATE_PENDING"
+  DELEGATE_CRITICAL=0; DELEGATE_PENDING=""
+  [[ -z "$pending" ]] || delegate_finish "${pending%%:*}" "${pending#*:}"
 }
 delegate_event_exists() {
   ai_journal_all "$ROOT" | perl -MJSON::PP -e '
@@ -359,7 +377,8 @@ delegate_cleanup_scratch() {
   local rc=0
   delegate_stop_child
   if [[ -n "$TMP" && "$SCRATCH_CLAIMED" == 1 ]]; then
-    ai_bridge_stream cleanup "$TMP" || rc=1
+    # An already removed directory (cleanup finished, then the helper was interrupted) is clean.
+    if [[ -e "$TMP" ]]; then ai_bridge_stream cleanup "$TMP" || rc=1; fi
     exec 9>&-
     SCRATCH_CLAIMED=0
     (( rc != 0 )) || TMP=""
@@ -401,7 +420,7 @@ delegate_finish() {
 }
 ai_delegate_run() {
   local family="$1"; shift
-  TRANSPORT_FAILED=0
+  TRANSPORT_FAILED=0; AI_ERROR_TEXT=""; AI_ERROR_FAILED=0
   # $! identifies the actual helper, including on the required Bash 3.2.
   printf '%s\0' "$@" | perl "${BASH_SOURCE[0]%/*}/bridge-stream.pl" run "$family" "$TMP" &
   CHILD_PID=$!
@@ -409,6 +428,15 @@ ai_delegate_run() {
   CHILD_PID=""
   STATUS="$(ai_bridge_stream status "$TMP")" || { TRANSPORT_FAILED=1; STATUS=1; }
   (( TRANSPORT_FAILED == 0 )) || STATUS=1
+}
+# Provider text reaches the terminal only through the controls filter (C0/C1 except \n and \t).
+ai_delegate_diag_text() { [[ -z "$1" ]] || printf '%s\n' "$1" | ai_bridge_stream sanitize >&2; }
+# Text of the changed-file list kept in scratch, printed on stderr after the answer by `finish`.
+ai_delegate_changed_trailer() {
+  TRAILER=""
+  (( CHANGED > 0 )) || return 0
+  { t "$1"; echo; ai_delegate_changed_file_text; } | ai_bridge_stream write "$TMP" output || return 1
+  TRAILER=output
 }
 ai_delegate_stream_facts() {
   local facts values IFS=$'\n'
@@ -557,10 +585,11 @@ ai_delegate_memory_commit_stdin() {
   ai_delegate_memory_record_stdin "$1" "${2:-0}" framed "$size"
 }
 ai_delegate_deliver() {
-  local member="$1" option="${2:-raw}" state="${3:-ok}" reset="${4:-0}" statuses
+  local member="$1" option="${2:-raw}" state="${3:-ok}" reset="${4:-0}" trailer="${5:-}" statuses
+  DELEGATE_CRITICAL=1
   # FD 4 is the caller's real stdout (saved as FD 3 outside the pipeline); the
   # pipe carries only the bounded ok/size/capture frame.
-  { ai_bridge_stream finish "$TMP" "$member" "$option" 4>&3 | ai_delegate_memory_commit_stdin "$state" "$reset" 3>&-
+  { ai_bridge_stream finish "$TMP" "$member" "$option" "$trailer" 4>&3 | ai_delegate_memory_commit_stdin "$state" "$reset" 3>&-
     statuses=("${PIPESTATUS[@]}"); } 3>&1
   (( statuses[0] == 0 && statuses[1] == 0 )) || return 1
   exec 9>&-
@@ -601,7 +630,7 @@ ai_delegate_provider_guard() {
     (( CHANGED > 0 )) || ai_bridge_stream write "$TMP" result </dev/null || return 1
     ai_delegate_deliver none raw handed_over || return 1
     loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$DELEG_ID\",\"bridge\":\"$family\",\"family\":\"$family\",\"role\":\"$ROLE\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"handed_over\",\"outcome\":\"handed_over\",\"files_changed\":$CHANGED,\"duration_s\":$duration$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-    FINAL_WRITTEN=1
+    FINAL_WRITTEN=1; delegate_release
     local fwd=()
     [[ -z "$O_EFFORT" ]] || fwd+=(--effort "$O_EFFORT")
     [[ "$SANDBOX" != "workspace-write" ]] || fwd+=(--write)
@@ -627,7 +656,7 @@ ai_delegate_provider_guard() {
   (( CHANGED > 0 )) || ai_bridge_stream write "$TMP" result </dev/null || return 1
   ai_delegate_deliver none raw paused "$resume" || return 1
   loomy_cli_end "$ROOT" "\"type\":\"delegation\",\"id\":\"$id\",\"bridge\":\"$family\",\"family\":\"$family\",\"role\":\"$ROLE\",\"model\":\"$MODEL\",\"effort\":\"$EFFORT\",\"profile\":\"$AI_PROFILE\",\"sandbox\":\"$SANDBOX\",\"status\":\"paused\",\"outcome\":\"waiting_for_reset\",\"resume_at\":$resume,\"files_changed\":$CHANGED,\"duration_s\":$duration$FAILOVER_JSON$WHY_JSON,\"task\":$(ai_json_str "$(ai_task_excerpt "$TASK")")"
-  FINAL_WRITTEN=1
+  FINAL_WRITTEN=1; delegate_release
   t "PAUSED: provider %s unavailable (%s); no provider has room. Expected reset/recheck: %s (epoch %s)." "$family" "$reason" "$(_ai_reset_label "$resume")" "$resume" >&2; echo >&2
   exit 75
 }

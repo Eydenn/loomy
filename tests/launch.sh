@@ -108,6 +108,7 @@ launch_local_output() (
   export ROOT="$WORK/local-project"
   mkdir -p "$ROOT/.loomy"
   export STUB_LAUNCH_SCRATCH=1 STUB_LAUNCH_MODE=bytes STUB_LAUNCH_EXPECT_LOCAL=1
+  export STUB_LAUNCH_ORIG_TMPDIR="$TMPDIR" TMP=/nonexistent-tmp TEMP=/nonexistent-temp TASK=exported-task PROMPT=exported-prompt
   export LOOMY_CLI_META_BIN="$LOOMY_TEST_STUBS/launch-env" LM_API_TOKEN=local-fixture
   export STUB_LAUNCH_EXPECT_CONFIG='header = "Authorization: Bearer local-fixture"'
   export STUB_LAUNCH_CANARY=launch-private-task-canary STUB_LAUNCH_EXPECT_TASK=launch-private-task-canary

@@ -83,11 +83,16 @@ trap '' PIPE XFSZ
 ulimit -c 0 || exit 1
 
 tv LOOMY_BRIDGE_UI_CREATE "Execution scratch could not be created safely; delegation not started."
+tv LOOMY_BRIDGE_UI_CREATE_HINT "Hint: TMPDIR, when set, must be a private (0700), local, ACL-free directory outside the project."
 tv LOOMY_BRIDGE_UI_LEFT "Unverifiable execution scratch was left untouched."
 tv LOOMY_BRIDGE_UI_HOLD "Execution scratch cleanup is pending verified worker quiescence."
 tv LOOMY_BRIDGE_UI_STREAM "Execution stream failed safely."
-export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
+export LOOMY_BRIDGE_UI_CREATE LOOMY_BRIDGE_UI_CREATE_HINT LOOMY_BRIDGE_UI_LEFT LOOMY_BRIDGE_UI_HOLD LOOMY_BRIDGE_UI_STREAM
 loomy_cli_check local documenter "$MODEL" || exit $?
+# TMP and TASK never reach the provider through an inherited export attribute; it gets the user's own
+# TMPDIR (when set) via the helper, never the private scratch.
+export -n TMP TASK PROMPT 2>/dev/null || true
+if [[ -n "${TMPDIR+x}" ]]; then export LOOMY_PROVIDER_TMPDIR="$TMPDIR"; else unset LOOMY_PROVIDER_TMPDIR; fi
 TMP="$(perl "$SCRATCH_LIB" create "$ROOT" "$$")" && [[ -n "$TMP" ]] || exit 1
 exec 9<>"$TMP/lock" || exit 1
 perl "$SCRATCH_LIB" claim "$TMP" || exit 1

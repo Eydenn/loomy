@@ -77,14 +77,14 @@ sub parse_policy {
 # Work relative to pinned directory descriptors. Renaming an ancestor cannot redirect
 # a write; check the registered locations again before committing. Existing modes stay intact.
 sub _dir {
-    my ($p,$display)=@_; $display//=$p; my $writable_mask=$p =~ m{(?:\A|/)\.loomy\z} ? 002 : 022;
+    my ($p,$display)=@_; $display//=$p;
     my @s=lstat($p);
     die "unsafe content directory\n" unless @s && S_ISDIR($s[2]) && $s[4]==$<;
-    die "unsafe directory: $display (group/world writable)\n" if $s[2]&$writable_mask;
+    die "unsafe directory: $display (world writable)\n" if $s[2]&0002;
     sysopen my $h,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die "unsafe content directory\n";
     my @f=stat($h);
     die "unsafe content directory\n" unless @f && $s[0]==$f[0] && $s[1]==$f[1] && $f[4]==$<;
-    die "unsafe directory: $display (group/world writable)\n" if $f[2]&$writable_mask;
+    die "unsafe directory: $display (world writable)\n" if $f[2]&0002;
     return ($h,\@f);
 }
 sub _same {
@@ -130,10 +130,11 @@ sub _context {
     my $cwd; sysopen $cwd,'.',O_RDONLY or die "content directory unavailable\n";
     chdir $loomy or die "content directory unavailable\n";
     my ($logs,$ds,$project_id); my $ok=eval {
-        $project_id=_project_id($root);
+        $project_id=_project_id($root,$loomy);
         if (!lstat('logs') && $create) {
             my $mask=umask 0077; my $made=mkdir 'logs',0700; umask $mask;
             die "content directory unavailable\n" unless $made || -d 'logs';
+            $loomy->sync or die "content write failed\n" if $made;
         }
         ($logs,$ds)=_dir('logs',"$root/.loomy/logs") if lstat('logs'); 1;
     }; my $err=$@;
@@ -145,7 +146,7 @@ sub _context {
 # namespace is the migration: historical journal/label/memory references need no
 # rewrite. The file lives in the shared .loomy, independently of its current path.
 sub _project_id {
-    my ($root)=@_; my $name='project-id';
+    my ($root,$parent)=@_; my $name='project-id';
     unless (lstat($name)) {
         my $id='p'.sha256_hex(utf8::is_utf8($root) ? _encode_utf8($root) : $root);
         # A project may already have moved since the path-based writer ran.
@@ -162,7 +163,8 @@ sub _project_id {
         $id=$old if defined $old;
         my $mask=umask 0077;
         if (sysopen my $h,$name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600) {
-            my $ok=eval {print {$h} "$id\n" or die; $h->flush && $h->sync or die; close $h or die; 1};
+            my $ok=eval {print {$h} "$id\n" or die; $h->flush && $h->sync or die;
+                close $h or die; $parent->sync or die; 1};
             umask $mask; die "content identity unavailable\n" unless $ok;
         } else {umask $mask; die "content identity unavailable\n" unless $!{EEXIST}}
     }
@@ -189,14 +191,14 @@ sub _assert_context {
     my ($c)=@_; my @l=lstat("$c->{root}/.loomy"); my @d=lstat("$c->{root}/.loomy/logs");
     die "content directory changed\n" unless @l && @d && S_ISDIR($l[2]) && S_ISDIR($d[2])
         && $l[4]==$< && $d[4]==$<;
-    die "unsafe directory: $c->{root}/.loomy (group/world writable)\n" if $l[2]&002;
-    die "unsafe directory: $c->{root}/.loomy/logs (group/world writable)\n" if $d[2]&022;
+    die "unsafe directory: $c->{root}/.loomy (world writable)\n" if $l[2]&0002;
+    die "unsafe directory: $c->{root}/.loomy/logs (world writable)\n" if $d[2]&0002;
     die "content directory changed\n" unless $l[0]==$c->{ls}[0] && $l[1]==$c->{ls}[1]
         && $d[0]==$c->{ds}[0] && $d[1]==$c->{ds}[1];
 }
 sub _private_stat {
     my ($name)=@_; my @s=lstat($name); return \@s unless @s;
-    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
+    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0002);
     return \@s;
 }
 sub _read {
@@ -225,7 +227,8 @@ sub _atomic {
         _assert_context($ctx);
         die "content file changed\n" unless _same($written,_private_stat($tmp));
         die "content file changed\n" unless _same_or_absent($before,_private_stat($name));
-        rename $tmp,$name or die "content write failed\n"; 1;
+        rename $tmp,$name or die "content write failed\n";
+        $ctx->{logs}->sync or die "content write failed\n"; 1;
     }; my $err=$@; close $h if defined(fileno($h));
     unless ($ok) {
         my @left=lstat($tmp);
@@ -240,13 +243,13 @@ sub _random {
 }
 sub _lock {
     my ($ctx,$name,$retries)=@_; $name//='content-policy.lock'; $retries//=100;
-    _assert_context($ctx); my $s=_private_stat($name); my $h;
+    _assert_context($ctx); my $s=_private_stat($name); my ($h,$created);
     if (@$s) {sysopen $h,$name,O_RDWR|O_NOFOLLOW|O_NONBLOCK or die "content lock unavailable\n"}
     else {
         unless (sysopen $h,$name,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600) {
             $s=_private_stat($name); die "content lock unavailable\n" unless @$s;
             sysopen $h,$name,O_RDWR|O_NOFOLLOW|O_NONBLOCK or die "content lock unavailable\n";
-        }
+        } else {$created=1}
     }
     # Hooks/writers must degrade after at most one second, never wait for a
     # terminal or another process indefinitely. T2 shares this bounded helper.
@@ -256,7 +259,9 @@ sub _lock {
         sleep 0.01;
     }
     die "content lock changed\n" unless _same(_private_stat($name),[stat($h)]);
-    _assert_context($ctx); return $h;
+    _assert_context($ctx);
+    $ctx->{logs}->sync or die "content write failed\n" if $created;
+    return $h;
 }
 sub _stored {
     my ($ctx)=@_; return {policy=>defaults(),source=>'default',valid=>1,stat=>[]} unless $ctx->{logs};
@@ -374,12 +379,12 @@ sub _assert_snapshot_context {
     my ($c)=@_; my @l=lstat("$c->{root}/.loomy");
     if (!$c->{loomy}) {die "content directory changed\n" if @l; return}
     die "content directory changed\n" unless @l && S_ISDIR($l[2]) && $l[4]==$<
-        && !($l[2]&002) && $l[0]==$c->{ls}[0] && $l[1]==$c->{ls}[1];
+        && !($l[2]&0002) && $l[0]==$c->{ls}[0] && $l[1]==$c->{ls}[1];
     my @d=lstat("$c->{root}/.loomy/logs");
     if (!$c->{logs}) {die "content directory changed\n" if @d}
     else {
         die "content directory changed\n" unless @d && S_ISDIR($d[2]) && $d[4]==$<
-            && !($d[2]&022) && $d[0]==$c->{ds}[0] && $d[1]==$c->{ds}[1];
+            && !($d[2]&0002) && $d[0]==$c->{ds}[0] && $d[1]==$c->{ds}[1];
     }
     my $cwd; sysopen $cwd,'.',O_RDONLY or die "content directory unavailable\n";
     chdir $c->{loomy} or die "content directory unavailable\n";
@@ -670,6 +675,17 @@ sub _replace_label_bytes {
     }
     _atomic($c,$LABELS,$bytes,$before,$stage);
 }
+sub _label_stat_signature {
+    my ($s)=@_;
+    return @$s ? join(' ','v1',@$s[0,1,7,9,10]) : 'v1 absent';
+}
+sub _clear_label_full {
+    my ($c)=@_; my $before=_private_stat($FULL); return unless @$before;
+    _assert_context($c);
+    die "content file changed\n" unless _same($before,_private_stat($FULL));
+    unlink $FULL or die "content write failed\n";
+    $c->{logs}->sync or die "content write failed\n";
+}
 sub _save_label {
     my ($c,$p,$input,$last)=@_; die "invalid label scope\n" unless _scope($input,$c->{project_id});
     my %granted=map {$_=>1} @{_sources($p->{label_sources})};
@@ -682,13 +698,15 @@ sub _save_label {
             && length($text)<=$p->{label_max_graphemes} && length($text)<=$p->{label_max_bytes};
     } else {$text=sanitize_label($text,$p->{label_max_graphemes},$p->{label_max_bytes})}
     $last=latest_label($c,@$input{qw(target_kind target_id attempt_id source)}) if @_<4;
-    return label_ref($last) if $last && $last->{text} eq $text
-        && !grep {$last->{$_} ne $input->{$_}} qw(project_id target_kind target_id attempt_id source);
+    if ($last && $last->{text} eq $text
+        && !grep {$last->{$_} ne $input->{$_}} qw(project_id target_kind target_id attempt_id source)) {
+        _clear_label_full($c); return label_ref($last);
+    }
     my $previous=$last ? $last->{label_id} : '';
     my $r={version=>1,project_id=>$c->{project_id},(map {$_=>$input->{$_}} qw(target_kind target_id attempt_id)),
         label_id=>'l'.unpack('H*',_random(16)),text=>$text,source=>$source,
         created_at=>strftime('%Y-%m-%dT%H:%M:%SZ',gmtime),supersedes=>$previous};
-    my $line=$JSON->encode($r)."\n"; my $before=_private_stat($LABELS);
+    my $record=$JSON->encode($r)."\n"; my $line=$record; my $before=_private_stat($LABELS);
     my $size=@$before ? $before->[7] : 0;
     die "content file too large\n" if $size>1048576;
     my $h;
@@ -698,28 +716,46 @@ sub _save_label {
         if ($size) {seek $h,-1,2 or die "content read failed\n"; sysread($h,my $tail,1)==1 or die "content read failed\n"; $line="\n$line" if $tail ne "\n"}
     }
     if ($size+length($line)>$p->{label_store_max_bytes}) {
+        my ($fact,$full_before)=_read($FULL,128); my $signature=_label_stat_signature($before);
+        # A failed pressure pass remembers its exact store and compacted size.
+        # Recheck only when the store changes or a smaller record could fit.
+        if (defined($fact) && $fact =~ /\A\Q$signature\E ([0-9]{1,7})\n\z/
+            && $1<=1048577 && $1+length($record)>$p->{label_store_max_bytes}) {
+            _assert_context($c);
+            die "content file changed\n" unless _same_or_absent($before,_private_stat($LABELS))
+                && (!$h || _same($before,[stat($h)]));
+            die "display context full; label not saved\n";
+        }
         my ($raw,$read_before)=_read($LABELS,1048576);
         die "content file changed\n" unless _same_or_absent($before,$read_before);
         my $compact=_compact_label_bytes($raw//'',$c->{project_id});
         $compact.="\n" if length($compact) && $compact!~/\n\z/;
         # The append path may have prefixed a separator for an old partial row.
-        my $next=$compact.$JSON->encode($r)."\n";
+        my $next=$compact.$record;
         if (length($next)<=$p->{label_store_max_bytes}) {
             close $h or die "content read failed\n" if $h;
             _replace_label_bytes($c,$next,$before);
+            _clear_label_full($c);
             return label_ref($r);
         }
-        my ($fact,$s)=_read($FULL,128); _atomic($c,$FULL,"display context full; label not saved\n",$s) unless defined $fact;
+        my $memo="$signature ".length($compact)."\n";
+        _atomic($c,$FULL,$memo,$full_before) unless defined($fact) && $fact eq $memo;
         die "display context full; label not saved\n";
     }
     _assert_context($c);
-    unless ($h) {sysopen $h,$LABELS,O_WRONLY|O_APPEND|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n"}
+    my $created;
+    unless ($h) {
+        sysopen $h,$LABELS,O_WRONLY|O_APPEND|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n";
+        $created=1;
+    }
     die "content file changed\n" unless _same(_private_stat($LABELS),[stat($h)]);
     print {$h} $line or die "content write failed\n";
     $h->flush && $h->sync or die "content write failed\n";
     _assert_context($c);
     die "content file changed\n" unless _same([stat($h)],_private_stat($LABELS));
-    close $h or die "content write failed\n"; return label_ref($r);
+    close $h or die "content write failed\n";
+    $c->{logs}->sync or die "content write failed\n" if $created;
+    _clear_label_full($c); return label_ref($r);
 }
 sub save_label {
     my ($root,$input)=@_;
@@ -1335,7 +1371,7 @@ sub _cli {
 unless (caller) {
     my $ok=eval {_cli(); 1}; unless ($ok) {
         # Only fixed, content-free errors leave this boundary (never raw labels/paths/JSON).
-        my $err=$@; my ($unsafe_dir)=$err =~ /\Aunsafe directory: (.+) \(group\/world writable\)\n\z/s;
+        my $err=$@; my ($unsafe_dir)=$err =~ /\Aunsafe directory: (.+) \(world writable\)\n\z/s;
         $err="content operation failed\n" unless defined($unsafe_dir)
             || $err =~ /\A(?:invalid|unsafe|unknown|human|content|label|display|unclassified)[A-Za-z ;_-]+\n\z/;
         my $agent=$err eq "human content confirmation required\n" ? agent_ancestor_name() : '';
@@ -1347,7 +1383,9 @@ unless (caller) {
             : $err eq "human content confirmation required\n" ? ($agent ? 'AGENT_ANCESTOR' : 'HUMAN_REQUIRED')
             : $err =~ /\Acontent confirmation/ ? 'CONFIRMATION_ABORTED' : 'OPERATION_FAILED';
         if (defined $unsafe_dir) {
-            print STDERR _encode_utf8("unsafe directory: ".display_path($unsafe_dir)." (group/world writable)\n");
+            print STDERR exists($ENV{LOOMY_CONTENT_UI_UNSAFE_DIRECTORY})
+                ? _message('UNSAFE_DIRECTORY',display_path($unsafe_dir))
+                : _encode_utf8("unsafe directory: ".display_path($unsafe_dir)." (world writable)\n");
         } else {
             print STDERR exists($ENV{"LOOMY_CONTENT_UI_$key"})
                 ? _message($key,$key eq 'INVALID_POLICY' ? display_path("$ARGV[1]/.loomy/logs/$POLICY")

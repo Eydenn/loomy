@@ -23,7 +23,7 @@ source "$SCRIPT_DIR/lib/journal.sh"
 source "$SCRIPT_DIR/lib/skills.sh"
 
 ROOT=""; ACTION="list"; ARG=""
-export -n ARG row reason an ups n src lic day count net del run cred fields
+export -n ARG row rows reason an ups n src lic day count net del run cred fields
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) ROOT="${2:-}"; shift ;;
@@ -68,7 +68,7 @@ case "$ACTION" in
     [[ -n "$ARG" ]] || { t "Usage: loomy skills remove <name>" >&2; echo >&2; exit 2; }
     if skills_remove "$ROOT" "$ARG"; then ui_ok "$(t "Skill removed")" "$ARG"; else ui_err "$(t "Skill not removed")" "$SK_LAST"; exit 1; fi ;;
   update)
-    ups="$(skills_updates "$ROOT")"
+    ups="$(skills_updates "$ROOT")" || exit 1
     if ! skills_lock_rewrite "$ROOT"; then ui_err "$(t "Skills lock not written")" ""; exit 1; fi
     if [[ -z "$ups" ]]; then ui_ok "$(t "Skills up to date")" ""; exit 0; fi
     while read -r n _; do
@@ -80,7 +80,8 @@ case "$ACTION" in
     else ui_err "$(t "Skills not synchronized")" ""; exit 1; fi ;;
   list)
     ui_section "$(t "SKILLS")" "$(t "official only · policy %s" "$(skills_policy)")"
-    if [[ -s "$ROOT/.loomy/skills.lock" ]]; then
+    rows="$(_sk_lock_read "$ROOT" "" display)" || exit 1
+    if [[ -n "$rows" ]]; then
       while IFS= read -r row || [[ -n "$row" ]]; do
         IFS='|' read -r n src _ _ lic day reason an count net del run cred < <(builtin printf '%s\n' "$row")
         [[ -n "$n" ]] || continue
@@ -91,13 +92,17 @@ case "$ACTION" in
         else
           IFS='|' read -r n src _ _ lic day reason an < <(builtin printf '%s\n' "$row")
         fi
+        case "$src" in anthropic|openai) ;; *) src="$(t unknown)" ;; esac
+        [[ "$lic" =~ ^[A-Za-z0-9][A-Za-z0-9.+-]{0,63}$ ]] || lic="$(t unknown)"
+        [[ "$day" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || day="$(t unknown)"
         ui_kv "$n" "$reason ${C_DIM}· $src · $lic · $day${C_RESET}"
         ui_rail "   ${C_DIM}$(t "analysis: %s" "$an")${C_RESET}"
-      done <"$ROOT/.loomy/skills.lock"
+      done < <(builtin printf '%s\n' "$rows")
     else
       ui_kv "$(t "Installed")" "${C_DIM}$(t "none yet")${C_RESET}"
     fi
-    ups="$(skills_updates "$ROOT")"; [[ -n "$ups" ]] && ui_info "$(t "updates available: %s · loomy skills update" "$(printf '%s' "$ups" | tr '\n' ' ')")"
+    ups="$(skills_updates "$ROOT")" || ups=""
+    [[ -n "$ups" ]] && ui_info "$(t "updates available: %s · loomy skills update" "$(printf '%s' "$ups" | tr '\n' ' ')")"
     miss="$(skills_auto_for "$ROOT" | while IFS= read -r n; do skills_installed "$ROOT" "$n" || echo "$n"; done | tr '\n' ' ')"
     [[ -n "${miss// /}" ]] && ui_info "$(t "suggested for this project: %s · loomy skills add <name>" "$miss")"
     ui_rail_end "loomy skills catalog · loomy skills suggest \"…\"" ;;

@@ -104,6 +104,20 @@ sub restart_resolve {
     is($rc,0,'fresh interpreter resolves retained references') or diag $err;
     return eval {$json->decode($out)};
 }
+sub directory_syncs {
+    my ($code)=@_; my @synced; my $sync=\&IO::Handle::sync;
+    no warnings 'redefine';
+    local *IO::Handle::sync=sub {
+        my ($h)=@_; my @s=stat($h);
+        push @synced,[@s[0,1]] if @s && S_ISDIR($s[2]);
+        return $sync->(@_);
+    };
+    $code->(); return \@synced;
+}
+sub sync_count {
+    my ($synced,$path)=@_; my @s=stat($path);
+    return scalar grep {$_->[0]==$s[0] && $_->[1]==$s[1]} @$synced;
+}
 
 # Internal child modes never produce a second TAP plan.
 if (($mode//'') eq 'resolve') {
@@ -117,6 +131,15 @@ if (($mode//'') eq 'file-limit') {
     my ($root,$text)=split /\n/,$argument,2;
     my $ok=eval {save($root,$text,target_id=>'new-child'); 1};
     exit($ok ? 91 : 0);
+}
+if (($mode//'') eq 'full-retry') {
+    no warnings 'redefine';
+    my $read=\&Loomy::ContentPolicy::_read;
+    local *Loomy::ContentPolicy::_read=sub {die "full store read again\n" if $_[0] eq $store_name; $read->(@_)};
+    local *Loomy::ContentPolicy::_compact_label_bytes=sub {die "full store compacted again\n"};
+    local *Loomy::ContentPolicy::_atomic=sub {die "full store rewritten again\n"};
+    my $ok=eval {save($argument,'Cold overflow',target_id=>'cold-overflow'); 1};
+    exit(!$ok && $@ eq "display context full; label not saved\n" ? 0 : 92);
 }
 
 # Prohibited commands are inert, recorded test failures if a code path reaches one.
@@ -256,11 +279,125 @@ my $previous=$hard_refs[-1];
 denied('distinct-agent exhaustion visibly refuses a direct save',sub {save($hard,'Unique new agent',target_id=>'overflow')});
 is(bytes(file($hard)),$hard_raw,'lossless compaction cannot discard unique labels to make room');
 is(Loomy::ContentPolicy::label_health($hard),'full','distinct-agent exhaustion persists a truthful health fact');
+{
+    my $before=manifest($hard); my ($compactions,$body_reads,$rewrites)=(0,0,0);
+    my $compact=\&Loomy::ContentPolicy::_compact_label_bytes;
+    my $read=\&Loomy::ContentPolicy::_read; my $atomic=\&Loomy::ContentPolicy::_atomic;
+    my $start=Time::HiRes::time;
+    {
+        no warnings 'redefine';
+        local *Loomy::ContentPolicy::_compact_label_bytes=sub {$compactions++; $compact->(@_)};
+        local *Loomy::ContentPolicy::_read=sub {$body_reads++ if $_[0] eq $store_name; $read->(@_)};
+        local *Loomy::ContentPolicy::_atomic=sub {$rewrites++; $atomic->(@_)};
+        for my $n (1..8) {
+            denied("memoized exhaustion refuses distinct attempt $n",sub {save($hard,"Overflow $n",target_id=>"overflow$n")});
+        }
+    }
+    my $average=(Time::HiRes::time-$start)/8;
+    is_deeply([$compactions,$body_reads,$rewrites],[0,0,0],'unchanged full store skips compaction, full-body reads and every rewrite');
+    is_deeply(manifest($hard),$before,'repeated distinct failed saves change zero retained bytes, inodes or mtimes');
+    cmp_ok($average,'<',0.1,'memoized failed saves average less than the native 100 ms lock retry window');
+    diag(sprintf('unchanged 1 MiB full store: eight distinct failures average %.3f ms',1000*$average));
+    my ($rc,undef,$err)=command({},$^X,__FILE__,$repo,$work,'full-retry',$hard);
+    is($rc,0,'a cold interpreter reuses the full-store fact without compaction or rewriting') or diag $err;
+    is_deeply(manifest($hard),$before,'cold full-store retry leaves all retained objects unchanged');
+}
+for my $change (qw(inode mtime size)) {
+    my $path=file($hard);
+    if ($change eq 'inode') {put("$path.replacement",bytes($path)); rename "$path.replacement",$path or die}
+    elsif ($change eq 'mtime') {
+        my @s=Time::HiRes::stat($path);
+        Time::HiRes::utime($s[8],$s[9]+2,$path)==1 or die;
+    } else {truncate $path,length(bytes($path))-1 or die}
+    my $compactions=0; my $compact=\&Loomy::ContentPolicy::_compact_label_bytes;
+    {
+        no warnings 'redefine';
+        local *Loomy::ContentPolicy::_compact_label_bytes=sub {$compactions++; $compact->(@_)};
+        denied("$change change retries a genuinely changed full store",sub {save($hard,'Changed store overflow',target_id=>"$change-overflow")});
+    }
+    is($compactions,1,"$change invalidates the persisted compaction signature");
+}
 my $writer=Loomy::LiveState::content_writer($hard);
 my $retained=Loomy::LiveState::content_label($writer,'agent',$previous->{target_id},'attempt1','claude-description','Replacement');
 is_deeply($retained,$previous,'native relabel failure preserves the previous scoped reference');
 is_deeply([map {resolved($hard,$_)} @hard_refs[0,int($count/2),$count-1]],
     [map {my $r=$_; (grep {$_->{label_id} eq $r->{label_id}} rows($hard))[0]} @hard_refs[0,int($count/2),$count-1]],'active, paused and old distinct-agent references remain available at exhaustion');
+
+for my $recovery (qw(smaller-record larger-cap)) {
+    my $root=project("full-recovery-$recovery"); my $old_ref=save($root,'a');
+    my $raw=bytes(file($root)); my $base=(rows($root))[0];
+    my $next_width=length($json->encode({%$base,target_id=>'compact'})."\n");
+    my $cap=$recovery eq 'smaller-record' ? length($raw)+$next_width : length($raw);
+    put(file($root),$raw x 8);
+    conf($root,label_sources=>'claude-description',label_store_max_bytes=>$cap);
+    denied("$recovery fixture records unsuccessful compaction",sub {save($root,'x'x96,target_id=>'compact')});
+    my $after_failure=bytes(file($root));
+    conf($root,label_sources=>'claude-description',label_store_max_bytes=>length($raw)+$next_width) if $recovery eq 'larger-cap';
+    my $next=save($root,'b',target_id=>'compact');
+    ok($next,"$recovery can retry compaction successfully despite the cached failure");
+    cmp_ok(length(bytes(file($root))),'<',length($after_failure),"$recovery commits the lossless compacted store");
+    ok(resolved($root,$old_ref),"$recovery preserves the earlier scoped reference");
+    ok(!-e "$root/.loomy/logs/display-context-full","$recovery removes the stale full fact after success");
+    is(Loomy::ContentPolicy::label_health($root),'ok',"$recovery restores truthful health");
+}
+{
+    my $root=project('full-fact-clear'); my $old_ref=save($root,'Retained title');
+    my $before=bytes(file($root));
+    put("$root/.loomy/logs/display-context-full","display context full; label not saved\n");
+    is_deeply(save($root,'Retained title'),$old_ref,'idempotent success also clears a legacy full fact');
+    is(bytes(file($root)),$before,'clearing a legacy fact adds no duplicate label');
+    ok(!-e "$root/.loomy/logs/display-context-full",'idempotent success removes the full fact');
+    put("$root/.loomy/logs/display-context-full","display context full; label not saved\n");
+    ok(save($root,'Append succeeds',target_id=>'agent2'),'ordinary append succeeds after a stale full fact');
+    is(Loomy::ContentPolicy::label_health($root),'ok','ordinary append clears the full fact');
+}
+
+# Existing shared files keep their mode; only world-write is unsafe.
+for my $file_mode (0660,0664) {
+    my $root=project(sprintf('shared-mode-%o',$file_mode)); my $old_ref=save($root,'Shared title');
+    chmod 0775,"$root/.loomy","$root/.loomy/logs" or die;
+    my @shared=(file($root),"$root/.loomy/project-id",map {"$root/.loomy/logs/$_"} qw(content-policy.conf content-policy.lock display-context.lock));
+    chmod $file_mode,@shared or die;
+    ok(save($root,'Shared append',target_id=>'agent2'),sprintf('owned %04o files and 0775 directories permit saving',$file_mode));
+    ok(resolved($root,$old_ref),sprintf('owned %04o label store preserves earlier resolution',$file_mode));
+    is(Loomy::ContentPolicy::policy_snapshot($root)->{valid},1,'read-only policy snapshot accepts the same shared modes');
+    is_deeply([map {(stat($_))[2]&0777} @shared],[($file_mode)x@shared],'using shared files never chmods historical objects');
+}
+for my $part ('.loomy','.loomy/logs') {
+    my $root=project($part eq '.loomy' ? 'world-parent' : 'world-logs');
+    chmod 0777,"$root/$part" or die;
+    denied("world-writable $part refuses label saving",sub {save($root,'Unsafe title')});
+    ok(!-e file($root),"world-writable $part creates no label store");
+}
+{
+    my $root=project('world-file'); my $old_ref=save($root,'Old title'); my $before=bytes(file($root));
+    chmod 0666,file($root) or die;
+    denied('world-writable regular label store is rejected',sub {save($root,'Unsafe append')});
+    is(bytes(file($root)),$before,'world-writable rejection leaves existing store bytes unchanged');
+}
+
+# Directory durability uses the pinned parent handles for every final entry.
+{
+    my $root="$work/directory-creates"; make_path("$root/.loomy",{mode=>0700});
+    my $synced=directory_syncs(sub {Loomy::ContentPolicy::with_policy($root,sub {1})});
+    is(sync_count($synced,"$root/.loomy"),2,'project identity and logs directory creation each sync the pinned .loomy parent');
+    is(sync_count($synced,"$root/.loomy/logs"),1,'new policy lock syncs its pinned logs parent');
+}
+{
+    my $root=project('directory-label-create');
+    my $synced=directory_syncs(sub {save($root,'First durable title')});
+    is(sync_count($synced,"$root/.loomy/logs"),3,'both new locks and the first label append sync the pinned logs parent');
+    my $width=length(bytes(file($root)));
+    conf($root,label_sources=>'claude-description',label_store_max_bytes=>$width);
+    $synced=directory_syncs(sub {denied('capacity failure creates a durable full fact',sub {save($root,'Overflow',target_id=>'agent2')})});
+    is(sync_count($synced,"$root/.loomy/logs"),1,'atomic full-fact rename syncs the pinned parent');
+}
+{
+    my ($root)=pressure_fixture('directory-compact');
+    put("$root/.loomy/logs/display-context-full","display context full; label not saved\n");
+    my $synced=directory_syncs(sub {save($root,'Fresh title',target_id=>'new-child')});
+    is(sync_count($synced,"$root/.loomy/logs"),2,'store replacement and full-fact removal each sync the pinned parent');
+}
 
 # Real concurrent appends/relabels are acknowledged only after each save succeeds.
 my ($concurrent)=pressure_fixture('concurrent'); conf($concurrent,label_sources=>'claude-description',label_store_max_bytes=>24000);
@@ -366,7 +503,7 @@ for my $object (qw(symlink hardlink fifo directory public-mode)) {
     elsif ($object eq 'hardlink') {link $outside,$path or die}
     elsif ($object eq 'fifo') {POSIX::mkfifo($path,0600) or die}
     elsif ($object eq 'directory') {mkdir $path,0700 or die}
-    else {put($path,'UNSAFE_STAGE',0644)}
+    else {put($path,'UNSAFE_STAGE',0666)}
     denied("$object compact stage is refused without following it",sub {save($root,'Fresh title',target_id=>'new-child')});
     is(bytes(file($root)),$old,"$object failure preserves original history");
     is(bytes($outside),'OUTSIDE_UNCHANGED',"$object failure cannot alter an outside object");

@@ -241,7 +241,7 @@ else {
             unless (limited()) {partial($by_name{$category},0); last}
             next if $name eq '.' || $name eq '..';
             my $match=$category eq 'restore-backups' ? $name=~/\Arestore-backup-/ :
-              $category eq 'work-state-and-prompts' ? $name=~/(?:-prompt\.txt\z|\.tmp(?:\.|\z)|\A(?:tmp|temp|prompts|inventory[^\/]*|task\.state|audit\.state)\z)/ :
+              $category eq 'work-state-and-prompts' ? $name=~/(?:-prompt\.txt\z|\.tmp(?:\.|\z)|\A(?:failover\.[0-9a-f]{32}|tmp|temp|prompts|inventory[^\/]*|task\.state|audit\.state)\z)/ :
               $name!~/\A(?:events\.jsonl|archive|display-context-v1\.jsonl|display-context-full|content-policy\.conf)\z/;
             walk($by_name{$category},$d,$name,"$rel/$name",0,$root_handle,"$rel/$name") if $match;
         }

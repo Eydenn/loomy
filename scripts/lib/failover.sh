@@ -65,7 +65,7 @@ _lf_state_validate() {
 _lf_state_io() {
   perl -e '
     use strict; use warnings;
-    use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_NONBLOCK);
+    use Fcntl qw(:DEFAULT :mode :flock O_NOFOLLOW O_NONBLOCK);
     use Cwd qw(abs_path);
     use IO::Handle;
     use Time::HiRes qw(stat lstat);
@@ -76,7 +76,16 @@ _lf_state_io() {
     }
     sub file_stat {
       my ($name)=@_; my @s=lstat($name); return \@s unless @s;
-      die unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&022);
+      die unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&002);
+      return \@s;
+    }
+    sub typed_state {
+      return $_[0] =~ /\Amaster=(?:claude|codex)\nacting=(?:claude|codex)\nsince=(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)?\nreason_code=(?:quota|manual|unknown)\nquota_window=(?:5h|7d|daily|weekly|session|unknown)\nused_percent=(?:100|[1-9]?\d|null)\nresume_at=\d{0,12}\nmanual=[01]\n\z/;
+    }
+    sub temp_stat {
+      my ($name)=@_; my @s=lstat($name);
+      return [] unless @s && S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&07777)==0600
+        && $s[7]<=1024 && time-$s[9]>300;
       return \@s;
     }
     my $ok=eval {
@@ -116,7 +125,29 @@ _lf_state_io() {
           my $n=sysread(STDIN,my $chunk,1025-length($raw)); die unless defined $n;
           last unless $n; $raw.=$chunk;
         }
-        die unless $raw =~ /\Amaster=(?:claude|codex)\nacting=(?:claude|codex)\nsince=(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)?\nreason_code=(?:quota|manual|unknown)\nquota_window=(?:5h|7d|daily|weekly|session|unknown)\nused_percent=(?:100|[1-9]?\d|null)\nresume_at=\d{0,12}\nmanual=[01]\n\z/;
+        die unless typed_state($raw);
+        # An idle lock plus exact private typed bytes identifies our stale crash siblings.
+        opendir my $entries,"." or die;
+        my @temps=grep {/\Afailover\.[0-9a-f]{32}\z/} readdir($entries);
+        closedir $entries or die;
+        my $reaped=0;
+        for my $name (@temps) {
+          my $old=temp_stat($name); next unless @$old;
+          sysopen my $stale,$name,O_RDWR|O_NOFOLLOW|O_NONBLOCK or next;
+          next unless flock($stale,LOCK_EX|LOCK_NB) && same($old,[stat($stale)]);
+          my $bytes=""; my $read_ok=1;
+          while (length($bytes)<=1024) {
+            my $n=sysread($stale,my $chunk,1025-length($bytes));
+            unless (defined $n) {$read_ok=0; last}
+            last unless $n;
+            $bytes.=$chunk;
+          }
+          next unless $read_ok && length($bytes)==$old->[7] && typed_state($bytes)
+            && same($old,[stat($stale)]) && same($old,temp_stat($name));
+          $location->();
+          $reaped=1 if unlink $name;
+        }
+        $dh->sync or die if $reaped;
         sysopen my $random,"/dev/urandom",O_RDONLY|O_NOFOLLOW or die;
         my $n=sysread($random,my $bytes,16); die unless defined($n) && $n==16;
         close $random or die;
@@ -124,16 +155,19 @@ _lf_state_io() {
         sysopen my $h,$tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die;
         my $created=[stat($h)];
         my $written=eval {
+          flock($h,LOCK_EX|LOCK_NB) or die;
           my $offset=0;
           while ($offset<length($raw)) {
             my $count=syswrite($h,$raw,length($raw)-$offset,$offset);
             die unless defined($count) && $count>0; $offset+=$count;
           }
           $h->flush && $h->sync or die;
-          my $final=[stat($h)]; close $h or die;
+          my $final=[stat($h)];
           $location->();
           die unless same($final,file_stat($tmp)) && same($before,file_stat("failover"));
-          rename $tmp,"failover" or die; 1;
+          rename $tmp,"failover" or die;
+          $dh->sync or die;
+          close $h or die; 1;
         };
         unless ($written) {
           close $h if defined(fileno($h));
@@ -179,7 +213,7 @@ _lf_state_read() {
   return 0
 }
 
-_lf_reason_display() {
+_lf_reason_typed() {
   local label=""
   case "$_LF_REASON_CODE" in
     manual) t "manual"; return 0 ;;
@@ -193,12 +227,16 @@ _lf_reason_display() {
         printf '%s %s %%' "$label" "$_LF_USED_PERCENT"
       else t "limit reached"; fi
       ;;
-    *) if [[ "$_LF_LEGACY_FALLBACK" == 1 && -n "$_LF_LEGACY_REASON" ]]; then printf '%s' "$_LF_LEGACY_REASON"
-       else t "unknown"; fi ;;
+    *) t "unknown" ;;
   esac
 }
 
-# lf_get <root> <key>: reason is a local display value, never a persisted field.
+_lf_reason_display() {
+  if [[ "$_LF_LEGACY_FALLBACK" == 1 && -n "$_LF_LEGACY_REASON" ]]; then printf '%s' "$_LF_LEGACY_REASON"
+  else _lf_reason_typed; fi
+}
+
+# lf_get <root> <key>: reason is local display only; reason_typed is safe for provider context.
 lf_get() {
   _lf_state_read "$1" || return 0
   case "$2" in
@@ -206,6 +244,7 @@ lf_get() {
     reason_code) printf '%s\n' "$_LF_REASON_CODE" ;; quota_window) printf '%s\n' "$_LF_QUOTA_WINDOW" ;;
     used_percent) printf '%s\n' "$_LF_USED_PERCENT" ;; resume_at) printf '%s\n' "$_LF_RESUME_AT" ;;
     manual) printf '%s\n' "$_LF_MANUAL" ;; reason) _lf_reason_display; printf '\n' ;;
+    reason_typed) _lf_reason_typed; printf '\n' ;;
   esac
   return 0
 }
@@ -263,7 +302,7 @@ lf_has_room() {
 _lf_other() { if [[ "$1" == "codex" ]]; then echo claude; else echo codex; fi; }
 _lf_installed() { if [[ "$1" == "claude" ]]; then ai_has_claude; else ai_has_codex; fi; }
 
-# _lf_reason <tool>: sets LF_REASON ("5 h 96 %" for the highest window at or above the threshold, or "limit reached")
+# _lf_reason <tool>: sets typed LF_REASON ("5 h 96 %" for the highest window at or above the threshold, or "limit reached")
 # and LF_RESUME_AT (reset of the latest saturated window: all must reset; empty when unknown).
 _lf_reason() {
   local th w p r bw="" bp=0 reset="" reached=0
@@ -286,6 +325,8 @@ _lf_reason() {
     # Reached without a saturated window: the latest running reset is when it can end.
     if [[ -z "$reset" ]]; then LF_RESUME_AT="$(ai_quota "$1" | awk '$1 != "reached" { if ($3 > m) m = $3 } END { if (m) print m }')"; fi
   fi
+  LF_DISPLAY_REASON="$LF_REASON"
+  export -n LF_DISPLAY_REASON
 }
 
 # lf_start <root> <master> <acting> <reason> <resume_at> [manual]: records the relay and journals it.
@@ -350,14 +391,16 @@ lf_master_ready() {
 lf_time() { date -r "$1" +%H:%M 2>/dev/null || date -d "@$1" +%H:%M 2>/dev/null || true; }
 
 # lf_decide <root> <master> [--dry] [codex|claude|auto]: prints "<lead tool> <normal|handover|continue|return>" and sets LF_LEAD, LF_KIND,
-# LF_MASTER, LF_ACTING, LF_REASON, LF_RESUME_AT, LF_SINCE, LF_MANUAL and LF_NOTE ("no other tool with room left" when the master is
-# saturated and nothing can take over). Without --dry the decision is recorded (state and journal).
+# LF_MASTER, LF_ACTING, LF_REASON (typed), LF_DISPLAY_REASON (local only), LF_RESUME_AT, LF_SINCE, LF_MANUAL and LF_NOTE
+# ("no other tool with room left" when the master is saturated and nothing can take over). Without --dry the decision is recorded.
 lf_decide() {
   local root="$1" master="$2" dry="${3:-}" requested="${4:-}" other active=0
-  LF_LEAD="$master"; LF_KIND="normal"; LF_MASTER="$master"; LF_ACTING=""; LF_REASON=""; LF_RESUME_AT=""; LF_SINCE=""; LF_NOTE=""; LF_MANUAL=0
+  LF_LEAD="$master"; LF_KIND="normal"; LF_MASTER="$master"; LF_ACTING=""; LF_REASON=""; LF_DISPLAY_REASON=""; LF_RESUME_AT=""; LF_SINCE=""; LF_NOTE=""; LF_MANUAL=0
+  export -n LF_DISPLAY_REASON
   if lf_active "$root" && [[ "$(lf_get "$root" master)" == "$master" ]]; then
     active=1
-    LF_ACTING="$(lf_get "$root" acting)"; LF_REASON="$(lf_get "$root" reason)"; LF_RESUME_AT="$(lf_get "$root" resume_at)"; LF_SINCE="$(lf_get "$root" since)"
+    LF_ACTING="$(lf_get "$root" acting)"; LF_REASON="$(lf_get "$root" reason_typed)"; LF_DISPLAY_REASON="$(lf_get "$root" reason)"
+    LF_RESUME_AT="$(lf_get "$root" resume_at)"; LF_SINCE="$(lf_get "$root" since)"
     LF_MANUAL="$(lf_get "$root" manual)"; LF_MANUAL="${LF_MANUAL:-0}"
   fi
   # An explicit choice overrides quota decisions for this launch; the chain protects it afterwards.
@@ -372,7 +415,7 @@ lf_decide() {
       LF_KIND="continue"; LF_LEAD="$LF_ACTING"; LF_MANUAL=1
       [[ "$dry" == "--dry" ]] || lf_mark_manual "$root"
     else
-      LF_KIND="handover"; LF_LEAD="$requested"; LF_ACTING="$requested"; LF_REASON="manual"; LF_RESUME_AT=""; LF_MANUAL=1
+      LF_KIND="handover"; LF_LEAD="$requested"; LF_ACTING="$requested"; LF_REASON="manual"; LF_DISPLAY_REASON="$LF_REASON"; LF_RESUME_AT=""; LF_MANUAL=1
       [[ "$dry" == "--dry" ]] || lf_start "$root" "$master" "$requested" manual "" 1
     fi
     echo "$LF_LEAD $LF_KIND"; return 0
@@ -516,7 +559,7 @@ lf_prompt_notice() {
 lf_context_lines() {
   local root="$1" tool="$2" m a r at since ev ts ep J
   if lf_active "$root"; then
-    m="$(lf_get "$root" master)"; a="$(lf_get "$root" acting)"; r="$(lf_get "$root" reason)"; at="$(lf_get "$root" resume_at)"
+    m="$(lf_get "$root" master)"; a="$(lf_get "$root" acting)"; r="$(lf_get "$root" reason_typed)"; at="$(lf_get "$root" resume_at)"
     since="$(lf_since_time "$root")"
     if [[ "$(lf_get "$root" manual)" == 1 ]]; then
       t "- Temporary lead: %s in place of %s (manual). Read .loomy/docs/HANDOFF.md if present and .loomy/memory/STATE.md first. Keep this lead until the user selects --lead auto or --lead %s, or its quota requires a relay." "$(lf_tool_name "$a")" "$(lf_tool_name "$m")" "$m"

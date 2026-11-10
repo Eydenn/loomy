@@ -37,7 +37,7 @@ skills_line() { _sk_valid "$1" || return 0; grep -v '^#' "$(skills_catalog)" | g
 # New rows: name|source|path|commit|license|date|reason_code|analysis_code|script_count|network|deletes|commands|credentials.
 # Reason: user, project[:<closed type>], task:<positive ID>, legacy, unknown. Analysis: scanned, legacy, unknown.
 # Counts are unsigned decimal or unknown; capability flags are yes, no, unknown. The first six columns stay stable.
-skills_lock_line() { _sk_valid "$2" || return 0; [[ -f "$1/.loomy/skills.lock" ]] && awk -F'|' -v n="$2" '$1 == n { print; exit }' "$1/.loomy/skills.lock"; return 0; }
+skills_lock_line() { _sk_valid "$2" || return 0; _sk_lock_read "$1" "$2"; }
 
 # skills_installed <root> <name>: true when the lock holds it.
 skills_installed() { [[ -n "$(skills_lock_line "$1" "$2")" ]]; }
@@ -195,16 +195,28 @@ _sk_analyse_values() {
 # _sk_t: libraries also work when the caller has not loaded the interface translator.
 _sk_t() { if declare -F t >/dev/null; then t "$@"; else builtin printf -- "$@"; fi; }
 
-# _sk_project <reason|rewrite> [file] [name]: raw values enter only through stdin.
+# _sk_project <reason|read|validated|display|rewrite> [file] [name]: raw values enter only through stdin.
 # Rewrite projects every retained row before it reaches the atomic sibling, including old prose rows.
 _sk_project() {
+  local rc=0
   perl -e '
     use strict;
     use warnings;
     use Cwd qw(abs_path);
+    use Encode qw(decode encode);
     use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_NONBLOCK);
     use IO::Handle;
     use Time::HiRes qw(stat lstat);
+    my ($max_bytes,$max_line,$max_lines)=(262144,4096,1024);
+    sub invalid { die "SKILLS_LOCK_ERROR:$_[0]\n" }
+    sub rows {
+      my ($raw)=@_;
+      invalid(66) if length($raw)>$max_bytes;
+      my @rows=split /\n/,$raw,-1; pop @rows if @rows && $rows[-1] eq "";
+      invalid(68) if @rows>$max_lines;
+      invalid(67) if grep {length($_)>$max_line} @rows;
+      return @rows;
+    }
     sub reason {
       my ($value)=@_; $value //= "";
       return $value if $value =~ /\A(?:user|project|legacy|unknown|task:[1-9][0-9]{0,17}|project:(?:web|site|api|data|ai|mobile|desktop|cli|emails|custom))\z/;
@@ -224,7 +236,7 @@ _sk_project() {
       my ($row)=@_; $row =~ s/\r?\n\z//;
       return "" if $row eq "";
       my @f=split /\|/,$row,-1;
-      die "Invalid skills lock identity.\n" unless @f>=6
+      invalid(65) unless @f>=6
         && $f[0] =~ /\A[a-z0-9][a-z0-9-]{0,63}\z/
         && $f[1] =~ /\A(?:anthropic|openai)\z/
         && length($f[2])<=256 && $f[2] =~ /\A[A-Za-z0-9._\/-]+\z/ && $f[2] !~ /\.\./ && $f[2] !~ m{\A/}
@@ -246,8 +258,20 @@ _sk_project() {
     }
     sub regular {
       my ($path)=@_; my @s=lstat($path); return \@s unless @s;
-      die "Unsafe skills lock file.\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0022);
+      die "Unsafe skills lock file.\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0002);
+      invalid(66) if $s[7]>$max_bytes;
       return \@s;
+    }
+    sub read_lock {
+      my ($lock,$before)=@_; my $raw="";
+      while (length($raw)<=$max_bytes) {
+        my $n=sysread($lock,my $chunk,$max_bytes+1-length($raw));
+        die "Skills lock read failed.\n" unless defined($n);
+        last unless $n; $raw.=$chunk;
+      }
+      rows($raw);
+      die "Skills lock changed.\n" unless same($before,[stat($lock)]);
+      return $raw;
     }
     sub directory {
       my ($path,$expected)=@_; my @s=lstat($path);
@@ -255,11 +279,35 @@ _sk_project() {
       die "Skills lock directory changed.\n" if $expected && ($s[0]!=$expected->[0] || $s[1]!=$expected->[1]);
       return \@s;
     }
+    my $complete=eval {
     my $mode=shift @ARGV;
     my $input;
     { local $/="\0"; $input=<STDIN> }
     die "Invalid skills lock input.\n" unless defined($input) && $input =~ s/\0\z//;
     if ($mode eq "reason") { print reason($input) or die "Skills reason output failed.\n"; exit }
+    if ($mode =~ /\A(?:read|validated|display)\z/) {
+      my ($file,$name)=@ARGV; $name //= "";
+      die "Invalid skills lock name.\n" unless $name eq "" || $name =~ /\A[a-z0-9][a-z0-9-]{0,63}\z/;
+      my $before=regular($file); exit 0 unless @$before;
+      sysopen my $lock,$file,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die "Skills lock read failed.\n";
+      die "Skills lock changed.\n" unless same($before,[stat($lock)]);
+      my $raw=read_lock($lock,$before);
+      die "Skills lock changed.\n" unless same($before,regular($file));
+      close $lock or die "Skills lock close failed.\n";
+      my @rows=rows($raw);
+      project($_) for $mode eq "validated" ? @rows : ();
+      @rows=grep {(split /\|/,$_,2)[0] eq $name} @rows if length($name);
+      @rows=($rows[0]) if length($name) && @rows;
+      for my $row (@rows) {
+        if ($mode eq "display") {
+          $row=decode("UTF-8",$row,sub {join "",map {$_>=0x80 && $_<=0x9f ? "" : "\x{fffd}"} @_});
+          $row =~ s/[\x00-\x1f\x7f-\x9f]//g;
+          $row=encode("UTF-8",$row);
+        }
+        print "$row\n" or die "Skills lock output failed.\n";
+      }
+      exit 0;
+    }
     die "Invalid skills lock operation.\n" unless $mode eq "rewrite";
     my ($file,$name)=@ARGV;
     die "Invalid skills lock name.\n" unless $name eq "" || $name =~ /\A[a-z0-9][a-z0-9-]{0,63}\z/;
@@ -279,6 +327,15 @@ _sk_project() {
       sysopen $lock,"skills.lock",O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die "Skills lock read failed.\n";
       die "Skills lock changed.\n" unless same($before,[stat($lock)]);
     }
+    my $result=""; my $count=0;
+    for my $row ($lock ? rows(read_lock($lock,$before)) : ()) {
+      next if length($name) && (split /\|/,$row,2)[0] eq $name;
+      $result.=project($row); ++$count if length($row);
+      invalid(66) if length($result)>$max_bytes;
+    }
+    $result.=$replacement; ++$count if length($replacement);
+    invalid(66) if length($result)>$max_bytes;
+    invalid(68) if $count>$max_lines;
     sysopen my $random,"/dev/urandom",O_RDONLY|O_NOFOLLOW or die "Skills lock random source unavailable.\n";
     my $nonce="";
     while (length($nonce)<12) {
@@ -293,20 +350,16 @@ _sk_project() {
     my $ok=eval {
       die "Unsafe skills lock file.\n" unless @$owned && S_ISREG($owned->[2]) && $owned->[3]==1 && $owned->[4]==$< && ($owned->[2]&0777)==0600;
       if ($lock) {
-        while (my $row=<$lock>) {
-          next if length($name) && (split /\|/,$row,2)[0] eq $name;
-          print {$out} project($row) or die "Skills lock write failed.\n";
-        }
-        die "Skills lock read failed.\n" unless eof($lock);
         die "Skills lock changed.\n" unless same($before,[stat($lock)]) && same($before,regular("skills.lock"));
         close $lock or die "Skills lock close failed.\n";
       }
-      print {$out} $replacement or die "Skills lock write failed.\n";
+      print {$out} $result or die "Skills lock write failed.\n";
       $out->flush && $out->sync or die "Skills lock write failed.\n";
       my $written=[stat($out)]; close $out or die "Skills lock close failed.\n";
       directory($dir,$parent);
       die "Skills lock changed.\n" unless same($written,regular($tmp)) && same($before,regular("skills.lock"));
       rename $tmp,"skills.lock" or die "Skills lock write failed.\n";
+      $dh->sync or invalid(69);
       1;
     }; my $error=$@;
     close $out if defined(fileno($out));
@@ -315,7 +368,24 @@ _sk_project() {
       unlink $tmp if @remaining && $remaining[0]==$owned->[0] && $remaining[1]==$owned->[1];
       die $error;
     }
-  ' "$@"
+    1;
+    }; my $error=$@;
+    if (!$complete) { exit $1 if $error =~ /\ASKILLS_LOCK_ERROR:([0-9]+)\n\z/; die $error }
+  ' "$@" || rc=$?
+  case "$rc" in
+    65) _sk_t "Invalid skills lock row. Correct or remove invalid rows in .loomy/skills.lock, then retry." >&2; builtin printf '\n' >&2 ;;
+    66) _sk_t "Skills lock exceeds 256 KiB. Reduce .loomy/skills.lock, then retry." >&2; builtin printf '\n' >&2 ;;
+    67) _sk_t "Skills lock has a line longer than 4096 bytes. Shorten that line in .loomy/skills.lock, then retry." >&2; builtin printf '\n' >&2 ;;
+    68) _sk_t "Skills lock exceeds 1024 lines. Reduce .loomy/skills.lock, then retry." >&2; builtin printf '\n' >&2 ;;
+    69) _sk_t "Skills lock was replaced, but its directory could not be synchronized." >&2; builtin printf '\n' >&2 ;;
+  esac
+  return "$rc"
+}
+
+# _sk_lock_read <root> [name] [read|validated|display]: bounded, read-only lock access.
+_sk_lock_read() {
+  [[ -L "$1/.loomy" || -L "$1/.loomy/skills.lock" ]] && return 1
+  builtin printf '\0' | _sk_project "${3:-read}" "$1/.loomy/skills.lock" "${2:-}"
 }
 
 # skills_reason_code <reason>: only the installation origin and a structural task ID survive.
@@ -330,7 +400,7 @@ skills_reason_display() {
     task:*) local id="${1#task:}"; if [[ "$id" =~ ^[1-9][0-9]{0,17}$ ]]; then _sk_t "task #%s" "$id"; else _sk_t "unknown installation reason"; fi ;;
     legacy) _sk_t "legacy installation" ;;
     unknown|"") _sk_t "unknown installation reason" ;;
-    *) builtin printf '%s' "$1" ;;
+    *) _sk_t "unknown installation reason" ;;
   esac
 }
 
@@ -417,7 +487,7 @@ _sk_install() {
   [[ -d "$r/.loomy" && ! -L "$r/.loomy" ]] || { SK_LAST="$name: not a Loomy project"; return 1; }
   if [[ -n "$fromlock" ]]; then
     # Sync: the source, path and commit of the lock, so another clone gets exactly the same skill.
-    line="$(skills_lock_line "$r" "$name")"; [[ -n "$line" ]] || return 1
+    line="$(_sk_lock_read "$r" "$name" validated)" || return 1; [[ -n "$line" ]] || return 1
   else
     line="$(skills_line "$name")"; [[ -n "$line" ]] || { SK_LAST="$name: not in the catalog"; return 1; }
   fi
@@ -469,27 +539,27 @@ skills_remove() {
 
 # skills_sync <root>: the skills of the lock missing on this machine (another clone), installed again at their commit.
 skills_sync() {
-  local r="$1" name lic reason d miss rc=0
-  export -n name lic reason
-  [[ -f "$r/.loomy/skills.lock" ]] || return 0
+  local r="$1" name lic reason d miss rows rc=0
+  export -n name lic reason rows
+  rows="$(_sk_lock_read "$r" "" validated)" || return 1
   while IFS='|' read -r name _ _ _ lic _ reason _; do
     _sk_valid "$name" || continue
     miss=0; for d in $(_sk_dirs "$r" "$lic"); do [[ -f "$r/$d/$name/SKILL.md" ]] || miss=1; done
     if (( miss )); then skills_install "$r" "$name" "$reason" force lock >/dev/null 2>&1 || rc=1; fi
-  done < "$r/.loomy/skills.lock"
+  done < <(builtin printf '%s\n' "$rows")
   return $rc
 }
 
 # skills_updates <root>: "name old→new" for each installed skill whose catalog commit changed.
 skills_updates() {
-  local r="$1" name commit line cur
-  export -n name line commit cur
-  [[ -f "$r/.loomy/skills.lock" ]] || return 0
+  local r="$1" name commit line cur rows
+  export -n name line commit cur rows
+  rows="$(_sk_lock_read "$r" "" validated)" || return 1
   while IFS='|' read -r name _ _ commit _; do
     _sk_valid "$name" || continue
     line="$(skills_line "$name")"; [[ -n "$line" ]] || continue
     cur="$(printf '%s' "$line" | cut -d'|' -f4)"
     if [[ "$cur" != "$commit" ]]; then echo "$name ${commit:0:7}→${cur:0:7}"; fi
-  done < "$r/.loomy/skills.lock"
+  done < <(builtin printf '%s\n' "$rows")
   return 0
 }

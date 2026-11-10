@@ -26,3 +26,7 @@ mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" \
 unset LOOMY_NATIVE_NOW LOOMY_FIXTURE_NOW
 perl "$REPO/tests/fixtures/watchdog.pl" 60 \
   /usr/bin/perl "$REPO/tests/fixtures/content-stores.pl" "$REPO" "$WORK/fixture"
+perl "$REPO/tests/fixtures/watchdog.pl" 60 \
+  /usr/bin/perl "$REPO/tests/fixtures/content-skills-fixes.pl" "$REPO" "$WORK/skills-fixes"
+perl "$REPO/tests/fixtures/watchdog.pl" 60 \
+  /usr/bin/perl "$REPO/tests/fixtures/content-relay-fixes.pl" "$REPO" "$WORK/relay-fixture"

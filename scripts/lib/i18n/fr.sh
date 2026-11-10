@@ -2487,5 +2487,11 @@ _t_fr() {
     'Skills not synchronized') _T='Skills non synchronisées' ;;
     'Skills lock not written') _T='Verrou des skills non écrit' ;;
     ' · credentials %s') _T=' · identifiants %s' ;;
+    'Invalid skills lock row. Correct or remove invalid rows in .loomy/skills.lock, then retry.') _T='Ligne invalide dans le verrou des skills. Corrigez ou supprimez les lignes invalides dans .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock exceeds 256 KiB. Reduce .loomy/skills.lock, then retry.') _T='Le verrou des skills dépasse 256 Kio. Réduisez .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock has a line longer than 4096 bytes. Shorten that line in .loomy/skills.lock, then retry.') _T='Une ligne du verrou des skills dépasse 4096 octets. Raccourcissez cette ligne dans .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock exceeds 1024 lines. Reduce .loomy/skills.lock, then retry.') _T='Le verrou des skills dépasse 1024 lignes. Réduisez .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock was replaced, but its directory could not be synchronized.') _T='Le verrou des skills a été remplacé, mais son répertoire n’a pas pu être synchronisé.' ;;
+    'unsafe directory: %s (world writable)') _T='répertoire non sûr : %s (accessible en écriture à tous)' ;;
   esac
 }

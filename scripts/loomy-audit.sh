@@ -19,6 +19,8 @@ source "$SCRIPT_DIR/lib/models.sh"
 source "$SCRIPT_DIR/lib/journal.sh"
 # shellcheck source=lib/phases.sh
 source "$SCRIPT_DIR/lib/phases.sh"
+# shellcheck source=lib/diagnostics.sh
+source "$SCRIPT_DIR/lib/diagnostics.sh"
 loomy_phases_mode audit
 
 ROOT=""; RESUME=0; PRINT=0; YES=0; SCOPE=""; DEPTH=""; FIXES=""; TOOL=""; INSTALL=1
@@ -104,7 +106,7 @@ if (( ! RESUME )); then
   fi
   DATE="$(date +%Y-%m-%d)"; DIR=".loomy/audits/$DATE-security"
   n=2; while [[ -e "$ROOT/$DIR" ]]; do DIR=".loomy/audits/$DATE-security-$n"; n=$(( n + 1 )); done
-  mkdir -p "$ROOT/$DIR" "$ROOT/.loomy/logs"
+  (umask 077; mkdir -p "$ROOT/$DIR" "$ROOT/.loomy/logs")
   # Outside Git: Loomy's folder when the repository had none, and the reports always (they can describe weaknesses).
   (( had_loomy )) || exclude_add "/.loomy/"
   exclude_add "/.loomy/audits/"
@@ -161,7 +163,11 @@ elif (( INSTALL )) && (( ! RESUME )); then
     had_c=0; [[ -d "$ROOT/.claude/skills" ]] && had_c=1
     had_a=0; [[ -d "$ROOT/.agents/skills" ]] && had_a=1
     ui_info "$(t "installing the security-audit skill (npx skills add)…")"
-    (cd "$ROOT" && npx -y skills add https://github.com/cloudflare/security-audit-skill --skill security-audit -y) >"$ROOT/.loomy/logs/skill-install.log" 2>&1 || true
+    install_started=$SECONDS; install_rc=0; install_error=none
+    (cd "$ROOT" && npx -y skills add https://github.com/cloudflare/security-audit-skill --skill security-audit -y) >/dev/null 2>&1 || install_rc=$?
+    if (( install_rc )) || ! skill_found; then install_error=install_failed; fi
+    loomy_diagnostic_record "$ROOT/.loomy/logs" skill-install install npx unknown "$install_rc" "$install_error" "$((SECONDS-install_started))" 0 || \
+      ui_warn "$(t "Diagnostic receipt could not be saved.")"
     (( had_c )) || [[ ! -d "$ROOT/.claude/skills" ]] || exclude_add "/.claude/skills/"
     (( had_a )) || [[ ! -d "$ROOT/.agents/skills" ]] || exclude_add "/.agents/skills/"
     [[ -d "$ROOT/.claude/skills/security-audit" ]] && exclude_add "/.claude/skills/security-audit/"

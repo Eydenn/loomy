@@ -5,6 +5,10 @@ use JSON::PP qw(encode_json);
 use File::Path qw(make_path);
 my ($root,$home)=@ARGV;
 make_path("$root/sub", "$root-other", "$root/.loomy/logs");
+# A historical raw log is an inventory input, never a migration/permission target.
+open my $historical,'>',"$root/.loomy/logs/desktop-resume.historical" or die $!;
+print $historical "HISTORICAL_DIAGNOSTIC_CANARY\n"; close $historical or die $!;
+chmod 0644,"$root/.loomy/logs/desktop-resume.historical" or die $!;
 sub rollout {
     my ($date,$clock,$id,$cwd,$source)=@_;
     my $dir="$home/.codex/sessions/$date"; make_path($dir);

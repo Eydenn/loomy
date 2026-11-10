@@ -29,6 +29,70 @@ UI_ASSUME_DEFAULTS="${UI_ASSUME_DEFAULTS:-0}"
 UI_HINT=""; UI_DESCS=(); UI_LABEL=""
 UI_KEY=""; UI_CH=""; UI_LEN=0; UI_LINES=()
 
+# Payload limits, independent of terminal width: at most 1 MiB of text and
+# 16,384 lines per captured/displayed page. Perl reads at most 64 KiB at once
+# and uses one extra byte to detect overflow. No partial page is called whole.
+UI_BUFFER_BYTES=1048576; UI_BUFFER_LINES=16384
+UI_STREAM="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ui-stream.pl"
+UI_CAPTURE=""; UI_CAPTURE_STATE=ok; UI_CAPTURE_RC=0; UI_PAGE_OVERFLOW=0
+UI_PAGE_BYTES=0; UI_PAGE_COUNT=0
+
+# _ui_capture <run|page> <command>...: bounded, pipe-only internal command
+# capture. A nonzero command exit is separate from a capture failure. page
+# reserves descriptors 3 (child page) and 4 (original caller stdout).
+_ui_capture() {
+  local mode="$1" result header; shift
+  UI_CAPTURE=""; UI_CAPTURE_STATE=error; UI_CAPTURE_RC=1
+  if ! result="$(perl "$UI_STREAM" "$mode" "$UI_BUFFER_BYTES" 0 "$@")"; then return 1; fi
+  [[ "$result" == *$'\n'* && "$result" == *. ]] || return 1
+  result="${result%.}"; header="${result%%$'\n'*}"
+  UI_CAPTURE_STATE="${header%%:*}"; UI_CAPTURE_RC="${header#*:}"
+  [[ "$UI_CAPTURE_RC" =~ ^[0-9]+$ ]] || { UI_CAPTURE_STATE=error; UI_CAPTURE_RC=1; return 1; }
+  case "$UI_CAPTURE_STATE" in
+    ok) UI_CAPTURE="${result#*$'\n'}"; return 0 ;;
+    oversize|binary|error|timeout) return 1 ;;
+    *) UI_CAPTURE_STATE=error; return 1 ;;
+  esac
+}
+
+_ui_capture_message() {
+  case "${1:-$UI_CAPTURE_STATE}" in
+    oversize) t "Screen output exceeds the display limit (%s bytes); run the command directly." "$UI_BUFFER_BYTES" ;;
+    binary) t "Screen output contains unsupported binary data; run the command directly." ;;
+    *) t "Screen output could not be captured safely; run the command directly." ;;
+  esac
+}
+
+# Bound the shell array as well as its wire representation. UI controls normally
+# fit in a few screenfuls; overflow replaces the page with an explicit refusal.
+_ui_page_check() {
+  local LC_ALL=C l bytes=0
+  for l in ${UI_PAGE_L[@]+"${UI_PAGE_L[@]}"}; do
+    bytes=$(( bytes + ${#l} + 1 )); (( bytes > UI_BUFFER_BYTES )) && break
+  done
+  if (( bytes > UI_BUFFER_BYTES || ${#UI_PAGE_L[@]} > UI_BUFFER_LINES )); then
+    UI_PAGE_L=("$(_ui_capture_message oversize)"); UI_PAGE_OVERFLOW=1
+    bytes=$(( ${#UI_PAGE_L[0]} + 1 ))
+  fi
+  UI_PAGE_BYTES=$bytes; UI_PAGE_COUNT=${#UI_PAGE_L[@]}
+}
+
+_ui_page_append() {
+  [[ "$UI_PAGE_OVERFLOW" == 0 ]] || return 0
+  local LC_ALL=C bytes
+  if (( ${#UI_PAGE_L[@]} == 0 )); then UI_PAGE_BYTES=0; UI_PAGE_COUNT=0
+  elif (( UI_PAGE_COUNT != ${#UI_PAGE_L[@]} )); then _ui_page_check; fi
+  [[ "$UI_PAGE_OVERFLOW" == 0 ]] || return 0
+  bytes=$(( UI_PAGE_BYTES + ${#1} + 1 ))
+  if (( bytes > UI_BUFFER_BYTES || UI_PAGE_COUNT >= UI_BUFFER_LINES )); then
+    UI_PAGE_L=("$(_ui_capture_message oversize)"); UI_PAGE_OVERFLOW=1
+    UI_PAGE_BYTES=$(( ${#UI_PAGE_L[0]} + 1 )); UI_PAGE_COUNT=1
+    return 0
+  fi
+  UI_PAGE_L[${#UI_PAGE_L[@]}]="$1"
+  UI_PAGE_BYTES=$bytes; UI_PAGE_COUNT=${#UI_PAGE_L[@]}
+}
+
 if [[ -z "${NO_COLOR:-}" ]] && { [[ -n "${LOOMY_FORCE_COLOR:-}" ]] || [[ -t 2 && "${TERM:-dumb}" != "dumb" ]]; }; then
   C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
   C_TITLE=$'\033[1;97m'   # titles and project name: bold (brand colour below, visible even without bold, in tmux for example)
@@ -50,7 +114,7 @@ fi
 ui_is_interactive() { [[ "$UI_ASSUME_DEFAULTS" != "1" && -t 0 && -t 2 ]]; }
 
 ui_print() {
-  if [[ "$UI_SCREEN" == "1" ]]; then UI_PAGE_L[${#UI_PAGE_L[@]}]="$*"; _ui_page_draw; return 0; fi
+  if [[ "$UI_SCREEN" == "1" ]]; then _ui_page_append "$*"; _ui_page_draw 0 "" checked; return 0; fi
   printf '%s\n' "$*" >&2
 }
 
@@ -60,7 +124,7 @@ ui_print() {
 # cut instead of wrapping. The "page" (UI_PAGE_L) is what the script printed; only its visible end
 # is drawn. On exit, the normal screen comes back and the last page is copied there, once.
 # The process that opens the screen owns it (LOOMY_SCREEN_OWNER = its PID). A Loomy subprocess started meanwhile
-# draws on the same screen; its page is handed back to the parent through the LOOMY_PAGE_OUT file (see ui_run).
+# draws on the same screen; its page returns through a bounded pipe (see ui_run).
 # LOOMY_NO_CLEAR=1: no alternate screen, line by line output.
 UI_SCREEN=0; UI_PAGE_L=(); UI_PAGE_BODY=0
 
@@ -77,9 +141,9 @@ _ui_screen_mode() {
 
 ui_screen_begin() {
   UI_PAGE_BODY=0
-  if [[ "$UI_SCREEN" == "1" ]]; then UI_PAGE_L=(); printf '\033[H\033[2J' >&2; return 0; fi
+  if [[ "$UI_SCREEN" == "1" ]]; then UI_PAGE_L=(); UI_PAGE_OVERFLOW=0; printf '\033[H\033[2J' >&2; return 0; fi
   [[ -z "${LOOMY_NO_CLEAR:-}" ]] && ui_is_interactive || return 0
-  UI_SCREEN=1; UI_PAGE_L=()
+  UI_SCREEN=1; UI_PAGE_L=(); UI_PAGE_OVERFLOW=0
   if [[ -z "${LOOMY_SCREEN_OWNER:-}" ]]; then
     export LOOMY_SCREEN_OWNER=$$
     if [[ "$(_ui_screen_mode)" == "clear" ]]; then printf '\033[H\033[2J\033[3J' >&2; else printf '\033[?1049h' >&2; fi
@@ -96,6 +160,7 @@ ui_clear() { ui_screen_begin; }
 # ui_screen_end: closes the screen (owner) and copies the page to the normal screen; subprocess: hands the page to the parent.
 ui_screen_end() {
   [[ "$UI_SCREEN" == "1" ]] || return 0
+  _ui_page_check
   UI_SCREEN=0
   local l
   if [[ "${LOOMY_SCREEN_OWNER:-}" == "$$" ]]; then
@@ -111,7 +176,9 @@ ui_screen_end() {
       i=0; [[ -n "$UI_HDR_TITLE" && "${UI_PAGE_L[0]:-}" == "${C_RAIL}│${C_RESET}" ]] && i=1
       for (( ; i < n; i++ )); do printf '%s\n' "${UI_PAGE_L[$i]:-}" >&2; done
     fi
-  elif [[ -n "${LOOMY_PAGE_OUT:-}" ]]; then
+  elif [[ "${LOOMY_PAGE_OUT:-}" == /dev/fd/3 && -p /dev/fd/3 ]]; then
+    # Only the inherited page pipe is a supported destination. A caller-supplied
+    # legacy filename never turns this handoff back into regular-file scratch.
     for l in ${UI_PAGE_L[@]+"${UI_PAGE_L[@]}"}; do printf '%s\n' "$l"; done >>"$LOOMY_PAGE_OUT"
   fi
   UI_PAGE_L=()
@@ -146,7 +213,7 @@ ui_external() {
   return $rc
 }
 
-# ui_pager <title> <file>: shows a text (output of a Loomy command) in the app screen, with
+# ui_pager <title> [file]: shows text from a file or stdin in the app screen, with
 # scrolling; ↑↓ line, space / b page, ⏎ or ← back, q quit. UI_KEY is "back" or "quit" on exit.
 # Outside full screen (LOOMY_NO_CLEAR, non-interactive output): the text is simply printed.
 # ui_clip <width>: cuts each input line to <width> visible columns ("…"), colour sequences
@@ -163,14 +230,30 @@ ui_clip() {
 }
 
 ui_pager() {
-  local title="$1" file="$2" lines=() l top=0 n avail saved_page=() saved_title saved_sub
-  if [[ "$UI_SCREEN" != "1" ]]; then cat "$file" >&2; UI_KEY="back"; return 0; fi
+  local title="$1" file="${2:-}" text rc=0 lines=() l top=0 n avail saved_page=() saved_title saved_sub saved_overflow
+  if [[ "$UI_SCREEN" != "1" ]]; then
+    if [[ -n "$file" ]]; then cat "$file" >&2; else cat >&2; fi
+    UI_KEY="back"; return 0
+  fi
+  # A suffix keeps original trailing newlines through command substitution.
+  text="$(
+    r=0
+    if [[ -n "$file" ]]; then perl "$UI_STREAM" collect "$UI_BUFFER_BYTES" <"$file" || r=$?
+    else perl "$UI_STREAM" collect "$UI_BUFFER_BYTES" || r=$?; fi
+    printf '.%s' "$r"
+  )"
+  rc="${text##*.}"; text="${text%.*}"
+  case "$rc" in 0) ;; 90) text="$(_ui_capture_message oversize)" ;; 92) text="$(_ui_capture_message binary)" ;; *) text="$(_ui_capture_message error)" ;; esac
   _ui_term_size
-  while IFS= read -r l || [[ -n "$l" ]]; do lines[${#lines[@]}]="$l"; done < <(ui_clip "$(( UI_COLS - 1 ))" <"$file")
+  while IFS= read -r l || [[ -n "$l" ]]; do
+    if (( ${#lines[@]} >= UI_BUFFER_LINES )); then lines=("$(_ui_capture_message oversize)"); break; fi
+    lines[${#lines[@]}]="$l"
+  done < <(printf '%s' "$text" | ui_clip "$(( UI_COLS - 1 ))")
+  text=""
   n=${#lines[@]}
-  saved_page=(${UI_PAGE_L[@]+"${UI_PAGE_L[@]}"}); saved_title="$UI_HDR_TITLE"; saved_sub="$UI_HDR_SUB"
+  saved_page=(${UI_PAGE_L[@]+"${UI_PAGE_L[@]}"}); saved_title="$UI_HDR_TITLE"; saved_sub="$UI_HDR_SUB"; saved_overflow="$UI_PAGE_OVERFLOW"
   ui_header "$title" "$saved_title${saved_sub:+ · $saved_sub}"
-  UI_PAGE_L=(${lines[@]+"${lines[@]}"})
+  UI_PAGE_L=(${lines[@]+"${lines[@]}"}); UI_PAGE_OVERFLOW=0
   _ui_hide_cursor
   while :; do
     _ui_term_size; _ui_chrome
@@ -189,7 +272,7 @@ ui_pager() {
     esac
   done
   UI_BODY_TOP=""; UI_FTR_KEYS=""
-  UI_PAGE_L=(${saved_page[@]+"${saved_page[@]}"}); ui_header "$saved_title" "$saved_sub"
+  UI_PAGE_L=(${saved_page[@]+"${saved_page[@]}"}); UI_PAGE_OVERFLOW="$saved_overflow"; _ui_page_check; ui_header "$saved_title" "$saved_sub"
   _ui_show_cursor
   return 0
 }
@@ -199,15 +282,26 @@ ui_exec() { UI_NO_DUMP=1; _ui_restore; trap - EXIT INT TERM; exec "$@"; }
 
 # ui_run <command>...: runs a Loomy subprocess drawing on the same screen, then adds its page to the current page.
 ui_run() {
-  local out rc=0 l
+  local rc=0 l
   if [[ "$UI_SCREEN" != "1" ]]; then "$@"; return $?; fi
-  out="$(mktemp "${TMPDIR:-/tmp}/loomy-page.XXXXXX")"
-  LOOMY_PAGE_OUT="$out" "$@" || rc=$?
-  while IFS= read -r l || [[ -n "$l" ]]; do UI_PAGE_L[${#UI_PAGE_L[@]}]="$l"; done <"$out"
-  rm -f "$out"
+  if _ui_capture page "$@"; then
+    rc=$UI_CAPTURE_RC
+    if [[ "$UI_PAGE_OVERFLOW" == 0 ]]; then
+      while IFS= read -r l || [[ -n "$l" ]]; do
+        if (( ${#UI_PAGE_L[@]} >= UI_BUFFER_LINES )); then
+          UI_PAGE_L=("$(_ui_capture_message oversize)"); UI_PAGE_OVERFLOW=1; break
+        fi
+        UI_PAGE_L[${#UI_PAGE_L[@]}]="$l"
+      done < <(printf '%s' "$UI_CAPTURE")
+      _ui_page_check
+    fi
+  else
+    rc=1; _ui_page_append "$(_ui_capture_message)"
+  fi
+  UI_CAPTURE=""
   _ui_page_draw
   return $rc
-}
+} 4>&1
 
 # _ui_page_draw [reserved-lines] [tail]: draws the end of the page that fits on screen, then <tail> (current question).
 # ---------------------------------------------------------------- cadre de l'application
@@ -267,6 +361,9 @@ _ui_chrome() {
 # _ui_page_draw [reserved-lines] [tail]: draws the frame, then in the body the page and <tail> (current question).
 # The body shows the end of the page (what just arrived), or from line UI_BODY_TOP (tracking, viewer).
 _ui_page_draw() {
+  # ui_print has just checked its own append incrementally. Other callers can
+  # replace array elements directly, so their ordinary draws validate afresh.
+  [[ "${3:-}" == checked ]] || _ui_page_check
   local reserved="${1:-0}" tail="${2:-}" n=${#UI_PAGE_L[@]} avail start end i l out=$'\033[H'
   _ui_term_size; _ui_chrome
   for l in "${UI_HDR_LINES[@]}"; do out="${out}${l}"$'\033[K\n'; done
@@ -485,14 +582,21 @@ _ui_fit() {
   _ui_strlen "$1"
   if (( UI_LEN <= $2 )); then UI_FIT="$1"; return 0; fi
   # Cuts by characters, whatever the locale (otherwise an accented character may be split in two).
-  UI_FIT="$(perl -CSA -Mutf8 -e 'print substr($ARGV[0], 0, $ARGV[1]), "…"' "$1" $(( $2 - 1 )) 2>/dev/null)" || UI_FIT="${1:0:$(( $2 - 1 ))}…"
+  UI_FIT="$(printf '%s' "$1" | perl -CS -Mutf8 -e '
+    my $want=shift; my $out="";
+    while (length($out)<$want) {
+      my $n=read(STDIN,my $chunk,($want-length($out)>16384 ? 16384 : $want-length($out)));
+      die "read" unless defined $n; last unless $n; $out.=$chunk;
+    }
+    while (1) { my $n=read(STDIN,my $chunk,16384); die "read" unless defined $n; last unless $n }
+    print $out,"…";' $(( $2 - 1 )) 2>/dev/null)" || UI_FIT="${1:0:$(( $2 - 1 ))}…"
 }
 
 # _ui_wrap <text> <width>: splits into lines (whole words) in the UI_LINES array.
 _ui_wrap() {
   local w="$2" line="" word words=()
   UI_LINES=()
-  read -r -a words <<<"$1"
+  read -r -a words < <(printf '%s\n' "$1")
   for word in ${words[@]+"${words[@]}"}; do
     # Word longer than the width (a path, a URL): cut into pieces.
     _ui_strlen "$word"
@@ -621,7 +725,7 @@ ui_kv() {
 # ---------------------------------------------------------------- guide line (recaps)
 # ui_rail_head <text>: opens a new screen (recap…). In the frame: new header and empty body.
 ui_rail_head() {
-  if [[ "$UI_SCREEN" == "1" ]]; then UI_PAGE_L=(); ui_header "$*" ""; _ui_page_draw; return 0; fi
+  if [[ "$UI_SCREEN" == "1" ]]; then UI_PAGE_L=(); UI_PAGE_OVERFLOW=0; ui_header "$*" ""; _ui_page_draw; return 0; fi
   ui_print ""; ui_print "${C_RAIL}┌${C_RESET}  ${C_BRAND}Loomy${C_RESET} ${C_DIM}$*${C_RESET}"; ui_print "${C_RAIL}│${C_RESET}"
 }
 ui_rail_group() {
@@ -678,7 +782,7 @@ UI_LOG_G=(); UI_LOG_T=(); UI_LOG_K=(); UI_LOG_V=() # recap of the pass: group, t
 ui_form_begin() {
   UI_FORM_TITLE="$1"; UI_GROUPS=()
   local IFS='|'
-  read -r -a UI_GROUPS <<<"$2"
+  read -r -a UI_GROUPS < <(printf '%s\n' "$2")
   UI_RQ=(); UI_RV=(); UI_TARGET=0
   ui_is_interactive || return 0
   UI_FORM_ACTIVE=1
@@ -1015,7 +1119,7 @@ ui_choose() {
     if (( UI_BOX_H > 0 )); then
       _ui_add "${C_RAIL}│${C_RESET}"
       _ui_r "$UI_BOX_TOP"
-      while IFS= read -r line; do _ui_r "$line"; done <<<"${UI_BOXES[$sel]%$'\n'}"
+      while IFS= read -r line; do _ui_r "$line"; done < <(printf '%s\n' "${UI_BOXES[$sel]%$'\n'}")
       _ui_r "$UI_BOX_BOTTOM"
     fi
     _ui_add "${C_RAIL}│${C_RESET}"
@@ -1067,7 +1171,7 @@ ui_multi() {
     if (( UI_BOX_H > 0 )); then
       _ui_add "${C_RAIL}│${C_RESET}"
       _ui_r "$UI_BOX_TOP"
-      while IFS= read -r line; do _ui_r "$line"; done <<<"${UI_BOXES[$cur]%$'\n'}"
+      while IFS= read -r line; do _ui_r "$line"; done < <(printf '%s\n' "${UI_BOXES[$cur]%$'\n'}")
       _ui_r "$UI_BOX_BOTTOM"
     fi
     _ui_add "${C_RAIL}│${C_RESET}"

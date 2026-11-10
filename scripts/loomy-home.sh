@@ -18,13 +18,14 @@ ROOT="$(ai_project_root)"
 # The home screen is a full-screen app: what you open there (status, visibility, help, check) is shown
 # in the same screen, then you come back; opening the session or live tracking hands over. On exit, nothing is left
 # in the terminal history.
-TMPV="$(mktemp "${TMPDIR:-/tmp}/loomy-vue.XXXXXX")"
-trap 'rm -f "$TMPV"' EXIT
-leave() { rm -f "$TMPV"; UI_NO_DUMP=1; _ui_restore; trap - EXIT INT TERM; exit 0; }
+leave() { UI_NO_DUMP=1; _ui_restore; trap - EXIT INT TERM; exit 0; }
 view() {   # view <title> <command>...: command output in the viewer; q quits Loomy
   local title="$1"; shift
-  LOOMY_NO_CLEAR=1 LOOMY_NO_HEADER=1 LOOMY_FORCE_COLOR=1 COLUMNS="$(_ui_term_size; echo "$UI_COLS")" "$@" >"$TMPV" 2>&1 </dev/null || true
-  ui_pager "$title" "$TMPV"
+  if ! LOOMY_NO_CLEAR=1 LOOMY_NO_HEADER=1 LOOMY_FORCE_COLOR=1 COLUMNS="$(_ui_term_size; echo "$UI_COLS")" _ui_capture run "$@" </dev/null; then
+    UI_CAPTURE="$(_ui_capture_message)"
+  fi
+  ui_pager "$title" < <(printf '%s' "$UI_CAPTURE")
+  UI_CAPTURE=""
   [[ "$UI_KEY" == "quit" ]] && leave
   return 0
 }

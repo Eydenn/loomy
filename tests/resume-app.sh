@@ -12,6 +12,16 @@ unset AI_ROUTE_ENV LOOMY_WATCH_TOOL CODEX_THREAD_ID LOOMY_SCREEN_OWNER LOOMY_PAG
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$WORK/stubs"
 cp "$LOOMY_TEST_STUBS/"* "$WORK/stubs/"
 cp "$REPO/tests/fixtures/resume-app/"* "$WORK/stubs/"
+export STUB_RESUME_CLAUDE="$REPO/tests/fixtures/resume-app/claude"
+# Record provider protocol arguments in the trusted test double, never by reading diagnostics.
+cat >"$WORK/stubs/claude" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == --desktop ]]; then
+  { printf 'claude'; printf '\t%s' "$@"; printf '\n'; } >>"$STUB_LOG"
+  printf '%s\n' 'DESKTOP_STDERR_CANARY' >&2
+fi
+exec "$STUB_RESUME_CLAUDE" "$@"
+STUB
 chmod +x "$WORK/stubs/"*
 export LOOMY_TEST_ORIGINAL_STUBS="$LOOMY_TEST_STUBS"
 export LOOMY_TEST_STUBS="$WORK/stubs" PATH="$WORK/stubs:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -50,9 +60,11 @@ check 'target is read-only and ignores inherited AI_ROUTE_ENV' bash -c 'source "
 check 'target invokes no provider' bash -c '! grep -qE "^(claude|codex)" "$1"' _ "$STUB_LOG"
 rm -f "$ROOT/.loomy/failover" "$ROOT/.loomy/session-only"
 check 'Claude newest transcript is resumed' start --app
-log="$(find "$ROOT/.loomy/logs" -name 'desktop-resume.*' | head -1)"
-check 'Claude detached resume arguments' grep -qx $'claude\t--desktop\t--resume\t88888888-8888-8888-8888-888888888888' "$log"
-check 'resume log is 0600' perl -e 'die unless ((stat($ARGV[0]))[2]&0777)==0600' "$log"
+log="$ROOT/.loomy/logs/diagnostics-v1/desktop-resume.jsonl"
+check 'Claude detached resume arguments' grep -qx $'claude\t--desktop\t--resume\t88888888-8888-8888-8888-888888888888' "$STUB_LOG"
+check 'resume receipt is 0600' perl -e 'die unless ((stat($ARGV[0]))[2]&0777)==0600' "$log"
+check 'resume receipt contains only structural diagnostic fields' perl -MJSON::PP -e 'while (<>) {my $r=decode_json($_); die unless join(",",sort keys %$r) eq join(",",sort qw(ts component stage tool version exit_code error_code duration_s retry_count)); die unless $r->{component} eq "desktop-resume" && $r->{exit_code}==0 && $r->{error_code} eq "none"; die if /CANARY|--desktop|--resume|88888888/}' "$log"
+check 'historical diagnostic remains unchanged and unchmodded' perl -e 'my $p=shift; open my $f,"<",$p or die; local $/; die unless <$f> eq "HISTORICAL_DIAGNOSTIC_CANARY\n" && ((stat($p))[2]&0777)==0644' "$ROOT/.loomy/logs/desktop-resume.historical"
 check 'Claude resume uses no new-session URL' bash -c '! grep -q "claude://" "$1"' _ "$STUB_LOG"
 export STUB_APP_VERSION=2.1.284
 check 'old Claude CLI fallback' start --app
@@ -64,6 +76,7 @@ unset STUB_APP_VERSION
 export STUB_DESKTOP_FAIL=1
 check 'desktop launch failure fallback' start --app
 check 'desktop failure uses Claude new-session URL' grep -q $'open\tclaude://code/new?folder=' "$STUB_LOG"
+check 'desktop failure has a finite receipt code without provider stderr' perl -MJSON::PP -e 'my $last; while (<>) {$last=decode_json($_); die if /CANARY/} die unless $last->{exit_code}==1 && $last->{error_code} eq "launch_failed"' "$log"
 unset STUB_DESKTOP_FAIL
 slug="$(printf '%s' "$ROOT" | sed 's/[^A-Za-z0-9]/-/g')"
 touch "$HOME/.claude/projects/$slug/88888888-8888-8888-8888-888888888888.jsonl"

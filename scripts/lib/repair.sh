@@ -9,6 +9,8 @@
 
 AI_CLAUDE_INSTALLER="${LOOMY_CLAUDE_INSTALLER:-curl -fsSL https://claude.ai/install.sh | bash}"
 AI_CODEX_INSTALLER="${LOOMY_CODEX_INSTALLER:-curl -fsSL https://chatgpt.com/codex/install.sh | sh}"
+# shellcheck source=diagnostics.sh
+source "${BASH_SOURCE[0]%/*}/diagnostics.sh"
 
 # _rp_real <path>: the path with every symbolic link resolved.
 _rp_real() {
@@ -64,18 +66,22 @@ ai_tool_state() {
   else echo "old $v $first"; fi
 }
 
-_rp_log() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/logs/repair-$1.log"; }
-# _rp_run <tool> <label> <shell command>: one step, its output in the repair log; true when the tool is then fine.
+_rp_log() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/logs/diagnostics-v1/repair-$1.jsonl"; }
+# _rp_run <tool> <stage> <label> <shell command>: one step and a structural receipt; true when the tool is then fine.
 _rp_run() {
-  local tool="$1" label="$2" cmd="$3" log st
-  log="$(_rp_log "$tool")"; mkdir -p "$(dirname "$log")"
+  local tool="$1" stage="$2" label="$3" cmd="$4" st version state first started rc=0 error=none retry="${_rp_retry_count:-0}"
   ui_info "$label"
-  { printf '\n=== %s · %s\n$ %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$label" "$cmd"; } >>"$log"
-  bash -c "$cmd" </dev/null >>"$log" 2>&1 || true
+  started=$SECONDS
+  bash -c "$cmd" </dev/null >/dev/null 2>&1 || rc=$?
   # A fresh official install lands in ~/.local/bin: reachable right away in this session.
   case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) [[ -d "$HOME/.local/bin" ]] && PATH="$HOME/.local/bin:$PATH" ;; esac
   st="$(ai_tool_state "$tool")"
-  printf 'result: %s\n' "$st" >>"$log"
+  read -r state version first < <(printf '%s\n' "$st")
+  [[ "$version" =~ ^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$ ]] || version=unknown
+  if (( rc )); then error=command_failed; elif [[ "$st" != ok* ]]; then error=tool_unavailable; fi
+  loomy_diagnostic_record "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/logs" repair "$stage" "$tool" "$version" "$rc" "$error" "$((SECONDS-started))" "$retry" || \
+    ui_warn "$(t "Diagnostic receipt could not be saved.")"
+  _rp_retry_count=$((retry+1))
   [[ "$st" == ok* ]]
 }
 # _rp_uninstall_cmd <tool> <path>: the command that removes that copy (empty when Loomy can't remove it).
@@ -94,12 +100,12 @@ _rp_uninstall_cmd() {
 
 # ai_repair_tool <claude|codex>: runs the steps until the tool works; true on success. Asks once, unless LOOMY_REPAIR_YES=1.
 ai_repair_tool() {
-  local tool="$1" st ver first m label pkg cask installer p other good="" un c why
+  local tool="$1" st ver first m label pkg cask installer p other good="" un c why _rp_retry_count=0
   st="$(ai_tool_state "$tool")"
   [[ "$st" == ok* ]] && return 0
   if [[ "$tool" == "claude" ]]; then label="Claude Code"; pkg="@anthropic-ai/claude-code"; cask="claude-code"; installer="$AI_CLAUDE_INSTALLER"
   else label="Codex"; pkg="@openai/codex"; cask="codex"; installer="$AI_CODEX_INSTALLER"; fi
-  read -r st ver first <<<"$st"
+  read -r st ver first < <(printf '%s\n' "$st")
   if [[ "${LOOMY_REPAIR_YES:-}" != "1" ]]; then
     ui_is_interactive || { ui_info "$(t "repair: loomy doctor --fix")"; return 1; }
     case "$st" in
@@ -116,16 +122,16 @@ ai_repair_tool() {
     m="$(ai_tool_method "$tool" "$first")"
     # 1. Update in place, with the install's own method.
     case "$m" in
-      npm) _rp_run "$tool" "$(t "%s: update with npm" "$label")" "npm install -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg@latest" && return 0 ;;
-      brew) _rp_run "$tool" "$(t "%s: update with Homebrew" "$label")" "brew upgrade --cask $cask 2>/dev/null || brew upgrade $cask" && return 0 ;;
-      app) _rp_run "$tool" "$(t "%s: point to the Codex CLI shipped with the updated app" "$label")" "b=$(printf '%q' "$(ai_codex_bin 2>/dev/null)"); [ -x \"\$b\" ] && mkdir -p \"\$HOME/.local/bin\" && printf '#!/bin/sh\nexec \"%s\" \"\$@\"\n' \"\$b\" > \"\$HOME/.local/bin/codex\" && chmod +x \"\$HOME/.local/bin/codex\"" && return 0 ;;
-      *) [[ "$tool" == "claude" ]] && _rp_run "$tool" "$(t "%s: built-in update" "$label")" "source $(printf '%q' "${BASH_SOURCE[0]%/*}/models.sh"); _loomy_launch_load; LOOMY_CLI_META_BIN=$(printf '%q' "$first") loomy_cli_meta claude update" && return 0 ;;
+      npm) _rp_run "$tool" update "$(t "%s: update with npm" "$label")" "npm install -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg@latest" && return 0 ;;
+      brew) _rp_run "$tool" update "$(t "%s: update with Homebrew" "$label")" "brew upgrade --cask $cask 2>/dev/null || brew upgrade $cask" && return 0 ;;
+      app) _rp_run "$tool" update "$(t "%s: point to the Codex CLI shipped with the updated app" "$label")" "b=$(printf '%q' "$(ai_codex_bin 2>/dev/null)"); [ -x \"\$b\" ] && mkdir -p \"\$HOME/.local/bin\" && printf '#!/bin/sh\nexec \"%s\" \"\$@\"\n' \"\$b\" > \"\$HOME/.local/bin/codex\" && chmod +x \"\$HOME/.local/bin/codex\"" && return 0 ;;
+      *) [[ "$tool" == "claude" ]] && _rp_run "$tool" update "$(t "%s: built-in update" "$label")" "source $(printf '%q' "${BASH_SOURCE[0]%/*}/models.sh"); _loomy_launch_load; LOOMY_CLI_META_BIN=$(printf '%q' "$first") loomy_cli_meta claude update" && return 0 ;;
     esac
     # 2. Reinstall with the same method.
     case "$m" in
-      npm) _rp_run "$tool" "$(t "%s: reinstall with npm" "$label")" "npm uninstall -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg; npm install -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg@latest" && return 0 ;;
-      brew) _rp_run "$tool" "$(t "%s: reinstall with Homebrew" "$label")" "brew reinstall --cask $cask 2>/dev/null || brew reinstall $cask" && return 0 ;;
-      native) _rp_run "$tool" "$(t "%s: reinstall with the official installer" "$label")" "$installer" && return 0 ;;
+      npm) _rp_run "$tool" reinstall "$(t "%s: reinstall with npm" "$label")" "npm uninstall -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg; npm install -g --prefix $(printf '%q' "$(_rp_npm_prefix "$first")") $pkg@latest" && return 0 ;;
+      brew) _rp_run "$tool" reinstall "$(t "%s: reinstall with Homebrew" "$label")" "brew reinstall --cask $cask 2>/dev/null || brew reinstall $cask" && return 0 ;;
+      native) _rp_run "$tool" reinstall "$(t "%s: reinstall with the official installer" "$label")" "$installer" && return 0 ;;
     esac
     # 3. An older copy first in the PATH hides a good one: the older copy is removed.
     while IFS= read -r p; do
@@ -135,7 +141,7 @@ ai_repair_tool() {
     done < <(ai_tool_paths "$tool")
     if [[ -n "$good" ]]; then
       un="$(_rp_uninstall_cmd "$tool" "$first")"
-      [[ -n "$un" ]] && _rp_run "$tool" "$(t "%s: remove the old copy %s (a recent one is in %s)" "$label" "${first/#$HOME/~}" "${good/#$HOME/~}")" "$un" && return 0
+      [[ -n "$un" ]] && _rp_run "$tool" remove-shadow "$(t "%s: remove the old copy %s (a recent one is in %s)" "$label" "${first/#$HOME/~}" "${good/#$HOME/~}")" "$un" && return 0
     fi
     # 4. Clean reinstall: every copy Loomy can remove, then the official installer.
     un=""
@@ -143,11 +149,11 @@ ai_repair_tool() {
       c="$(_rp_uninstall_cmd "$tool" "$p")"; [[ -n "$c" ]] && un="${un:+$un; }$c"
     done < <(ai_tool_paths "$tool")
     [[ "$tool" == "claude" ]] && un="${un:+$un; }rm -rf \"\$HOME/.local/share/claude/versions\""
-    _rp_run "$tool" "$(t "%s: clean reinstall (removal, then official installer)" "$label")" "${un:+$un; }$installer" && return 0
+    _rp_run "$tool" clean-reinstall "$(t "%s: clean reinstall (removal, then official installer)" "$label")" "${un:+$un; }$installer" && return 0
   else
-    _rp_run "$tool" "$(t "%s: install with the official installer" "$label")" "$installer" && return 0
-    command -v npm >/dev/null 2>&1 && _rp_run "$tool" "$(t "%s: install with npm" "$label")" "npm install -g $pkg@latest" && return 0
-    command -v brew >/dev/null 2>&1 && _rp_run "$tool" "$(t "%s: install with Homebrew" "$label")" "brew install --cask $cask" && return 0
+    _rp_run "$tool" install "$(t "%s: install with the official installer" "$label")" "$installer" && return 0
+    command -v npm >/dev/null 2>&1 && _rp_run "$tool" install "$(t "%s: install with npm" "$label")" "npm install -g $pkg@latest" && return 0
+    command -v brew >/dev/null 2>&1 && _rp_run "$tool" install "$(t "%s: install with Homebrew" "$label")" "brew install --cask $cask" && return 0
   fi
   ui_err "$(t "%s could not be repaired automatically" "$label")" "$(t "details: %s" "$(_rp_log "$tool" | sed "s|^$HOME|~|")")"
   ui_info "$(t "copies found: %s" "$(ai_tool_paths "$tool" | sed "s|^$HOME|~|" | paste -sd ',' - | sed 's/,/, /g')")"

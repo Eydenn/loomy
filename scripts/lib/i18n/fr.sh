@@ -2475,5 +2475,14 @@ _t_fr() {
     'Unsupported provider output framing; execution boundary remains unverified.') _T='Format de sortie du fournisseur non pris en charge ; le périmètre d’exécution reste non vérifié.' ;;
     'Provider-created files: not verified; release gate pending.') _T='Fichiers créés par le fournisseur : non vérifiés ; validation avant publication en attente.' ;;
     '- Execution scratch may contain raw provider output until delegation cleanup.') _T='- Les fichiers temporaires d’exécution peuvent contenir la sortie brute du fournisseur jusqu’au nettoyage de la délégation.' ;;
+    'Diagnostic receipt could not be saved.') _T='Le reçu de diagnostic n’a pas pu être enregistré.' ;;
+    'Feedback triage unavailable: issues exceed the 1 MiB memory limit.') _T='Tri des retours indisponible : les tickets dépassent la limite de mémoire de 1 Mio.' ;;
+    'Feedback triage unavailable: issues could not be read.') _T='Tri des retours indisponible : les tickets n’ont pas pu être lus.' ;;
+    'Feedback suggestions unavailable: output exceeds the memory limit or could not be captured; using neutral replies.') _T='Suggestions de réponse indisponibles : la sortie dépasse la limite de mémoire ou n’a pas pu être récupérée ; des réponses neutres sont proposées.' ;;
+    'Screen output exceeds the display limit (%s bytes); run the command directly.') _T='La sortie dépasse la limite d’affichage (%s octets) ; lance la commande directement.' ;;
+    'Screen output contains unsupported binary data; run the command directly.') _T='La sortie contient des données binaires non prises en charge ; lance la commande directement.' ;;
+    'Screen output could not be captured safely; run the command directly.') _T='La sortie n’a pas pu être récupérée de façon sûre ; lance la commande directement.' ;;
+    'Assessment unavailable: filename census exceeds its in-memory limits.') _T='Évaluation indisponible : l’inventaire des fichiers dépasse les limites de mémoire.' ;;
+    'Assessment unavailable: filename census could not be read.') _T='Évaluation indisponible : l’inventaire des fichiers n’a pas pu être lu.' ;;
   esac
 }

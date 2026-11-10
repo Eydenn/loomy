@@ -2478,3 +2478,14 @@ Content boundary: structural storage; local checkpoint locators and private exec
 Unsupported provider output framing; execution boundary remains unverified.	Format de sortie du fournisseur non pris en charge ; le périmètre d’exécution reste non vérifié.
 Provider-created files: not verified; release gate pending.	Fichiers créés par le fournisseur : non vérifiés ; validation avant publication en attente.
 - Execution scratch may contain raw provider output until delegation cleanup.	- Les fichiers temporaires d’exécution peuvent contenir la sortie brute du fournisseur jusqu’au nettoyage de la délégation.
+
+# R2-T3
+Diagnostic receipt could not be saved.	Le reçu de diagnostic n’a pas pu être enregistré.
+Feedback triage unavailable: issues exceed the 1 MiB memory limit.	Tri des retours indisponible : les tickets dépassent la limite de mémoire de 1 Mio.
+Feedback triage unavailable: issues could not be read.	Tri des retours indisponible : les tickets n’ont pas pu être lus.
+Feedback suggestions unavailable: output exceeds the memory limit or could not be captured; using neutral replies.	Suggestions de réponse indisponibles : la sortie dépasse la limite de mémoire ou n’a pas pu être récupérée ; des réponses neutres sont proposées.
+Screen output exceeds the display limit (%s bytes); run the command directly.	La sortie dépasse la limite d’affichage (%s octets) ; lance la commande directement.
+Screen output contains unsupported binary data; run the command directly.	La sortie contient des données binaires non prises en charge ; lance la commande directement.
+Screen output could not be captured safely; run the command directly.	La sortie n’a pas pu être récupérée de façon sûre ; lance la commande directement.
+Assessment unavailable: filename census exceeds its in-memory limits.	Évaluation indisponible : l’inventaire des fichiers dépasse les limites de mémoire.
+Assessment unavailable: filename census could not be read.	Évaluation indisponible : l’inventaire des fichiers n’a pas pu être lu.

@@ -30,37 +30,121 @@ done
 ROOT="$(cd "$ROOT" && pwd -P)"
 cd "$ROOT" || exit 1
 
-# ---------------------------------------------------------------- file list
-# Git's view when the folder is a repository (what is really versioned), otherwise a filtered walk.
+# ---------------------------------------------------------------- filename census
+# Stream Git's view or a filtered walk once. Paths never enter a regular scratch file or an external argv.
+# Keep fixed counters, 12 sensitive/8 secret samples, and a bounded top-level directory map; overflow makes the
+# assessment unavailable, rather than silently recommending a team from a partial census.
 IS_GIT=0; git rev-parse --is-inside-work-tree >/dev/null 2>&1 && [[ "$(cd "$(git rev-parse --show-toplevel)" && pwd -P)" == "$ROOT" ]] && IS_GIT=1
-FILES="$(mktemp "${TMPDIR:-/tmp}/loomy-assess.XXXXXX")"; trap 'rm -f "$FILES"' EXIT
-if (( IS_GIT )); then
-  git ls-files -co --exclude-standard 2>/dev/null >"$FILES"
-else
-  find . -type f ! -path './.git/*' ! -path '*/node_modules/*' ! -path '*/.venv/*' ! -path '*/vendor/*' \
-    ! -path '*/dist/*' ! -path '*/build/*' ! -path '*/target/*' 2>/dev/null | sed 's|^\./||' >"$FILES"
+_assess_file_names() {
+  if (( IS_GIT )); then
+    git ls-files -coz --exclude-standard 2>/dev/null
+  else
+    find . -type f ! -path './.git/*' ! -path '*/node_modules/*' ! -path '*/.venv/*' ! -path '*/vendor/*' \
+      ! -path '*/dist/*' ! -path '*/build/*' ! -path '*/target/*' -print0 2>/dev/null
+  fi
+}
+_assess_census() {
+  perl -MJSON::PP -MEncode -MI18N::Langinfo=langinfo,CODESET -e '
+    my $is_git=shift;
+    my ($path_cap,$dir_cap,$dir_bytes_cap,$counter_cap)=(4096,4096,262144,2147483647);
+    my (%dirs,%langs,@sensitive,@secrets); my ($dir_bytes,$bad)=(0,0);
+    my %out=(N_FILES=>0,N_TESTS=>0,N_DOCS=>0,ADRS=>0,N_SENS=>0,PAYMENTS=>0,TODO_N=>0);
+    my %language=(ts=>"TypeScript",tsx=>"TypeScript",js=>"JavaScript",jsx=>"JavaScript",mjs=>"JavaScript",cjs=>"JavaScript",
+      py=>"Python",rb=>"Ruby",go=>"Go",rs=>"Rust",java=>"Java",kt=>"Kotlin",kts=>"Kotlin",swift=>"Swift",
+      m=>"Objective-C",mm=>"Objective-C",c=>"C",h=>"C",cc=>"C++",cpp=>"C++",cxx=>"C++",hpp=>"C++",cs=>"C#",
+      php=>"PHP",dart=>"Dart",scala=>"Scala",ex=>"Elixir",exs=>"Elixir",sh=>"Shell",bash=>"Shell",zsh=>"Shell",
+      vue=>"Vue",svelte=>"Svelte",lua=>"Lua",sql=>"SQL",css=>"CSS",scss=>"CSS",sass=>"CSS",less=>"CSS",html=>"HTML",htm=>"HTML");
+    my $sensitive=qr/(auth|login|session|passw|payment|billing|stripe|checkout|secret|crypt|token|oauth|jwt|migration|admin|permission|rbac|acl)/i;
+    my $encoding=langinfo(CODESET); $encoding="UTF-8" unless Encode::find_encoding($encoding);
+
+    # grep -Ihc -w -E parity: count each matching line once, defer the count until EOF, discard a whole binary
+    # file, and retain only a six-character word sentinel across 64 Ki-character reads (including huge lines).
+    sub todo_lines {
+      my ($path)=@_; open my $source,"<:encoding($encoding)",$path or return 0;
+      my ($count,$hit,$word,$binary)=(0,0,"",0);
+      { no warnings "utf8";
+        while (1) {
+          my $n=read($source,my $chunk,65536); last unless defined($n) && $n;
+          $binary=1 if index($chunk,"\0")>=0;
+          for my $part (split /([^[:alnum:]_]+)/,$chunk) {
+            if ($part =~ /\A[[:alnum:]_]/) { $word=substr($word.$part,0,6); next }
+            $hit=1 if $word =~ /\A(?:TODO|FIXME|HACK|XXX)\z/; $word="";
+            if (index($part,"\n")>=0) { $count+=$hit; $hit=0 }
+          }
+          if ($count>$counter_cap) { $bad=1; last }
+        }
+      }
+      close $source;
+      $hit=1 if $word =~ /\A(?:TODO|FIXME|HACK|XXX)\z/;
+      return $binary ? 0 : $count+$hit;
+    }
+    sub accept_path {
+      my ($path)=@_; $path =~ s{\A\./}{};
+      return if $path =~ m{\A(?:\.loomy/|START\.md\z|\.claude/settings\.json\z|\.codex/hooks\.json\z)};
+      $out{N_FILES}++;
+      $out{N_TESTS}++ if $path =~ m{(^|/)(tests?|__tests__|spec)/|[._-](test|spec)\.[a-z]+\z|_test\.(go|py)\z|\Atest_.*\.py\z|/test_[^/]*\.py\z};
+      $out{N_DOCS}++ if $path =~ m{\Adocs?/.*\.(md|mdx|rst|txt)\z};
+      $out{ADRS}++ if $path =~ m{(adr|decisions?)/.*\.md\z};
+      if ($path =~ /\.([A-Za-z0-9]*)\z/) { my $lang=$language{lc $1}; $langs{$lang}++ if defined $lang }
+      if ($path =~ m{\A([^/]+)/}) {
+        my $dir=$1;
+        if (!exists $dirs{$dir}) {
+          $dir_bytes+=length($dir);
+          if (keys(%dirs)>=$dir_cap || $dir_bytes>$dir_bytes_cap) { $bad=1; return }
+        }
+        $dirs{$dir}++;
+      }
+      if ($path =~ $sensitive) {
+        $out{N_SENS}++;
+        push @sensitive,$path if @sensitive<12 && $path !~ /\.(png|jpe?g|gif|svg|lock)\z/;
+      }
+      if ($path =~ m{(^|/)(\.env(\..+)?|.*\.pem|id_rsa|id_ed25519|.*\.p12|.*\.key|credentials\.json|secrets?\.(ya?ml|json))\z}
+          && $path !~ /\.env\.(example|sample|template)\z/) { push @secrets,$path if @secrets<8 }
+      $out{PAYMENTS}=1 if $path =~ /(payment|billing|stripe|checkout)/i;
+      $out{TODO_N}+=todo_lines($path) unless $is_git;
+      $bad=1 if grep {$_>$counter_cap} values %out;
+    }
+    my $pending="";
+    while (1) {
+      my $n=sysread(STDIN,my $chunk,65536); exit 91 unless defined $n; last unless $n;
+      next if $bad;
+      $pending.=$chunk;
+      while ((my $end=index($pending,"\0"))>=0) {
+        if ($end>$path_cap) { $bad=1; last }
+        my $path=substr($pending,0,$end,""); substr($pending,0,1,"");
+        accept_path($path); last if $bad;
+      }
+      $bad=1 if length($pending)>$path_cap;
+      $pending="" if $bad;
+    }
+    exit 90 if $bad || length($pending);
+    my @langs=sort {$langs{$b}<=>$langs{$a} || $b cmp $a} keys %langs; splice @langs,6 if @langs>6;
+    $out{LANGS}=join("\n",map {"$langs{$_} $_"} @langs);
+    $out{SENS}=join(", ",map {"`$_`"} @sensitive); $out{SECRETS}=join(", ",map {"`$_`"} @secrets);
+    my @dirs=sort {$dirs{$b}<=>$dirs{$a} || $b cmp $a} keys %dirs; splice @dirs,12 if @dirs>12;
+    $out{STRUCTURE}=join("\n",map {"$dirs{$_} $_/"} @dirs);
+    # ASCII JSON preserves filename bytes through Bash, including non-ASCII names, without passing them in argv.
+    my $json=JSON::PP->new->canonical->ascii->encode(\%out); exit 90 if length($json)>1048576;
+    print $json or exit 91;
+  ' "$IS_GIT"
+}
+_assess_census_value() {
+  builtin printf '%s' "$CENSUS" | perl -MJSON::PP -e 'local $/; my $data=decode_json(<STDIN>); print $data->{$ARGV[0]}//""' "$1"
+}
+CENSUS=""; census_rc=0
+CENSUS="$(_assess_file_names | _assess_census)" || census_rc=$?
+if (( census_rc )); then
+  if (( census_rc == 90 )); then t "Assessment unavailable: filename census exceeds its in-memory limits." >&2
+  else t "Assessment unavailable: filename census could not be read." >&2; fi
+  echo >&2; exit 1
 fi
-# Loomy's own files don't describe the project.
-grep -vE '^(\.loomy/|START\.md$|\.claude/settings\.json$|\.codex/hooks\.json$)' "$FILES" >"$FILES.f" 2>/dev/null; mv "$FILES.f" "$FILES"
-N_FILES="$(wc -l <"$FILES" | tr -d ' ')"
+N_FILES="$(_assess_census_value N_FILES)"
 
 has() { [[ -e "$ROOT/$1" ]]; }
-count_re() { grep -cE "$1" "$FILES" 2>/dev/null || true; }
 bullet() { printf -- '- %s\n' "$*"; }
 
 # ---------------------------------------------------------------- languages
-lang_of_ext() {
-  case "$1" in
-    ts|tsx) echo TypeScript ;; js|jsx|mjs|cjs) echo JavaScript ;; py) echo Python ;; rb) echo Ruby ;; go) echo Go ;;
-    rs) echo Rust ;; java) echo Java ;; kt|kts) echo Kotlin ;; swift) echo Swift ;; m|mm) echo Objective-C ;;
-    c|h) echo C ;; cc|cpp|cxx|hpp) echo C++ ;; cs) echo C# ;; php) echo PHP ;; dart) echo Dart ;; scala) echo Scala ;;
-    ex|exs) echo Elixir ;; sh|bash|zsh) echo Shell ;; vue) echo Vue ;; svelte) echo Svelte ;; lua) echo Lua ;;
-    sql) echo SQL ;; css|scss|sass|less) echo CSS ;; html|htm) echo HTML ;; *) echo "" ;;
-  esac
-}
-LANGS="$(sed -n 's/.*\.\([A-Za-z0-9]*\)$/\1/p' "$FILES" | tr 'A-Z' 'a-z' | sort | uniq -c | sort -rn |
-  while read -r n ext; do l="$(lang_of_ext "$ext")"; [[ -n "$l" ]] && echo "$n $l"; done |
-  awk '{ c[$2] += $1 } END { for (k in c) print c[k], k }' | sort -rn | head -6)"
+LANGS="$(_assess_census_value LANGS)"
 LANG_LINE="$(printf '%s\n' "$LANGS" | awk 'NF { printf "%s%s (%s)", (NR > 1 ? ", " : ""), $2, $1 }')"
 MAIN_LANG="$(printf '%s\n' "$LANGS" | awk 'NF { print $2; exit }')"
 
@@ -156,14 +240,14 @@ for f in .editorconfig tsconfig.json .eslintrc .eslintrc.js .eslintrc.json .esli
 done
 
 # ---------------------------------------------------------------- tests, CI, docs
-N_TESTS="$(count_re '(^|/)(tests?|__tests__|spec)/|[._-](test|spec)\.[a-z]+$|_test\.(go|py)$|^test_.*\.py$|/test_[^/]*\.py$')"
+N_TESTS="$(_assess_census_value N_TESTS)"
 CI=""; for f in .github/workflows .gitlab-ci.yml .circleci Jenkinsfile azure-pipelines.yml .travis.yml bitbucket-pipelines.yml; do
   has "$f" && CI="${CI:+$CI, }\`$f\`"
 done
 [[ -d .github/workflows ]] && CI="$CI ($(find .github/workflows -name '*.y*ml' | wc -l | tr -d ' ') workflow(s))"
 README=""; for f in README.md README.rst README.txt README; do has "$f" && { README="\`$f\` ($(wc -l <"$f" | tr -d ' ') lines)"; break; }; done
-N_DOCS="$(count_re '^docs?/.*\.(md|mdx|rst|txt)$')"
-ADRS="$(count_re '(adr|decisions?)/.*\.md$')"
+N_DOCS="$(_assess_census_value N_DOCS)"
+ADRS="$(_assess_census_value ADRS)"
 
 # ---------------------------------------------------------------- Git history
 GIT_LINES=()
@@ -188,23 +272,21 @@ if (( IS_GIT )) && git rev-parse HEAD >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------- sensitive areas, debt, risks
-SENS="$(grep -iE '(auth|login|session|passw|payment|billing|stripe|checkout|secret|crypt|token|oauth|jwt|migration|admin|permission|rbac|acl)' "$FILES" |
-  grep -vE '\.(png|jpe?g|gif|svg|lock)$' | head -12 | awk '{ printf "%s`%s`", (NR > 1 ? ", " : ""), $0 }')"
-N_SENS="$(grep -ciE '(auth|login|session|passw|payment|billing|stripe|checkout|secret|crypt|token|oauth|jwt|migration|admin|permission|rbac|acl)' "$FILES" || true)"
-SECRETS="$(grep -E '(^|/)(\.env(\..+)?|.*\.pem|id_rsa|id_ed25519|.*\.p12|.*\.key|credentials\.json|secrets?\.(ya?ml|json))$' "$FILES" | grep -vE '\.env\.(example|sample|template)$' | head -8 |
-  awk '{ printf "%s`%s`", (NR > 1 ? ", " : ""), $0 }')"
+SENS="$(_assess_census_value SENS)"
+N_SENS="$(_assess_census_value N_SENS)"
+SECRETS="$(_assess_census_value SECRETS)"
 if (( IS_GIT )); then
   TODO_N="$(git grep -I -c -w -E 'TODO|FIXME|HACK|XXX' -- . ':!.loomy' ':!START.md' 2>/dev/null | awk -F: '{ s += $NF } END { print s + 0 }')"
   TODO_TOP="$(git grep -I -c -w -E 'TODO|FIXME|HACK|XXX' -- . ':!.loomy' ':!START.md' 2>/dev/null | sort -t: -k2 -rn | head -5 | awk -F: '{ printf "%s`%s` (%s)", (NR > 1 ? ", " : ""), $1, $2 }')"
   # Sizes from Git's index (fast on large repositories, safe with spaces in names).
   BIG="$(git ls-tree -r -l HEAD 2>/dev/null | awk -F '\t' -v mb="$(t "MB")" '{ split($1, a, " "); if (a[4] + 0 > 1048576) printf "%s`%s` (%.1f %s)", (n++ ? ", " : ""), $2, a[4] / 1048576, mb }' | cut -c1-400)"
 else
-  TODO_N="$(tr '\n' '\0' <"$FILES" | xargs -0 grep -I -hc -w -E 'TODO|FIXME|HACK|XXX' 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')"; TODO_TOP=""; BIG=""
+  TODO_N="$(_assess_census_value TODO_N)"; TODO_TOP=""; BIG=""
 fi
 
 SIZE="SMALL"; (( N_FILES > 200 )) && SIZE="MEDIUM"; (( N_FILES > 2000 )) && SIZE="LARGE"
 RISK="LOW"; (( N_SENS > 0 )) && RISK="MEDIUM"; [[ -n "$SECRETS" ]] && RISK="HIGH"
-grep -qiE '(payment|billing|stripe|checkout)' "$FILES" && RISK="HIGH"
+[[ "$(_assess_census_value PAYMENTS)" == 1 ]] && RISK="HIGH"
 
 # ---------------------------------------------------------------- report
 report() {
@@ -218,7 +300,7 @@ report() {
   for d in ${DEPS[@]+"${DEPS[@]}"}; do bullet "$d"; done
   [[ -n "$LOCKS" ]] && bullet "$(t "Lock files: %s" "$LOCKS")"
   printf '\n## %s\n\n' "$(t "Structure")"
-  awk -F/ 'NF > 1 { c[$1]++ } NF == 1 { top[$1] = 1 } END { for (d in c) printf "%d %s/\n", c[d], d }' "$FILES" | sort -rn | head -12 |
+  { _assess_census_value STRUCTURE; builtin printf '\n'; } |
     while read -r n d; do bullet "$(t "\`%s\` (%s file(s))" "$d" "$n")"; done
   printf '\n## %s\n\n' "$(t "Commands found")"
   if (( ${#CMDS[@]} )); then for c in "${CMDS[@]}"; do bullet "$c"; done; else bullet "$(t "None found: ask the user, or read the README and the CI")"; fi

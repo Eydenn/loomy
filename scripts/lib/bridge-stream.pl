@@ -76,14 +76,37 @@ sub _command {
     my $out=''; while (defined(my $b=_read_chunk($h))) { $out.=$b; _fail() if length($out)>$limit }
     my $ok=close($h); return ($ok ? 0 : $? >> 8,$out);
 }
+sub _machine_id_file {
+    my ($path)=@_;
+    sysopen my $h,$path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or do {
+        return undef if $!{ENOENT} || $!{ENOTDIR} || $!{EACCES} || $!{EPERM} || $!{ELOOP};
+        _fail();
+    };
+    my $b=''; while (defined(my $s=_read_chunk($h))) { $b.=$s; _fail() if length($b)>256 }
+    _close($h); return $b;
+}
+# Missing machine-id files permit a hostname fallback; a present malformed ID is not identity.
+sub _linux_host {
+    my ($nodename,$etc,$dbus)=@_; my $id=defined($etc) ? $etc : $dbus;
+    if (defined($id)) { $id =~ s/\n\z//; _fail() unless $id =~ /\A[0-9A-Fa-f]{32}\z/; return 'linux:'.lc($id) }
+    _fail() unless defined($nodename) && length($nodename) && length($nodename)<=255
+        && $nodename !~ /[\x00-\x1f\x7f]/;
+    return $nodename;
+}
+sub _pid_namespace {
+    my $namespace=readlink('/proc/self/ns/pid') // _fail();
+    _fail() unless $namespace =~ /\Apid:\[[0-9]+\]\z/; return $namespace;
+}
 sub _machine {
-    my (undef,$host)=uname(); _fail() unless defined($host) && length($host) && length($host)<=255;
+    my (undef,$host)=uname();
     my ($boot,$namespace);
     if ($^O eq 'linux') {
+        my $id=_machine_id_file('/etc/machine-id');
+        my $fallback=defined($id) ? undef : _machine_id_file('/var/lib/dbus/machine-id');
+        $host=_linux_host($host,$id,$fallback);
         $boot=_bounded_file('/proc/sys/kernel/random/boot_id',256); chomp $boot;
         _fail() unless $boot =~ /\A[0-9a-f-]{36}\z/;
-        $namespace=readlink('/proc/self/ns/pid') // _fail();
-        _fail() unless $namespace =~ /\Apid:\[[0-9]+\]\z/;
+        $namespace=_pid_namespace();
     } elsif ($^O eq 'darwin') {
         # The nodename follows the network and a wall-clock derived boot time shifts with a clock step; neither is identity.
         # The boot-session UUID and the kernel host UUID are stable for the whole boot.
@@ -154,6 +177,40 @@ sub _has_acl {
     if ($^O eq 'darwin') { my ($rc,$t)=_command(65536,'/bin/ls','-lde',$real); _fail() if $rc; return _acl_listing($t) }
     my ($rc,$t)=_command(4096,'/bin/ls','-ld',$real); _fail() if $rc; return $t =~ /\A\S{10}\+/ ? 1 : 0;
 }
+sub _account_home {
+    my @pw=getpwuid($<); _fail() unless @pw && defined($pw[7]) && $pw[7] =~ m{\A/};
+    return $pw[7];
+}
+sub _home_sync_names {
+    my ($home)=@_; opendir my $d,$home or _fail(); my @names;
+    while (defined(my $n=readdir($d))) {
+        push @names,$n if $n =~ /\A(?:OneDrive[^\/\x00-\x1f\x7f]*|Google Drive[^\/\x00-\x1f\x7f]*)\z/;
+    }
+    closedir($d) or _fail(); return @names;
+}
+sub _icloud_xattr_listing {
+    my ($listing)=@_;
+    return $listing =~ /^com\.apple\.(?:icloud(?:\.|$)|CloudDocs(?:\.|$)|fileprovider(?:\.|$))/im ? 1 : 0;
+}
+sub _icloud_directory {
+    my ($path)=@_; my $target=readlink($path);
+    return 1 if defined($target) && $target =~ m{(?:\A|/)Library/Mobile Documents(?:/|\z)};
+    return 0 unless $^O eq 'darwin';
+    my ($rc,$listing)=_command(65536,'/usr/bin/xattr',$path); _fail() if $rc;
+    return _icloud_xattr_listing($listing);
+}
+# The callbacks keep the home-directory policy testable without reading a user's cloud roots.
+sub _sync_path_blocked {
+    my ($real,$home,$resolve,$list_home,$icloud)=@_;
+    my @roots=('Library/Mobile Documents','Library/CloudStorage','Nextcloud','Sync','Box','pCloudDrive','Dropbox','OneDrive','Google Drive');
+    push @roots,grep { /\A(?:OneDrive[^\/\x00-\x1f\x7f]*|Google Drive[^\/\x00-\x1f\x7f]*)\z/ } $list_home->($home);
+    for my $p (@roots) { my $r=$resolve->("$home/$p"); return 1 if defined($r) && _under($real,$r) }
+    for my $p ('Desktop','Documents') {
+        my $path="$home/$p"; my $r=$resolve->($path);
+        return 1 if defined($r) && _under($real,$r) && $icloud->($path);
+    }
+    return 0;
+}
 sub _base {
     my ($root)=@_; $root=abs_path($root)//_fail();
     _fail() if $root =~ /[\x00-\x1f\x7f]/;
@@ -186,12 +243,8 @@ sub _base {
     for my $p ("$root/.loomy", "$root/.loomy/logs") {
         my $r=abs_path($p); _fail() if defined($r) && _under($real,$r);
     }
-    # Common home sync roots are excluded even when they are outside this project.
-    my @pw=getpwuid($<); _fail() unless @pw && defined($pw[7]);
-    for my $p ('Library/Mobile Documents','Library/CloudStorage','Dropbox','Google Drive','OneDrive') {
-        my $r=abs_path($pw[7]."/$p");
-        _fail() if defined($r) && _under($real,$r);
-    }
+    # Account identity, never an inherited HOME value, selects the excluded sync roots.
+    _fail() if _sync_path_blocked($real,_account_home(),sub {abs_path($_[0])},\&_home_sync_names,\&_icloud_directory);
     sysopen my $h,$real,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or _fail();
     my @f=stat($h); _fail() unless _same_inode(\@s,\@f) && _matches(\@f,_idstat(\@s),'dir');
     return ($real,$h,_idstat(\@f),$root);
@@ -321,20 +374,33 @@ sub _cleanup_locked {
     _tree_cleanup($leaf,1,1); _tree_cleanup($leaf,1,0);
     chdir($cwd) or _fail(); _close($cwd); _close($base);
 }
-# The helper records the provider leader (also its process-group ID) right after fork. A cleaner
+# The starting record precedes RUNNING and fork; it is never evidence that workers are gone.
+# The helper records the provider leader (also its process-group ID) before releasing exec. A cleaner
 # trusts "no workers" only when the group is proven gone: ESRCH on the group, or a leader whose
 # start time differs (a group ID cannot be reused while any member exists).
+sub _provider_starting {
+    my ($ctx)=@_; my $h=_open_member($ctx,'provider',1);
+    _write($h,$JSON->encode({version=>1,state=>'starting'})); _finish_member($ctx,'provider',$h);
+}
+sub _provider_record_started {
+    my ($ctx,$pid,$watchdog)=@_; my $birth=eval {_birth($pid)};
+    my $h=_open_member($ctx,'provider',1);
+    _write($h,$JSON->encode({version=>1,state=>'running',pid=>0+$pid,pgid=>0+$pid,watchdog=>0+$watchdog,birth=>$birth}));
+    _finish_member($ctx,'provider',$h);
+}
 sub _provider_record {
     my ($ctx)=@_; my $h=_open_member($ctx,'provider',0); my $b='';
     while (defined(my $c=_read_chunk($h))) { $b.=$c; _fail() if length($b)>4096 }
     _finish_member($ctx,'provider',$h); return undef unless length $b;
     my $r=eval {$JSON->decode($b)};
+    return $r if ref($r) eq 'HASH' && ($r->{version}//0)==1 && ($r->{state}//'') eq 'starting' && keys(%$r)==2;
     _fail() unless ref($r) eq 'HASH' && defined($r->{pid}) && $r->{pid} =~ /\A[1-9][0-9]{0,9}\z/
         && defined($r->{pgid}) && $r->{pgid} =~ /\A[1-9][0-9]{0,9}\z/ && (!defined($r->{birth}) || _valid_birth($r->{birth}));
     return $r;
 }
 sub _provider_gone {
-    my ($r)=@_; return 1 unless $r;
+    my ($r)=@_; return 0 unless ref($r) eq 'HASH' && ($r->{state}//'running') eq 'running'
+        && defined($r->{pid}) && defined($r->{pgid});
     if (!kill(0,-$r->{pgid})) { return 1 if $!{ESRCH}; die "provider process group could not be verified\n" }
     my $now=_birth($r->{pid});
     return 1 if defined($now) && defined($r->{birth}) && $now ne $r->{birth};
@@ -408,16 +474,20 @@ sub create {
         mkdir("$dir/config",0700) or _fail(); my @cs=lstat("$dir/config");
         my @ls=stat($lock); my $meta={version=>2,uid=>$<,pid=>0+$sponsor,birth=>$sb,sponsor=>0+$sponsor,sponsor_birth=>$sb,
             %$machine,root=>$realroot,base=>$base,base_identity=>$bid,directory=>_idstat(\@ds),lock=>_idstat(\@ls),config=>_idstat(\@cs),files=>\%ids};
-        sysopen my $mh,"$dir/metadata",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or _fail(); my @ms=stat($mh);
-        my $raw=$JSON->encode($meta); _write($mh,$raw); _close($mh);
-        _write($lock,$JSON->encode({metadata=>_idstat(\@ms),sha256=>sha256_hex($raw)}));
-        $ctx={dir=>$dir,meta=>$meta,lock=>$lock,metadata_identity=>_idstat(\@ms)};
-        _check_dir($base,$bid); _check_dir($dir,$meta->{directory});
+        # Publish metadata only after the never-started proof is complete. A valid lease
+        # cannot contain the empty initial quiescence marker left by an interrupted create.
+        $ctx={dir=>$dir,meta=>$meta,lock=>$lock};
         _set_quiescent($ctx,1);
         my $initial=_open_member($ctx,'run-status',1);
         _write($initial,$JSON->encode({version=>1,state=>'new',transport_ok=>JSON::PP::true,
             quiescent=>JSON::PP::true,provider_status=>undef,reason=>'not-started'}));
-        _finish_member($ctx,'run-status',$initial); 1;
+        _finish_member($ctx,'run-status',$initial);
+        sysopen my $mh,"$dir/metadata",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or _fail(); my @ms=stat($mh);
+        my $raw=$JSON->encode($meta); _write($mh,$raw); _close($mh);
+        _write($lock,$JSON->encode({metadata=>_idstat(\@ms),sha256=>sha256_hex($raw)}));
+        $ctx->{metadata_identity}=_idstat(\@ms);
+        _check_dir($base,$bid); _check_dir($dir,$meta->{directory});
+        1;
     };
     umask $creation_mask;
     if (!$ok) { die $DIAG }
@@ -534,7 +604,7 @@ sub _link_observer {
 # Exactly one helper owns fork/exec, both pipes, checked consumers and waitpid.
 # Signal handlers only set state; all termination and reaping happens here.
 sub _transport {
-    my ($args,$stdout,$stderr,$alive,$timeout,$scratch,$on_start)=@_;
+    my ($args,$stdout,$stderr,$alive,$timeout,$scratch,$on_start,$may_have_workers)=@_;
     my ($pending,$interrupt)=(0,0); my %numbers=(HUP=>1,INT=>2,QUIT=>3,USR1=>10,USR2=>12,ALRM=>14,TERM=>15);
     if ($^O eq 'darwin') { @numbers{qw(USR1 USR2)}=(30,31) }
     local $SIG{PIPE}='IGNORE'; local $SIG{XFSZ}='IGNORE';
@@ -544,24 +614,38 @@ sub _transport {
     pipe(my $out_r,my $out_w) or die "provider pipe could not be created\n";
     pipe(my $err_r,my $err_w) or die "provider pipe could not be created\n";
     pipe(my $life_r,my $life_w) or die "provider pipe could not be created\n";
-    my $pid=fork(); die "provider process could not be started\n" unless defined($pid);
+    pipe(my $start_r,my $start_w) or die "provider pipe could not be created\n";
+    my %transport_fd=map {fileno($_)=>1} ($out_r,$out_w,$err_r,$err_w,$life_r,$life_w,$start_r,$start_w);
+    $$may_have_workers=1 if $may_have_workers;
+    my $pid=fork();
+    if (!defined($pid)) { $$may_have_workers=0 if $may_have_workers; die "provider process could not be started\n" }
     if (!$pid) {
         $SIG{$_}='DEFAULT' for keys %numbers;
-        POSIX::close(9); _provider_environment($scratch); umask 0077;
-        close($out_r); close($err_r); close($life_r); close($life_w);
+        # Probe mode has no owner on FD 9, so a new pipe may legitimately occupy it.
+        POSIX::close(9) unless $transport_fd{9}; _provider_environment($scratch); umask 0077;
+        close($out_r); close($err_r); close($life_r); close($life_w); close($start_w);
         open STDIN,'<','/dev/null' or POSIX::_exit(127);
         open STDOUT,'>&',$out_w or POSIX::_exit(127);
         open STDERR,'>&',$err_w or POSIX::_exit(127);
         close($out_w); close($err_w);
         setpgid(0,0)==0 or POSIX::_exit(127);
+        # Before this byte, a helper crash closes the gate and exec cannot occur.
+        # After it, the persisted leader and its watchdog cover the provider group.
+        my ($go,$n)=('',undef);
+        while (1) { $n=sysread($start_r,$go,1); last if defined($n) || !$!{EINTR} }
+        close($start_r); POSIX::_exit(127) unless defined($n) && $n==1 && $go eq 'S';
         exec {$args->[0]} @$args or POSIX::_exit(127);
     }
-    close($out_w); close($err_w);
+    close($out_w); close($err_w); close($start_r);
     # The child also calls setpgid before exec, covering either side of the race.
     setpgid($pid,$pid);
     my $wd=fork();
-    if (!defined($wd)) { _signal_group('KILL',$pid); waitpid($pid,0); die "provider watchdog could not be started\n" }
-    if (!$wd) { close($out_r); close($err_r); close($life_w); _watchdog($life_r,$pid) }
+    if (!defined($wd)) {
+        close($start_w); _signal_group('KILL',$pid); waitpid($pid,0);
+        $$may_have_workers=0 if $may_have_workers && eval {!_group_alive($pid)};
+        die "provider watchdog could not be started\n";
+    }
+    if (!$wd) { close($out_r); close($err_r); close($life_w); close($start_w); _watchdog($life_r,$pid) }
     close($life_r);
     my $disarmed=0;
     my $disarm=sub {
@@ -581,6 +665,9 @@ sub _transport {
     };
     my $ok=eval {
         $on_start->($pid,$wd) if $on_start;
+        my $released=syswrite($start_w,'S');
+        die "provider start gate could not be released\n" unless defined($released) && $released==1;
+        _close($start_w); undef $start_w;
         while (1) {
             my $now=_mono();
             $stop->('signal',$pending) if $pending;
@@ -607,6 +694,7 @@ sub _transport {
         1;
     };
     unless ($ok) {
+        close($start_w) if $start_w;
         $failed=1; $reason||=($@ =~ /execution stream (?:write|close) failed/ ? 'storage' : 'transport');
         _signal_group('TERM',$pid); my $until=_mono()+2;
         while (_mono()<$until) {
@@ -640,14 +728,11 @@ sub run {
     my $operation=_operation_lock($ctx); _fail() unless _quiescent($ctx);
     my $args=_arguments(); my $observe=_link_observer($family);
     my $out=_open_member($ctx,'events',1); my $err=_open_member($ctx,'stderr',1);
+    _provider_starting($ctx);
     _set_quiescent($ctx,0);
     my $status=_open_member($ctx,'run-status',1); _finish_member($ctx,'run-status',$status);
-    my $record=sub {
-        my ($pid,$watchdog)=@_; my $birth=eval {_birth($pid)};
-        my $h=_open_member($ctx,'provider',1);
-        _write($h,$JSON->encode({version=>1,pid=>0+$pid,pgid=>0+$pid,watchdog=>0+$watchdog,birth=>$birth}));
-        _finish_member($ctx,'provider',$h);
-    };
+    my $record=sub {_provider_record_started($ctx,@_)};
+    my $may_have_workers=0;
     my $s=eval {_transport($args,sub {_write($out,$_[0]); $observe->($_[0],0)},sub {_write($err,$_[0])},
         do {
             # Cheap liveness every tick; the (process-spawning on macOS) birth check only every 2 s.
@@ -657,8 +742,10 @@ sub run {
                 return 1 if _mono()-$checked<2; $checked=_mono();
                 return (_birth($ctx->{meta}{pid})//'') eq $ctx->{meta}{birth};
             }
-        },0,$ctx->{dir},$record)};
-    $s||={version=>1,transport_ok=>JSON::PP::false,quiescent=>JSON::PP::true,reason=>'start-failed',provider_status=>undef};
+        },0,$ctx->{dir},$record,\$may_have_workers)};
+    # An exception after fork cannot manufacture a stopped-workers proof.
+    $s||={version=>1,transport_ok=>JSON::PP::false,
+        quiescent=>$may_have_workers ? JSON::PP::false : JSON::PP::true,reason=>'start-failed',provider_status=>undef};
     eval {$observe->('',1)};
     for my $pair (['events',$out],['stderr',$err]) {
         eval {_finish_member($ctx,@$pair);1} or do {$s->{transport_ok}=JSON::PP::false; $s->{reason}='storage'};
@@ -859,19 +946,35 @@ sub parse_handles {
 # Provider text shown to the user: C0/C1 controls (except \n and \t) are removed so an escape
 # sequence in provider output cannot drive the terminal. Invalid UTF-8 bytes become '?'.
 sub _clean_diag {
-    my ($state,$bytes,$final)=@_; my $buf=$state->{carry}.$bytes; $state->{carry}=''; my $out='';
-    while (length $buf) {
-        my $rest=$buf; my $chars=decode('UTF-8',$rest,FB_QUIET);
-        $chars =~ s/[\x00-\x08\x0b-\x1f\x7f-\x9f]//g; $out.=encode('UTF-8',$chars);
-        $buf=$rest; last unless length $buf;
-        if (!$final && length($buf)<4) { $state->{carry}=$buf; last }
-        $buf=substr($buf,1); $out.='?';
+    my ($state,$bytes,$final)=@_; my $buf=($state->{carry}//'').$bytes; $state->{carry}='';
+    if (!$final) {
+        # Only a valid incomplete code point can cross a read boundary (at most three bytes).
+        my $tail=substr($buf,length($buf)>3 ? -3 : 0);
+        if ($tail =~ /(
+            [\xc2-\xdf] | \xe0[\xa0-\xbf]? | [\xe1-\xec\xee-\xef][\x80-\xbf]? | \xed[\x80-\x9f]?
+            | \xf0(?:[\x90-\xbf][\x80-\xbf]?)? | [\xf1-\xf3][\x80-\xbf]{0,2} | \xf4(?:[\x80-\x8f][\x80-\xbf]?)?
+        )\z/x) { $state->{carry}=$1; substr($buf,-length($1),length($1),'') }
     }
-    return $out;
+    # One scan replaces each invalid byte. Re-decoding and copying a shrinking suffix
+    # per invalid byte would make a diagnostic filled with invalid UTF-8 quadratic.
+    $buf =~ s{
+        ([\x09\x0a\x20-\x7e]+ | \xc2[\xa0-\xbf] | [\xc3-\xdf][\x80-\xbf]
+            | \xe0[\xa0-\xbf][\x80-\xbf] | [\xe1-\xec\xee-\xef][\x80-\xbf]{2} | \xed[\x80-\x9f][\x80-\xbf]
+            | \xf0[\x90-\xbf][\x80-\xbf]{2} | [\xf1-\xf3][\x80-\xbf]{3} | \xf4[\x80-\x8f][\x80-\xbf]{2})
+        | ([\x00-\x08\x0b-\x1f\x7f]+ | \xc2[\x80-\x9f]) | (.)
+    }{defined($1) ? $1 : defined($2) ? '' : '?'}gsex;
+    return $buf;
 }
 sub _sanitize_stream {
-    my ($in,$out)=@_; my $state={carry=>''};
-    while (defined(my $b=_read_chunk($in))) { my $c=_clean_diag($state,$b,0); _write($out,$c) if length $c }
+    my ($in,$out,$limit)=@_; $limit//=$ERROR_LIMIT;
+    _fail() unless $limit =~ /\A[0-9]+\z/ && $limit<=$ERROR_LIMIT;
+    my $state={carry=>''}; my $left=$limit;
+    # The budget counts raw input bytes; neither reading nor sanitizing scans the tail.
+    while ($left) {
+        my $b=''; my $n=sysread($in,$b,$left>$CHUNK ? $CHUNK : $left);
+        die "execution stream read failed\n" unless defined($n); last unless $n; $left-=$n;
+        my $c=_clean_diag($state,$b,0); _write($out,$c) if length $c;
+    }
     my $c=_clean_diag($state,'',1); _write($out,$c) if length $c;
 }
 sub _read_stream {

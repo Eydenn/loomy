@@ -9,7 +9,7 @@ use File::Temp qw(tempdir tempfile);
 use FindBin;
 use JSON::PP ();
 use POSIX ();
-use Time::HiRes qw(sleep);
+use Time::HiRes qw(sleep clock_gettime CLOCK_PROCESS_CPUTIME_ID);
 
 my $REPO=abs_path("$FindBin::Bin/../..");
 require "$REPO/scripts/lib/bridge-stream.pl";
@@ -44,8 +44,11 @@ sub produce {
     }
     if ($family eq 'codex') {
         die "missing producer outfile\n" unless defined $outfile;
-        sysopen my $last,$outfile,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600 or die "producer output open failed\n";
-        repeat_bytes($last,$size,0); close($last) or die "producer output close failed\n";
+        # Scratch-free availability probes request only the stream, with no -o file.
+        if (length($outfile)) {
+            sysopen my $last,$outfile,O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600 or die "producer output open failed\n";
+            repeat_bytes($last,$size,0); close($last) or die "producer output close failed\n";
+        }
         emit(\*STDOUT,"{\"type\":\"thread.started\",\"thread_id\":\"synthetic-session\"}\n");
         if ($scenario eq 'oversize-meta') { emit(\*STDOUT,'{"'.('k'x257).'":0}'); return 0 }
         emit(\*STDOUT,'{"type":"item.completed","item":{"type":"agent_message","text":"');
@@ -101,6 +104,16 @@ sub parse_bench {
 }
 if (($ARGV[0]//'') eq '--produce') { shift @ARGV; my $rc=produce(@ARGV); close STDOUT or exit 1; exit $rc }
 if (($ARGV[0]//'') eq '--parse-bench') { shift @ARGV; parse_bench(@ARGV); exit 0 }
+if (($ARGV[0]//'') eq '--transport-without-owner') {
+    # Fresh interpreter: there are no stale PerlIO objects for these closed FDs.
+    POSIX::close($_) for 3..255;
+    my ($answer,$diagnostics)=('','');
+    my $status=eval { Loomy::BridgeStream::_transport([$^X,'-e','print "OK"'],
+        sub { $answer.=$_[0] },sub { $diagnostics.=$_[0] },undef,3) };
+    exit 2 if $@;
+    emit(\*STDOUT,$JSON->encode({status=>$status,answer=>$answer,diagnostics=>$diagnostics}));
+    close(STDOUT) or exit 2; exit 0;
+}
 if (($ARGV[0]//'') eq '--identity-cli') {
     shift @ARGV;
     my $script=shift @ARGV;
@@ -112,12 +125,18 @@ if (($ARGV[0]//'') eq '--identity-cli') {
     }
     no warnings 'redefine';
     local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
-    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "fixture:$p" : undef };
+    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "linux:$p" : undef };
+    local *Loomy::BridgeStream::_account_home=sub { $ENV{HOME}//die "missing synthetic home\n" };
     my $cleanup=\&Loomy::BridgeStream::_cleanup;
     local *Loomy::BridgeStream::_cleanup=sub {
         die "synthetic cleanup failure\n" if ($ENV{LOOMY_FIXTURE_FAULT}//'') eq 'cleanup';
         return $cleanup->(@_);
     };
+    if (($ARGV[0]//'') eq 'run' && length($ENV{LOOMY_FIXTURE_HELPER_PID}//'')) {
+        sysopen my $pid_file,$ENV{LOOMY_FIXTURE_HELPER_PID},O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600
+            or die "synthetic helper PID open failed\n";
+        emit($pid_file,"$$\n"); close($pid_file) or die "synthetic helper PID close failed\n";
+    }
     local $SIG{PIPE}='IGNORE'; local $SIG{XFSZ}='IGNORE';
     my $rc=eval {Loomy::BridgeStream::_cli()};
     if ($@) { print STDERR "Synthetic execution stream failed safely.\n"; exit 1 }
@@ -127,6 +146,7 @@ if (($ARGV[0]//'') eq '--identity-cli') {
 my ($repo,$work)=@ARGV; die "usage: fixture REPO WORK\n" unless defined $work;
 $repo=abs_path($repo)//die "missing repo\n"; die "wrong repo\n" unless $repo eq $REPO;
 make_path($work,{mode=>0700}); my $count=0;
+my $synthetic_home="$work/synthetic-home"; mkdir($synthetic_home,0700) or die $!;
 sub check { my ($ok,$label)=@_; die "FAIL $label\n" unless $ok; ++$count }
 my $valid='{"type":"result","is_error":false,"result":"hello\\n\\u65e5\\ud83d\\ude80","usage":{"input_tokens":120,"cache_read_input_tokens":80,"output_tokens":40},"total_cost_usd":0.0123}';
 my ($f,$out,$err)=parse_case($work,'unicode','claude',$valid);
@@ -173,6 +193,7 @@ my $base="$work/private-base"; my $project="$work/project"; mkdir($base,0700) or
     no warnings 'redefine';
     local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
     local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return kill(0,$p) ? "linux:$p" : undef };
+    local *Loomy::BridgeStream::_account_home=sub { $synthetic_home };
     local $ENV{TMPDIR}=$base;
     my $sponsor=$$; pipe(my $read,my $write) or die $!; my $maker=fork(); die $! unless defined $maker;
     if (!$maker) { close $read; open STDOUT,'>&',$write or exit 1; close $write; my $rc=eval {Loomy::BridgeStream::create($project,$sponsor)}; exit($@ ? 1 : $rc) }
@@ -227,7 +248,10 @@ sub make_lease {
     return ($d,$own);
 }
 # Identity must survive hostname, time zone and clock changes made while a delegation runs.
-{
+my $native_identity=eval { Loomy::BridgeStream::_machine(); die "missing native process birth\n" unless defined(Loomy::BridgeStream::_birth($$)); 1 };
+if (!$native_identity) {
+    print "# NOT VERIFIED: native machine and process identity probes are unavailable in this venue; localized regressions still run.\n";
+} else {
     my $rbase="$work/real-base"; my $rproject="$work/real-project"; mkdir($rbase,0700) or die $!; mkdir($rproject,0700) or die $!;
     my ($dir,$own)=make_lease($rproject,$rbase);
     my $ctx=Loomy::BridgeStream::_metadata($dir,1);
@@ -246,15 +270,276 @@ sub make_lease {
     check(defined($b1) && $b1 eq $b2,'process birth is independent of the time zone');
     Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); check(!-e $dir,'real lease cleaned');
 }
-# Quiescence is a fixed-size in-place record; provider group proof; residue recovery; disk-full run.
+# --- R2-T2d: inherited TMPDIR must stay outside every recognized sync root ---
 {
     no warnings 'redefine';
+    local $^O='darwin';
+    my $home="$work/sync-home"; my $sync_project="$work/sync-project";
+    mkdir($home,0700) && mkdir($sync_project,0700) or die $!;
+    my $account_home=$home; my $icloud_marker='';
+    local *Loomy::BridgeStream::_account_home=sub { $account_home };
+    local *Loomy::BridgeStream::_local_filesystem=sub { 1 };
+    local *Loomy::BridgeStream::_has_acl=sub { 0 };
+    local *Loomy::BridgeStream::_command=sub {
+        my ($limit,@args)=@_;
+        die "unexpected synthetic sync-policy command\n" unless $args[0] eq '/usr/bin/xattr';
+        return (0,$args[-1] eq $icloud_marker ? "user.unrelated\nCom.Apple.iCloud\n" : "user.unrelated\n");
+    };
+    my $base_allowed=sub {
+        my ($candidate)=@_; local $ENV{TMPDIR}=$candidate; my @answer;
+        my $ok=eval { @answer=Loomy::BridgeStream::_base($sync_project); 1 };
+        close($answer[1]) or die $! if $ok;
+        return $ok ? 1 : 0;
+    };
+    for my $root ('Library/Mobile Documents','Library/CloudStorage','Nextcloud','Sync','Box','pCloudDrive','Dropbox',
+            'OneDrive','OneDrive - Personal','OneDriveCompany','Google Drive','Google Drive - Workspace','Google DriveTeam') {
+        my $candidate="$home/$root/runtime"; make_path($candidate,{mode=>0700});
+        check(!$base_allowed->($candidate),"inherited TMPDIR under $root refuses without fallback");
+    }
+    for my $root ('Local Runtime','Nextcloudish','Syncing','Boxed','Dropboxish') {
+        my $candidate="$home/$root/runtime"; make_path($candidate,{mode=>0700});
+        check($base_allowed->($candidate),"ordinary private $root directory stays eligible");
+    }
+    check(Loomy::BridgeStream::_icloud_xattr_listing("user.unrelated\ncom.apple.icloud\n")
+        && Loomy::BridgeStream::_icloud_xattr_listing("user.unrelated\nCOM.APPLE.CLOUDDOCS\n")
+        && !Loomy::BridgeStream::_icloud_xattr_listing("user.unrelated\nuser.com.apple.icloud\n"),
+        'iCloud xattr names are matched case-insensitively on any complete listing line');
+    for my $root ('Desktop','Documents') {
+        my $candidate="$home/$root/runtime"; make_path($candidate,{mode=>0700});
+        $icloud_marker=''; check($base_allowed->($candidate),"unmarked local $root is eligible");
+        $icloud_marker="$home/$root";
+        check(Loomy::BridgeStream::_icloud_directory($icloud_marker),"$root iCloud xattr is detected by the native probe adapter");
+        check(!$base_allowed->($candidate),"inherited TMPDIR in iCloud $root refuses without fallback");
+    }
+    $icloud_marker='';
+    my $linked="$work/linked-sync-home"; mkdir($linked,0700) or die $!;
+    for my $root ('Desktop','Documents') {
+        my $target="$linked/Library/Mobile Documents/com~apple~CloudDocs/$root";
+        make_path("$target/runtime",{mode=>0700});
+        my $link=$root eq 'Desktop' ? $target : "Library/Mobile Documents/com~apple~CloudDocs/$root";
+        symlink($link,"$linked/$root") or die $!;
+        check(Loomy::BridgeStream::_icloud_directory("$linked/$root"),"$root Mobile Documents symlink target is detected");
+        $account_home=$linked;
+        check(!$base_allowed->("$linked/$root/runtime") && !$base_allowed->("$target/runtime"),
+            "inherited TMPDIR through $root symlink or its canonical iCloud target refuses");
+    }
+    check(Loomy::BridgeStream::_sync_path_blocked('/synthetic/icloud/runtime',$home,
+        sub { $_[0] eq "$home/Desktop" ? '/synthetic/icloud' : undef },sub { () },sub { $_[0] eq "$home/Desktop" }),
+        'iCloud policy rejects the canonical Desktop target even outside the usual named roots');
+}
+# The full Linux identity branch runs on any venue using localized native probes.
+{
+    no warnings 'redefine';
+    local $^O='linux';
+    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return defined($p) && $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "linux:$p" : undef };
+    local *Loomy::BridgeStream::_account_home=sub { $synthetic_home };
+    local *Loomy::BridgeStream::_local_filesystem=sub { 1 };
+    local *Loomy::BridgeStream::_has_acl=sub { 0 };
+    local *Loomy::BridgeStream::_icloud_directory=sub { 0 };
+    for my $source ('etc','dbus') {
+        my $nodename='fixture-before-network-change';
+        my $machine_id=$source eq 'etc' ? '0123456789ABCDEF0123456789ABCDEF' : 'FEDCBA9876543210FEDCBA9876543210';
+        my $boot='11111111-2222-3333-4444-555555555555'; my @probes;
+        local *Loomy::BridgeStream::uname=sub { ('Linux',$nodename,'','','') };
+        local *Loomy::BridgeStream::_machine_id_file=sub {
+            my ($path)=@_; push @probes,$path;
+            return $source eq 'etc' ? "$machine_id\n" : undef if $path eq '/etc/machine-id';
+            return $machine_id if $path eq '/var/lib/dbus/machine-id';
+            die "unexpected synthetic machine-id path\n";
+        };
+        local *Loomy::BridgeStream::_bounded_file=sub {
+            die "unexpected synthetic boot-id path\n" unless $_[0] eq '/proc/sys/kernel/random/boot_id' && $_[1]==256;
+            return "$boot\n";
+        };
+        local *Loomy::BridgeStream::_pid_namespace=sub { 'pid:[424242]' };
+        my $before=Loomy::BridgeStream::_machine();
+        check($before->{host} eq 'linux:'.lc($machine_id) && $before->{boot} eq $boot && $before->{namespace} eq 'pid:[424242]',
+            "Linux $source machine-id, boot_id and PID namespace form the native identity");
+        check(join(',',@probes) eq ($source eq 'etc' ? '/etc/machine-id' : '/etc/machine-id,/var/lib/dbus/machine-id'),
+            "Linux $source identity uses the expected machine-id path sequence");
+        my $lbase="$work/linux-$source-base"; my $lproject="$work/linux-$source-project";
+        mkdir($lbase,0700) && mkdir($lproject,0700) or die $!;
+        my ($dir,$own)=make_lease($lproject,$lbase); my $ctx=Loomy::BridgeStream::_metadata($dir,1);
+        $nodename='fixture-after-network-change';
+        my $after=Loomy::BridgeStream::_machine();
+        my $again=eval { Loomy::BridgeStream::_metadata($dir,1) };
+        check($JSON->encode($before) eq $JSON->encode($after) && $again && $again->{meta}{host} eq $before->{host},
+            "Linux $source machine-id lease survives a hostname change");
+        $boot='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+        my $wrong_boot=eval { Loomy::BridgeStream::_metadata($dir,1); 1 };
+        check(!$wrong_boot,"Linux $source machine-id does not hide a changed boot_id");
+        $boot='11111111-2222-3333-4444-555555555555';
+        Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); close($again->{lock}) if $again;
+        check(!-e $dir,"Linux $source synthetic identity lease cleaned");
+    }
+    check(Loomy::BridgeStream::_linux_host('fixture-host',undef,undef) eq 'fixture-host','Linux hostname fallback applies only when both machine-id files are unavailable');
+    for my $bad ('','invalid-id',('a'x32)."\n\n",('a'x31)) {
+        my $ok=eval { Loomy::BridgeStream::_linux_host('fixture-host',$bad,'b'x32); 1 };
+        check(!$ok,'a present malformed primary machine-id refuses instead of using another identity');
+    }
+}
+# --- R2-T2d: bounded diagnostic filtering and linear invalid-byte handling ---
+{
+    for my $encoded ("\xc3\xa9","\xe6\x97\xa5","\xf0\x9f\x9a\x80") {
+        for my $split (1..length($encoded)-1) {
+            my $state={carry=>''};
+            my $head=substr($encoded,0,$split);
+            my $out=Loomy::BridgeStream::_clean_diag($state,"a$head",0);
+            check($out eq 'a' && $state->{carry} eq $head,'incomplete UTF-8 prefix is carried without replacement');
+            $out.=Loomy::BridgeStream::_clean_diag($state,substr($encoded,$split)."b\0\t\r\n\x7f\xc2\x9b",1);
+            check($out eq "a${encoded}b\t\n" && $state->{carry} eq '','completed UTF-8 is preserved and terminal controls are removed');
+        }
+    }
+    my $state={carry=>''};
+    my $invalid=Loomy::BridgeStream::_clean_diag($state,"\xff\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80",1);
+    check($invalid eq '?'x10 && $state->{carry} eq '','each invalid UTF-8 byte has one printable replacement');
+    $state={carry=>''};
+    my $tail=Loomy::BridgeStream::_clean_diag($state,"\xe6\x97",0);
+    $tail.=Loomy::BridgeStream::_clean_diag($state,'',1);
+    check($tail eq '??' && $state->{carry} eq '','final truncated UTF-8 is flushed without losing bytes');
+
+    my $relay="$work/diagnostic-relay"; mkdir($relay,0700) or die $!;
+    my $input=newfile($relay,'input',"\xff"x(3*$Loomy::BridgeStream::ERROR_LIMIT));
+    my $output=newfile($relay,'output');
+    Loomy::BridgeStream::_sanitize_stream($input,$output);
+    check(contents($output) eq '?'x$Loomy::BridgeStream::ERROR_LIMIT,'diagnostic relay has a default 64 KiB raw-input and printable-output bound');
+    check(sysseek($input,0,1)==$Loomy::BridgeStream::ERROR_LIMIT,'diagnostic relay stops reading at its byte limit');
+    seek($input,0,0) or die $!; truncate($output,0) && seek($output,0,0) or die $!;
+    Loomy::BridgeStream::_sanitize_stream($input,$output,31);
+    check(contents($output) eq '?'x31 && sysseek($input,0,1)==31,'explicit diagnostic relay bound applies before reading or filtering');
+    seek($input,0,0) or die $!; truncate($output,0) && seek($output,0,0) or die $!;
+    Loomy::BridgeStream::_sanitize_stream($input,$output,0);
+    check(contents($output) eq '' && sysseek($input,0,1)==0,'zero diagnostic relay bound does not read the provider stream');
+
+    # Process CPU time avoids scheduler pauses. Cumulative batches keep the
+    # smaller baseline measurable; medians tolerate one noisy sample.
+    my $small="\xff"x65536; my $large="\xff"x1048576;
+    my $measure=sub {
+        my ($bytes,$repetitions)=@_; my $last='';
+        my $start=clock_gettime(CLOCK_PROCESS_CPUTIME_ID);
+        for (1..$repetitions) { $last=Loomy::BridgeStream::_clean_diag({carry=>''},$bytes,1) }
+        my $seconds=(clock_gettime(CLOCK_PROCESS_CPUTIME_ID)-$start)/$repetitions;
+        check($last eq '?'x length($bytes),'timed invalid-byte filtering preserves every replacement');
+        return $seconds;
+    };
+    local $SIG{ALRM}=sub { die "FAIL invalid-byte diagnostic filtering exceeded the 20-second safety deadline\n" };
+    alarm 20;
+    my $warm=$measure->($small,1);
+    my $repetitions=int(0.12/($warm || 0.000001))+1;
+    $repetitions=128 if $repetitions>128; $repetitions=2 if $repetitions<2;
+    my $large_repetitions=int($repetitions/16)+1;
+    my (@short,@long);
+    for (1..3) { push @short,$measure->($small,$repetitions); push @long,$measure->($large,$large_repetitions) }
+    alarm 0;
+    @short=sort {$a<=>$b} @short; @long=sort {$a<=>$b} @long;
+    my $growth=$long[1]/($short[1] || 0.000001);
+    printf "# Invalid UTF-8 diagnostic CPU: 64 KiB %.6fs; 1 MiB %.6fs; growth %.2fx (16x input).\n",$short[1],$long[1],$growth;
+    check($growth<64,'invalid-byte diagnostic filtering scales below quadratic growth');
+    check($long[1]<5,'one MiB of invalid diagnostics has a bounded CPU cost');
+}
+# With no owner lock on FD 9, the launch gate itself can receive that descriptor.
+{
+    open my $report,'-|',$^X,abs_path(__FILE__),'--transport-without-owner' or die $!;
+    my $wire=do { local $/; <$report> }; my $closed=close($report);
+    my $facts=eval { $JSON->decode($wire) };
+    check($closed && $facts && $facts->{status}{transport_ok} && $facts->{status}{quiescent}
+        && $facts->{status}{provider_status}==0 && $facts->{answer} eq 'OK' && $facts->{diagnostics} eq '',
+        'scratch-free transport with FD 9 initially absent preserves its allocated launch gate');
+}
+# Quiescence is a fixed-size in-place record; provider group proof; residue recovery; disk-full run.
+{
+    no warnings qw(redefine once);
     local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
     local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return defined($p) && $p =~ /\A[1-9][0-9]*\z/ && kill(0,$p) ? "linux:$p" : undef };
+    local *Loomy::BridgeStream::_account_home=sub { $synthetic_home };
     my $qbase="$work/q-base"; my $qproject="$work/q-project"; mkdir($qbase,0700) or die $!; mkdir($qproject,0700) or die $!;
     my ($dir,$own)=make_lease($qproject,$qbase); my $ctx=Loomy::BridgeStream::_metadata($dir,1);
     Loomy::BridgeStream::_set_quiescent($ctx,0); my $size0=(stat("$dir/quiescent"))[7];
     Loomy::BridgeStream::_set_quiescent($ctx,1); check($size0==(stat("$dir/quiescent"))[7] && Loomy::BridgeStream::_quiescent($ctx),'quiescence marker is rewritten in place at a fixed size');
+    Loomy::BridgeStream::_set_quiescent($ctx,0);
+    check(!Loomy::BridgeStream::_provider_gone(undef),'an absent provider record never proves workers gone');
+    check(!Loomy::BridgeStream::_prove_quiescent($ctx,0) && !Loomy::BridgeStream::_quiescent($ctx),
+        'RUNNING with an empty provider record remains unprovable');
+    check(!Loomy::BridgeStream::_stale_quiescent($ctx),'stale cleanup cannot infer quiescence from an empty provider record');
+    Loomy::BridgeStream::_provider_starting($ctx);
+    my $starting=Loomy::BridgeStream::_provider_record($ctx);
+    check(($starting->{state}//'') eq 'starting' && !Loomy::BridgeStream::_provider_gone($starting),'a starting provider record never proves workers gone');
+    check(!Loomy::BridgeStream::_prove_quiescent($ctx,0) && !Loomy::BridgeStream::_quiescent($ctx),
+        'RUNNING with a starting provider record remains unprovable');
+    check(!Loomy::BridgeStream::_stale_quiescent($ctx),'stale cleanup preserves a starting provider record');
+
+    # Test-only synchronization stops a real helper at each launch boundary.
+    # The provider may create a canary only after exec; it must remain gated
+    # if the helper dies before the watchdog and running record are complete.
+    for my $phase ('after-fork','after-watchdog','empty-record') {
+        my $kbase="$work/kill-$phase-base"; my $kproject="$work/kill-$phase-project";
+        mkdir($kbase,0700) && mkdir($kproject,0700) or die $!;
+        my ($kdir,$kown)=make_lease($kproject,$kbase); my $kctx=Loomy::BridgeStream::_metadata($kdir,1);
+        my $canary="$work/kill-$phase-executed"; my $argv="$work/kill-$phase-args";
+        my $args=newfile($work,"kill-$phase-args",join("\0",$^X,'-e',
+            'open my $h,">",$ARGV[0] or die $!; print $h "executed\n"; close $h; sleep 30',$canary)."\0");
+        close($args) or die $!;
+        pipe(my $notice_r,my $notice_w) && pipe(my $pause_r,my $pause_w) or die $!;
+        my $helper=fork(); die $! unless defined $helper;
+        if (!$helper) {
+            close($notice_r); close($pause_w);
+            my ($provider,$watchdog,$recording)=(0,0,0); my $helper_pid=$$;
+            my $stop=sub {
+                emit($notice_w,"$provider $watchdog\n");
+                my $byte=''; sysread($pause_r,$byte,1);
+                die "synthetic launch pause released\n";
+            };
+            my $open_member=\&Loomy::BridgeStream::_open_member;
+            my $record_started=\&Loomy::BridgeStream::_provider_record_started;
+            local *Loomy::BridgeStream::setpgid=sub {
+                my $rc=POSIX::setpgid(@_);
+                if ($$==$helper_pid && $_[0]>0) { $provider=$_[0]; $stop->() if $phase eq 'after-fork' }
+                return $rc;
+            };
+            local *Loomy::BridgeStream::_provider_record_started=sub {
+                my ($c,$p,$wd)=@_; ($provider,$watchdog)=($p,$wd);
+                $stop->() if $phase eq 'after-watchdog';
+                $recording=1; my $rc=$record_started->(@_); $recording=0; return $rc;
+            };
+            local *Loomy::BridgeStream::_open_member=sub {
+                my ($c,$name,$write)=@_; my $h=$open_member->(@_);
+                $stop->() if $$==$helper_pid && $phase eq 'empty-record' && $recording && $name eq 'provider' && $write;
+                return $h;
+            };
+            open(STDIN,'<',$argv) or POSIX::_exit(2);
+            my $rc=eval { Loomy::BridgeStream::run('text',$kctx) };
+            POSIX::_exit($@ ? 2 : $rc);
+        }
+        close($notice_w); close($pause_r);
+        my @ready=IO::Select->new($notice_r)->can_read(8);
+        my $notice=@ready ? <$notice_r> : undef;
+        unless (defined($notice) && $notice =~ /\A([1-9][0-9]*) ([0-9]+)\n\z/) {
+            kill('KILL',$helper); waitpid($helper,0); die "FAIL helper did not reach $phase launch boundary\n";
+        }
+        my ($provider,$watchdog)=($1,$2);
+        sleep 0.15;
+        my $executed_before=-e $canary;
+        kill('KILL',$helper)==1 or die "helper SIGKILL failed\n";
+        waitpid($helper,0)==$helper or die "helper wait failed\n";
+        my $helper_status=$?;
+        close($notice_r); close($pause_w);
+        sleep 0.15;
+        my $executed_after=-e $canary;
+        # Teardown addresses only the exact synthetic PIDs learned above;
+        # stop them before assertions so a detected regression cannot leak a worker.
+        kill('KILL',-$provider); kill('KILL',$provider); kill('KILL',$watchdog) if $watchdog;
+        sleep 0.05;
+        check(($helper_status&127)==9,"$phase injection kills the actual helper with SIGKILL");
+        check(!$executed_before && !$executed_after,"$phase helper SIGKILL prevents provider exec");
+        my $record=Loomy::BridgeStream::_provider_record($kctx);
+        check($phase eq 'empty-record' ? !defined($record) : (($record->{state}//'') eq 'starting'),
+            "$phase leaves the expected uncommitted provider record");
+        check(!Loomy::BridgeStream::_prove_quiescent($kctx,0) && !Loomy::BridgeStream::_quiescent($kctx)
+            && !Loomy::BridgeStream::_stale_quiescent($kctx),"$phase helper SIGKILL cannot authorize scratch cleanup");
+        # Absent launch evidence stays unprovable even after those PIDs are stopped.
+        Loomy::BridgeStream::_cleanup($kctx); close($kown); close($kctx->{lock});
+        check(!-e $kdir,"$phase synthetic scratch removed after the refusal assertions");
+    }
     # A leader that exited is proven gone; a live group is not.
     my $gone=fork(); die unless defined $gone; if (!$gone) { POSIX::setpgid(0,0); POSIX::_exit(0) } waitpid($gone,0);
     check(Loomy::BridgeStream::_provider_gone({pid=>$gone,pgid=>$gone,birth=>"linux:$gone"}),'exited provider group proven gone (ESRCH)');

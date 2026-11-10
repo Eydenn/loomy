@@ -124,7 +124,7 @@ def stop_owned(process, env):
                     pass
 
 
-def stream_command(command, env, cwd, action=None, broken_output=False, slow_output=False, timeout=90):
+def stream_command(command, env, cwd, action=None, broken_output=False, slow_output=False, timeout=90, stderr_capture=None):
     process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
     totals = {'caller_bytes': 0, 'stderr_bytes': 0}
@@ -148,6 +148,8 @@ def stream_command(command, env, cwd, action=None, broken_output=False, slow_out
             totals['stderr_bytes'] += len(chunk)
             tail.extend(chunk)
             del tail[:-CHUNK]
+            if stderr_capture is not None:
+                stderr_capture.extend(chunk[:max(0, DIAGNOSTIC_LIMIT - len(stderr_capture))])
 
     def expire():
         expired.append(True)
@@ -377,7 +379,15 @@ def signal_case(provider, sig, synthetic):
             process.send_signal(sig)
             return census
 
-        result = stream_command(bridge_command(provider), env, root, action=interrupt, timeout=45)
+        command = bridge_command(provider)
+        if sig != signal.SIGKILL:
+            # Some runners ignore QUIT. Reset the tested signal before Bash starts,
+            # since a shell cannot trap a signal it inherited as ignored.
+            launch = ('import os, signal, sys\n'
+                      'signal.signal(int(sys.argv[1]), signal.SIG_DFL)\n'
+                      'os.execvpe(sys.argv[2], sys.argv[2:], os.environ)\n')
+            command = [sys.executable, '-c', launch, str(sig.value)] + command
+        result = stream_command(command, env, root, action=interrupt, timeout=45)
         if sig == signal.SIGKILL:
             assert result['exit'] == -signal.SIGKILL and result['caller_bytes'] == 0
             starts, ends = lifecycle_facts(root)
@@ -482,6 +492,73 @@ def ansi_case(provider, scenario, synthetic):
                 'passed': True}
 
 
+def success_stderr_case(invalid_utf8, synthetic):
+    """A successful Claude call relays only its first 64 KiB of filtered diagnostics."""
+    with tempfile.TemporaryDirectory(prefix='loomy-r2-stderr-', dir='/tmp') as name:
+        work = Path(name).resolve()
+        env, root = isolated_env(work, synthetic)
+        env['STUB_STREAM_BYTES'] = '13'
+        header = ERROR_CANARY.encode() + b' BEGIN\n'
+        if invalid_utf8:
+            pattern = b'\xff\xfe\x80\x00\x07\x1b[31m\x9b\xc2\x9b?\t\r\nA\xe6\x97\xa5'
+            cleaned = b'???[31m??\t\nA\xe6\x97\xa5'
+        else:
+            pattern = cleaned = b'x' * 64 + b'\n'
+        repeats, padding = divmod(CHUNK - len(header), len(pattern))
+        expected = header + b'P' * padding + cleaned * repeats
+        suffix = b'R2_DIAGNOSTIC_AFTER_LIMIT_NOT_RELAYED\n'
+        size = 2 * CAPTURE_LIMIT
+        launcher = work / 'diagnostic-bin'
+        launcher.mkdir(mode=0o700)
+        provider = launcher / 'claude'
+        provider.write_text(f'''#!{sys.executable}
+import os
+import sys
+
+def emit(block):
+    view = memoryview(block)
+    while view:
+        view = view[os.write(2, view):]
+
+if len(sys.argv) > 1 and sys.argv[1] != '--version':
+    prefix = {header!r} + b'P' * {padding} + {pattern!r} * {repeats}
+    emit(prefix)
+    emit({suffix!r})
+    remaining = {size} - len(prefix) - {len(suffix)}
+    block = {pattern!r} * ({CHUNK} // {len(pattern)})
+    while remaining:
+        piece = block[:remaining]
+        emit(piece)
+        remaining -= len(piece)
+os.execv('/bin/bash', ['/bin/bash', {str(REPO / 'tests/stubs/claude')!r}, *sys.argv[1:]])
+''')
+        provider.chmod(0o700)
+        env['PATH'] = str(launcher) + ':' + env['PATH']
+        env['LOOMY_TEST_STUBS'] += ':' + str(launcher)
+        produced = subprocess.run(['/usr/bin/perl', str(FIXTURE), '--produce', 'claude', '13', 'success'],
+                                  env=env, cwd=work, capture_output=True, check=True, timeout=20)
+        captured = bytearray()
+        started = time.monotonic()
+        result = stream_command(bridge_command('claude'), env, root, timeout=45, stderr_capture=captured)
+        terminal = assert_complete(root, env, result)
+        assert result['caller_bytes'] == len(produced.stdout) and result['caller_sha256'] == hashlib.sha256(produced.stdout).hexdigest(), 'successful result changed with large stderr'
+        assert tuple(terminal.get(key) for key in ('tokens_in', 'tokens_cached', 'tokens_out')) == (200, 80, 40), 'large stderr changed accounting'
+        assert result['stderr_bytes'] <= len(expected) + 16384, 'successful diagnostic relay not bounded'
+        assert expected in captured and captured.count(header) == 1, 'bounded diagnostic prefix changed or repeated'
+        end = captured.index(header) + len(expected)
+        assert captured[end:].startswith(b'loomy-delegate-claude: '), 'diagnostic relay exceeded its exact prefix limit'
+        assert suffix not in captured, 'diagnostics beyond the 64 KiB input limit were relayed'
+        text = captured.decode('utf-8')
+        assert not any(ord(char) < 32 and char not in '\t\n' or 127 <= ord(char) <= 159 for char in text), 'terminal controls reached stderr'
+        assert not any(alive(pid) for pid in provider_pids(env)), 'provider survived successful diagnostic relay'
+        return {'provider': 'claude', 'scenario': 'success-stderr-invalid-utf8-large' if invalid_utf8 else 'success-stderr-large',
+                'mode': 'synthetic-bridge' if synthetic else 'native-bridge-stub', 'passed': True,
+                'diagnostic_input_bytes': size, 'diagnostic_relay_bytes': len(expected),
+                'stderr_bytes': result['stderr_bytes'], 'caller_bytes': result['caller_bytes'],
+                'elapsed_s': round(time.monotonic() - started, 3), 'starts': 1, 'terminals': 1,
+                'scratch_removed': True}
+
+
 def ps_ppid(pid):
     done = subprocess.run(['/bin/ps', '-o', 'ppid=', '-p', str(pid)], capture_output=True, text=True, timeout=10)
     return int(done.stdout.strip()) if done.returncode == 0 and done.stdout.strip() else None
@@ -500,11 +577,15 @@ def kill_case(provider, target, synthetic):
         work = Path(name).resolve()
         env, root = isolated_env(work, synthetic)
         env.update(STUB_HOLD='1', STUB_STREAM_BYTES='0')
+        if synthetic:
+            env['LOOMY_FIXTURE_HELPER_PID'] = str(work / 'helper.pid')
 
         def strike(process, environment, project):
             wait_started(process, environment, project)
             (provider_pid,) = provider_pids(environment)[:1]
-            helper = ps_ppid(provider_pid)
+            # The private launcher supplies its known helper PID without a native process census.
+            helper = (int(Path(environment['LOOMY_FIXTURE_HELPER_PID']).read_text().strip())
+                      if synthetic else ps_ppid(provider_pid))
             assert helper and helper != process.pid, 'helper process not identified'
             if target == 'helper':
                 os.kill(helper, signal.SIGKILL)
@@ -525,6 +606,7 @@ def kill_case(provider, target, synthetic):
             assert result['exit'] == -signal.SIGKILL and not ends
             # Nothing was left to clean in the killed group; the next bridge start reaps it (provider proven gone).
             env.pop('STUB_HOLD')
+            env.pop('LOOMY_FIXTURE_HELPER_PID', None)
             for key in ('STUB_START_FILE', 'STUB_PID_FILE'):
                 env[key] += '.recovery'
             deadline = time.monotonic() + 15
@@ -613,6 +695,9 @@ def main():
             if provider == 'claude':
                 cases.append(('error-max-turns-envelope', lambda: error_envelope_case(args.synthetic_identity)))
                 cases.append(('ansi-ok', lambda p=provider: ansi_case(p, 'ansi-ok', args.synthetic_identity)))
+                for invalid_utf8 in (False, True):
+                    cases.append(('success-stderr-invalid-utf8-large' if invalid_utf8 else 'success-stderr-large',
+                                  lambda invalid=invalid_utf8: success_stderr_case(invalid, args.synthetic_identity)))
             for target in ('helper', 'group'):
                 cases.append((target + '-sigkill', lambda p=provider, t=target: kill_case(p, t, args.synthetic_identity)))
             for handover in (False, True):

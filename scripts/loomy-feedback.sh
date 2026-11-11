@@ -296,6 +296,7 @@ TITLE="$(t "Feedback:") $(printf '%s' "$MSG" | cut -c1-70 | feedback_escape_line
 export -n FEEDBACK_BODY
 FEEDBACK_BODY="$(body | feedback_escape)" || { ui_warn "$(t "Feedback refused: the text could not be escaped safely (over 1 MiB).")" ""; exit 1; }
 ui_section "$(t "PREVIEW")" "$(t "issue text")"
+ui_rail "${C_DIM}$(t "title: %s" "$TITLE")${C_RESET}"
 while IFS= read -r l; do ui_rail "${C_DIM}${l}${C_RESET}"; done < <(printf '%s\n' "$FEEDBACK_BODY")
 ui_print "${C_RAIL}│${C_RESET}"
 opts=(); UI_DESCS=(); codes=()

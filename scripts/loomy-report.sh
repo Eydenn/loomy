@@ -276,10 +276,10 @@ if (( MD )); then
   # replaced atomically through a private temporary file and rename; anything
   # else at that name is refused untouched.
   rc=0
-  printf '%s\n' "$MARKDOWN" | perl -MFcntl=:DEFAULT,:mode -e '
+  tightened="$(printf '%s\n' "$MARKDOWN" | perl -MFcntl=:DEFAULT,:mode -e '
     use strict; use warnings;
     my ($dir,$name,$lib)=@ARGV; require "$lib/content-policy.pl";
-    sub fail {die {code=>$_[0]}}   # 1 other, 3 existing file not ours, 4 unsafe directory
+    sub fail {die {code=>$_[0]}}   # 1 other, 3 existing file not ours, 4 unsafe directory, 5 existing report writable by others, 5 existing report writable by others
     fail(1) unless $dir =~ m{\A/} && $dir !~ /[\x00-\x1f\x7f]/
       && $name =~ /\Areport-\d{4}-\d\d-\d\d(?:-all)?\.md\z/;
     # macOS exposes these root-owned system aliases. No user-controlled link
@@ -295,7 +295,7 @@ if (( MD )); then
     my $body="";
     while (1) {my $n=sysread(STDIN,my $chunk,65536); fail(1) unless defined $n; last unless $n;
       $body.=$chunk; fail(1) if length($body)>8388608}
-    my (@chain,@created,$tmp,$tmpname,$tmp_stat,$final); my $mask=umask 0077;
+    my (@chain,@created,$tmp,$tmpname,$tmp_stat,$final,$tight); my $mask=umask 0077;
     sub same {my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1] && $a->[2]==$b->[2] && $a->[4]==$b->[4] && $a->[5]==$b->[5]}
     sub ident {my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1]}
     sub recheck {
@@ -323,7 +323,9 @@ if (( MD )); then
       $final=$parent; recheck();
       my @t=lstat($name); my $exists=scalar(@t);
       if ($exists) {
-        fail(3) unless S_ISREG($t[2]) && $t[3]==1 && $t[4]==$< && !Loomy::ContentPolicy::_dir_unsafe($t[2],$t[5],1);
+        fail(3) unless S_ISREG($t[2]) && $t[3]==1 && $t[4]==$<;
+        fail(5) if $t[2]&022;
+        $tight=(($t[2]&0777)!=0600);
         sysopen my $old,$name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or fail(3);
         my @o=stat($old); fail(3) unless ident(\@t,\@o);
       }
@@ -351,14 +353,17 @@ if (( MD )); then
       exit(ref($err) eq "HASH" ? $err->{code} : 1);
     }
     umask $mask;
-  ' "$out_dir" "${OUT##*/}" "$SCRIPT_DIR/lib" >/dev/null 2>&1 || rc=$?
+    print "tightened\n" if $tight;
+  ' "$out_dir" "${OUT##*/}" "$SCRIPT_DIR/lib" 2>/dev/null)" || rc=$?
   case "$rc" in
     0) ;;
     3) t "Markdown report refused: an existing report is not a regular file owned by you." >&2; echo >&2; exit 1 ;;
+    5) t "Markdown report refused: existing report has unsafe permissions; fix: chmod g-w,o-w %s" "$(ui_shell_quote "$(printf '%s' "${OUT/#$HOME/~}" | safe_display)")" >&2; echo >&2; exit 1 ;;
     4) t "Markdown report refused: the destination directory is unsafe (not yours, or writable by others)." >&2; echo >&2; exit 1 ;;
     *) t "Markdown report refused: the destination could not be written." >&2; echo >&2; exit 1 ;;
   esac
   ui_rail ""
+  [[ "$tightened" != tightened ]] || ui_rail "$(t "Existing report permissions tightened to 0600.")"
   ui_rail "$(t "Markdown report: %s" "$(printf '%s' "${OUT/#$HOME/~}" | safe_display)")"
 fi
 ui_end "$(t "details by day: loomy stats")"

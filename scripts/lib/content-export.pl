@@ -17,6 +17,7 @@ require "$LIB/content-policy.pl";
 my $JSON=JSON::PP->new->utf8->ascii->canonical->max_depth(32);
 my $LIMIT=65536;
 my $WINDOW=4096;          # bounded follow probes (head and tail of the consumed prefix)
+my $TITLE_LIMIT=256;      # issue title, after escaping
 my $INPUT_LIMIT=1048576;  # display/escape/preview stdin cap
 
 sub message {
@@ -133,6 +134,9 @@ sub body_json {
         my $v=$b->{$key};
         return substr($JSON->encode($b),1) unless defined($v) && !ref($v);
         my $flags=B::svref_2object(\$v)->FLAGS;
+        # A string that also carries a cached number (POK with IOK/NOK) is typed
+        # by the full encoder's own rules, never guessed here.
+        return substr($JSON->encode($b),1) if ($flags & B::SVp_POK) && ($flags & (B::SVp_IOK|B::SVp_NOK));
         if ($flags & B::SVp_POK) {
             return substr($JSON->encode($b),1) unless $v =~ /\A[\x20\x21\x23-\x5b\x5d-\x7e]*\z/;
             push @out,"\"$key\":\"$v\"";
@@ -145,7 +149,11 @@ sub body_json {
 }
 sub line {
     my ($e)=@_; my %body=%$e; my ($ts,$type)=delete @body{qw(ts type)};
-    my $scalar=sub {$_[0] =~ /\A[A-Za-z0-9_.:+-]{1,128}\z/ ? '"'.$_[0].'"' : substr($JSON->encode([$_[0]]),1,-1)};
+    my $scalar=sub {
+        my $v=$_[0];
+        return substr($JSON->encode([$v]),1,-1) if !defined($v) || ref($v) || (B::svref_2object(\$v)->FLAGS & (B::SVp_IOK|B::SVp_NOK));
+        return $v =~ /\A[A-Za-z0-9_.:+-]{1,128}\z/ ? '"'.$v.'"' : substr($JSON->encode([$v]),1,-1);
+    };
     my $prefix='{"ts":'.$scalar->($ts).',"type":'.$scalar->($type);
     $prefix.=',"id":'.$scalar->(delete $body{id}) if exists $body{id};
     return $prefix.(keys(%body) ? ','.body_json(\%body) : '}')."\n";
@@ -428,9 +436,17 @@ sub too_large {message('INPUT_TOO_LARGE','Display refused: input exceeds 1 MiB.'
 sub escape_text {
     my ($t,$single)=@_; $t=decode('UTF-8',$t,FB_DEFAULT);
     $t=~s/[\r\n\t\x{2028}\x{2029}]/ /g if $single;
-    # Visible, inert escapes: nothing here can steer a terminal or reorder text.
-    $t=~s/([\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200E}\x{200F}\x{061C}\x{2028}\x{2029}\x{e0000}-\x{e007f}])/sprintf('\\u{%04X}',ord $1)/ge;
+    # Visible, inert escapes: nothing here can steer a terminal, reorder text or hide in it.
+    $t=~s/([\p{Cf}\x{2028}\x{2029}\x{e0000}-\x{e007f}])/sprintf('\\u{%04X}',ord $1)/ge;
     $t=~s/([\x00-\x08\x0b-\x1f\x7f-\x9f])/sprintf('\\x%02X',ord $1)/ge;
+    if ($single && length($t)>$TITLE_LIMIT) {
+        # Cap after escaping, on token boundaries, with a visible marker.
+        my ($out,$n)=('',0);
+        for my $tok ($t =~ /(\\u\{[0-9A-F]+\}|\\x[0-9A-F]{2}|.)/gs) {
+            last if $n+length($tok)>$TITLE_LIMIT-5; $out.=$tok; $n+=length($tok);
+        }
+        $t=$out.'[...]';
+    }
     return encode('UTF-8',$t);
 }
 # Short project label for committable reports: derived, never the persistent identity.

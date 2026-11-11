@@ -669,6 +669,18 @@ for my $attack (qw(symlink-directory writable-directory symlink-file hardlink-fi
   is_deeply([sort grep {!/\A\.\.?\z/} do {opendir my $d,$dest or die; readdir $d}],["report-$today.md"],'no temporary file survives');
   my ($again,undef,$again_e)=cli('report',$numeric,'--md',$dest);
   is($again,0,'a third run the same day also succeeds') or diag $again_e;
+  # An owned report that others can write has its own cause and remedy; 0644 is tightened, and said so.
+  chmod 0664,$file or die; my $writable_before=bytes($file);
+  my ($ws,$wout,$we)=cli('report',$numeric,'--md',$dest);
+  isnt($ws,0,'an owned group-writable same-day report is refused');
+  like($wout.$we,qr/existing report has unsafe permissions; fix: chmod g-w,o-w '\S*report-\Q$today\E\.md'/,'the refusal names unsafe permissions and the chmod remedy');
+  unlike($wout.$we,qr/not a regular file owned by you/,'unsafe permissions do not use the ownership message');
+  is(bytes($file),$writable_before,'the unsafe-permission refusal leaves the report untouched');
+  chmod 0644,$file or die;
+  my ($ts,$tout,$te)=cli('report',$numeric,'--md',$dest);
+  is($ts,0,'an owned 0644 same-day report is replaced') or diag $te;
+  is((stat($file))[2]&0777,0600,'the replacement tightens it to 0600');
+  like($tout.$te,qr/permissions tightened to 0600/,'the tightening is reported');
 }
 # A pre-existing project ancestor (775 under umask 002) is never judged; only what the tool creates is private.
 {
@@ -898,6 +910,14 @@ for my $command (qw(display preview)) {
   unlike($big_out,qr/xxx/,"$command refusal never echoes the oversized input");
 }
 {
+  my ($zs,$zo)=command("a\xe2\x80\x8bb\xc2\xadc\xef\xbb\xbfd\xe2\x81\xa0",{},'perl',$helper,'escape');
+  is($zo,'a\\u{200B}b\\u{00AD}c\\u{FEFF}d\\u{2060}','zero-width and other format characters are visibly escaped');
+  my ($ts,$to)=command("\xe2\x80\xae" x 100,{},'perl',$helper,'escape-line');
+  cmp_ok(length($to),'<=',256,'an escaped title is capped at 256 characters');
+  like($to,qr/\[\.\.\.\]\z/,'a capped title ends with a visible marker');
+  unlike($to,qr/\\u\{[0-9A-F]{0,3}\z/,'the cap never cuts an escape in half');
+}
+{
   my ($es,$eo,$ee)=command('x' x 1048577,{},'perl',$helper,'escape');
   isnt($es,0,'escape refuses an oversized body instead of truncating it'); is($eo,'','a refused escape writes no body');
   like($ee,qr/Display refused/,'the escape refusal is visible');
@@ -974,6 +994,8 @@ for my $origin (['pipe',{}],['managed',{LOOMY_CLI_MANAGED=>1}],['hook',{LOOMY_HO
   for my $raw (@raw) {
     ++$rows; my $got=Loomy::ContentExport::fast_row($raw); my $want=eval {$full->decode($raw)};
     next unless defined $got; ++$fast;
+    # Policy regexes cache the string form of numbers (POK with IOK/NOK): the writer must still match the encoder.
+    for my $k (keys %$got) {$got->{$k} =~ /\A[0-9]/ if rand()<0.5}
     $mismatch++ unless ref($want) eq 'HASH' && $full->encode($got) eq $full->encode($want);
     $enc_mismatch++ unless Loomy::ContentExport::body_json($got) eq substr($full->encode($got),1);
   }
@@ -984,6 +1006,45 @@ for my $origin (['pipe',{}],['managed',{LOOMY_CLI_MANAGED=>1}],['hook',{LOOMY_HO
   is(Loomy::ContentExport::body_json($mixed),substr($full->encode($mixed),1),'string and numeric kinds stay distinct in the flat writer');
   for my $odd ({a=>"caf\x{e9}"},{a=>"q\"uote"},{a=>[1]},{a=>undef},{a=>1e20},{a=>JSON::PP::true()},{'a-b'=>1}) {
     is(Loomy::ContentExport::body_json($odd),substr($full->encode($odd),1),'unusual bodies fall back to the full encoder');
+  }
+}
+
+# The whole projection pipeline (project_with_policy -> line) is byte-identical to the full encoder,
+# including numeric values of validated string fields (cached string forms), with and without JSON::PP's B mode.
+{
+  my $pipe_root=project('pipeline',1);
+  my $code=q{
+    use strict; use warnings; my ($helper,$root)=@ARGV; require $helper;
+    my $full=JSON::PP->new->utf8->ascii->canonical->max_depth(32);
+    my $ref=sub {
+      my ($e)=@_; my %body=%$e; my ($ts,$type)=delete @body{qw(ts type)};
+      my $sc=sub {substr($full->encode([$_[0]]),1,-1)};
+      my $prefix='{"ts":'.$sc->($ts).',"type":'.$sc->($type);
+      $prefix.=',"id":'.$sc->(delete $body{id}) if exists $body{id};
+      return $prefix.(keys(%body) ? ','.substr($full->encode(\%body),1) : '}')."\n";
+    };
+    my $ctx=Loomy::ContentExport::context($root,'structural',0); Loomy::ContentExport::refresh($ctx);
+    my @numbers=(7,123,'0',-5,0.5,1234567890123456,12345678901234567890,1e20);
+    my ($rows,$bad)=(0,0);
+    for my $n (@numbers) {
+      for my $row (
+        qq({"ts":"2026-10-27T12:00:00Z","type":"request","id":$n,"session":$n}),
+        qq({"ts":"2026-10-27T12:00:00Z","type":"delegation","id":$n,"role":"developer","model":$n,"family":"codex","status":"ok","agent":$n,"name":$n}),
+        qq({"ts":"2026-10-27T12:00:00Z","type":"usage","scope":"lead","model":$n,"agent":$n,"tokens_in":$n,"messages":$n}),
+        qq({"ts":"2026-10-27T12:00:00Z","type":"advisor","id":$n,"model":$n,"calls":$n}),
+        qq({"ts":"2026-10-27T12:00:00Z","type":"phase","phase":"build","checkpoint_value":$n,"id":$n}),
+        qq({"ts":"2026-10-27T12:00:00Z","type":"session_observed","session":$n,"name":$n,"checkpoint_value":$n})) {
+        my $out=Loomy::ContentExport::project($ctx,$row,''); next unless $out; ++$rows;
+        ++$bad unless Loomy::ContentExport::line($out) eq $ref->($out);
+      }
+    }
+    print "rows=$rows bad=$bad\n";
+  };
+  for my $b (undef,0,1) {
+    my %env=defined($b) ? (PERL_JSON_PP_USE_B=>$b) : ();
+    my ($s,$out,$e)=command('',\%env,'perl','-e',$code,$helper,$pipe_root);
+    is($s,0,'pipeline comparison runs'.(defined($b) ? " with PERL_JSON_PP_USE_B=$b" : '')) or diag $e;
+    like($out,qr/\Arows=([1-9][0-9]+) bad=0\n\z/,'project_with_policy -> line is byte-identical to the full encoder'.(defined($b) ? " (B mode $b)" : ''));
   }
 }
 

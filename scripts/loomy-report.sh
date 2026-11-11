@@ -4,8 +4,11 @@
 #   loomy-report.sh --all        every Loomy project on this machine, side by side
 #   loomy-report.sh --md [dir]   also writes it as Markdown, to keep in the repository (docs/reports/ by default)
 # Figures come from the project log (.loomy/logs); costs are estimates at list price, tokens are exact.
-# The file holds the project name, task titles and figures: no code, no prompt, no local path.
+# The Markdown file holds project/task IDs and structural figures, never names or task titles.
 set -uo pipefail
+# Caller-exported variables must not turn local display content into a child
+# process environment after assignment.
+export -n NAME name id st phase title 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ui.sh
@@ -19,10 +22,14 @@ source "$SCRIPT_DIR/lib/phases.sh"
 # shellcheck source=lib/usage.sh
 source "$SCRIPT_DIR/lib/usage.sh"
 
+tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
+tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
+export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
+
 ROOT=""; ALL=0; MD=0; MD_DIR=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --root) ROOT="${2:-}"; shift ;;
+    --root) [[ -n "${2:-}" && "$2" != -* ]] || { t "--root requires a directory" >&2; echo >&2; exit 2; }; ROOT="$2"; shift ;;
     --all) ALL=1 ;;
     --md) MD=1; if [[ -n "${2:-}" && "${2:-}" != -* ]]; then MD_DIR="$2"; shift; fi ;;
     -h|--help) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//; s/loomy-report.sh/loomy report/g' | i18n_lines; exit 0 ;;
@@ -32,22 +39,53 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$ROOT" ]] || ROOT="$(ai_project_root)"
 ROOT="$(cd "$ROOT" 2>/dev/null && pwd -P)" || ROOT=""
-[[ -n "$ROOT" && -f "$ROOT/.loomy/brief.md" ]] && loomy_project_register "$ROOT"
 if (( ! ALL )) && [[ -z "$ROOT" || ! -d "$ROOT/.loomy" ]]; then
   t "No Loomy project here: loomy report --all for every project, or loomy init." >&2; echo >&2; exit 1
 fi
 
-# metrics <root>: one line of key=value figures read from the project's log and files.
+# Local display may keep useful authored names and titles. Content reaches the
+# formatter on stdin, never in external process arguments or an export row.
+safe_display() { perl "$SCRIPT_DIR/lib/content-export.pl" display; }
+report_field() {
+  perl "$SCRIPT_DIR/lib/content-export.pl" field "$1" "$2" 2>/dev/null || {
+    t "Report refused: project metadata could not be read safely." >&2; echo >&2; return 1;
+  }
+}
+project_name() {
+  local name
+  name="$(report_field "$1/.loomy/brief.md" name 2>/dev/null | safe_display)" || name=""
+  if [[ -n "$name" ]]; then printf '%s' "$name"; else basename "$1" | safe_display; fi
+}
+report_phase() {
+  case "$1" in
+    brief|discover|interview|propose|approve|build|verify|document|commit|retire|done|plan|review|audit|report|scope|analyze|validate|fix|unknown) printf '%s' "$1" ;;
+    *) printf '%s' unknown ;;
+  esac
+}
+report_project_id() {
+  perl -e 'require $ARGV[0]; my $p=Loomy::ContentPolicy::export_policy_snapshot($ARGV[1],"structural"); print $p->{project_id}' \
+    "$SCRIPT_DIR/lib/content-policy.pl" "$1" 2>/dev/null || {
+      t "Read-only policy unavailable: missing or invalid project identity." >&2; echo >&2; return 1;
+    }
+}
+
+# metrics <root>: allowlisted figures only. Keep the existing aggregation after
+# forcing validation/projection, independently of any legacy journal grant.
 metrics() {
-  local r="$1" name phase tasks=0 tdone=0 audits=0 reviews=0 f st
-  name="$(_ai_brief_get "$r/.loomy/brief.md" name)"; name="${name:-$(basename "$r")}"
-  phase="$(sed -n 's/^phase=//p' "$r/.loomy/state" 2>/dev/null | head -1)"
-  for f in "$r"/.loomy/tasks/*.md; do [[ -f "$f" ]] || continue; tasks=$(( tasks + 1 )); st="$(sed -n 's/^status: //p' "$f" | head -1)"; [[ "$st" == "done" ]] && tdone=$(( tdone + 1 )); done
+  local r="$1" project_id phase tasks=0 tdone=0 audits=0 reviews=0 f st
+  project_id="$(report_project_id "$r")" || return 1
+  phase="$(report_field "$r/.loomy/state" phase)" || return 1
+  phase="$(report_phase "$phase")"
+  for f in "$r"/.loomy/tasks/*.md; do
+    [[ -f "$f" ]] || continue; tasks=$(( tasks + 1 ))
+    st="$(report_field "$f" status)" || return 1
+    [[ "$st" == "done" ]] && tdone=$(( tdone + 1 ))
+  done
   for f in "$r"/.loomy/audits/*/; do [[ -d "$f" ]] && audits=$(( audits + 1 )); done
   for f in "$r"/.loomy/reviews/*.md; do [[ -f "$f" ]] && reviews=$(( reviews + 1 )); done
-  ai_journal_all "$r" | ai_journal_canonical | awk -v name="$name" -v phase="${phase:-?}" -v tasks="$tasks" -v tdone="$tdone" -v audits="$audits" -v reviews="$reviews" '
+  perl "$SCRIPT_DIR/lib/content-export.pl" history "$r" | ai_journal_canonical | awk -v project_id="$project_id" -v phase="$phase" -v tasks="$tasks" -v tdone="$tdone" -v audits="$audits" -v reviews="$reviews" '
     function field(k,   v) { if (match($0, "\"" k "\":\"[^\"]*\"")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", v); sub("\"$", "", v); return v } return "" }
-    function num(k,   v) { if (match($0, "\"" k "\":[0-9.]+")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v + 0 } return 0 }
+    function num(k,   v) { if (match($0, "\"" k "\":[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v + 0 } return 0 }
     { ts = field("ts"); if (ts != "") { if (first == "") first = ts; last = ts } }
     index($0, "\"type\":\"phase\"") { if (bs == "") bs = ts; if (index($0, "\"phase\":\"done\"")) be = ts }
     index($0, "\"type\":\"delegation\",") {
@@ -59,10 +97,14 @@ metrics() {
     END {
       roles = ""; for (k in role) if (k != "") roles = roles (roles == "" ? "" : ",") k ":" role[k]
       models = ""; for (k in model) if (k != "" && model[k] > 0) models = models (models == "" ? "" : ",") k ":" model[k]
-      printf "name=%s\tphase=%s\tfirst=%s\tlast=%s\tbs=%s\tbe=%s\tn=%d\terr=%d\tdur=%d\tcost=%.2f\ttok=%d\ttasks=%d\ttdone=%d\taudits=%d\treviews=%d\troles=%s\tmodels=%s\tadv=%d\tpaused=%d\thanded=%d\n", \
-        name, phase, first, last, bs, be, n, err, dur, cost, tok, tasks, tdone, audits, reviews, roles, models, adv, paused, handed }'
+      printf "project_id=%s\tphase=%s\tfirst=%s\tlast=%s\tbs=%s\tbe=%s\tn=%d\terr=%d\tdur=%d\tcost=%.2f\ttok=%d\ttasks=%d\ttdone=%d\taudits=%d\treviews=%d\troles=%s\tmodels=%s\tadv=%d\tpaused=%d\thanded=%d\n", \
+        project_id, phase, first, last, bs, be, n, err, dur, cost, tok, tasks, tdone, audits, reviews, roles, models, adv, paused, handed }'
 }
 kv() { printf '%s\n' "$1" | tr '\t' '\n' | sed -n "s/^$2=//p" | head -1; }
+# A model ID may contain colons; only the final colon separates its count.
+dimension_rows() {
+  tr ',' '\n' | awk 'match($0, /:[0-9]+$/) { print substr($0, RSTART + 1) "\t" substr($0, 1, RSTART - 1) }' | sort -k1,1rn
+}
 dur_label() { local d="${1:-0}"; if (( d >= 3600 )); then printf '%d h %02d min' $(( d / 3600 )) $(( d % 3600 / 60 )); elif (( d >= 60 )); then printf '%d min' $(( d / 60 )); else printf '%d s' "$d"; fi; }
 span() { local a b; a="$(ai_ts_epoch "$1")"; b="$(ai_ts_epoch "$2")"; [[ -n "$a" && -n "$b" ]] && (( b >= a )) && dur_label $(( b - a )); }
 
@@ -76,19 +118,28 @@ else
   PROJECTS=("$ROOT")
 fi
 
+ROWS=()
+for p in "${PROJECTS[@]}"; do
+  row="$(metrics "$p")" || exit 1
+  ROWS+=("$row")
+done
+TASK_FILES=()
+if (( ! ALL )); then
+  for f in "$ROOT"/.loomy/tasks/*.md; do [[ ! -f "$f" ]] || TASK_FILES+=("$f"); done
+fi
+
 ui_clear
 if (( ALL )); then ui_banner "$(t "Report")" "${C_RESET}${C_TITLE}$(t "%s project(s)" "${#PROJECTS[@]}")${C_RESET}"
-else ui_banner "$(t "Report")" "${C_RESET}${C_TITLE}$(kv "$(metrics "$ROOT")" name)${C_RESET}${C_DIM} · ${ROOT/#$HOME/~}"; fi
-
-ROWS=()
-for p in "${PROJECTS[@]}"; do ROWS+=("$(metrics "$p")"); done
+else ui_banner "$(t "Report")" "${C_RESET}${C_TITLE}$(project_name "$ROOT")${C_RESET}${C_DIM} · $(printf '%s' "${ROOT/#$HOME/~}" | safe_display)"; fi
 
 if (( ALL )); then
   ui_section "$(t "PROJECTS")"
   tn=0; tc=0; tt=0
+  row_index=0
   for m in "${ROWS[@]}"; do
     ph="$(kv "$m" phase)"; [[ "$ph" == "done" ]] && ph="$(t "set up")" || ph="$(loomy_phase_label "$ph")"
-    _ui_pad "$(kv "$m" name)" 22
+    _ui_pad "$(project_name "${PROJECTS[$row_index]}")" 22
+    row_index=$(( row_index + 1 ))
     ui_rail "${C_BOLD}${UI_PADDED}${C_RESET} $ph · $(t "%s task(s)" "$(kv "$m" tasks)") · $(t "%s delegation(s)" "$(kv "$m" n)") · $(ai_tokens_label "$(kv "$m" tok)") $(t "tokens") · \$$(kv "$m" cost) ${C_DIM}· $(t "last activity %s" "$(kv "$m" last | cut -c1-10)")${C_RESET}"
     tn=$(( tn + $(kv "$m" n) )); tt=$(( tt + $(kv "$m" tok) )); tc="$(awk -v a="$tc" -v b="$(kv "$m" cost)" 'BEGIN { printf "%.2f", a + b }')"
   done
@@ -105,32 +156,38 @@ else
   ui_kv "$(t "Reviews")" "$(kv "$m" reviews) · $(t "Audits"): $(kv "$m" audits)"
   ui_section "$(t "DELEGATIONS")"
   ui_kv "$(t "Total")" "$(kv "$m" n) · $(t "%s failed" "$(kv "$m" err)") · $(t "%s paused" "$(kv "$m" paused)") · $(t "%s handed over" "$(kv "$m" handed)") · $(t "working time %s" "$(dur_label "$(kv "$m" dur)")")"
-  ui_kv "$(t "By role")" "$(kv "$m" roles | tr ',' '\n' | sort -t: -k2 -rn | head -6 | sed 's/:/ /' | paste -sd ',' - | sed 's/,/ · /g')"
+  ui_kv "$(t "By role")" "$(kv "$m" roles | dimension_rows | head -6 | awk -F '\t' '{print $2 " " $1}' | paste -sd ',' - | sed 's/,/ · /g')"
   (( $(kv "$m" adv) > 0 )) && ui_kv "$(t "Advisor")" "$(t "%s consultation(s)" "$(kv "$m" adv)")"
-  ui_kv "$(t "By model")" "$(kv "$m" models | tr ',' '\n' | sort -t: -k2 -rn | head -6 | sed 's/:/ /' | paste -sd ',' - | sed 's/,/ · /g')"
+  ui_kv "$(t "By model")" "$(kv "$m" models | dimension_rows | head -6 | awk -F '\t' '{print $2 " " $1}' | paste -sd ',' - | sed 's/,/ · /g')"
   ui_section "$(t "USAGE")"
   ui_kv "Tokens" "$(ai_tokens_label "$(kv "$m" tok)")"
   ui_kv "$(t "Cost")" "\$$(kv "$m" cost) ${C_DIM}($(t "list price, estimate; with a subscription, the quota is what counts: loomy stats"))${C_RESET}"
-  if ls "$ROOT"/.loomy/tasks/*.md >/dev/null 2>&1; then
+  if (( ${#TASK_FILES[@]} )); then
     ui_section "$(t "LATEST TASKS")"
-    while IFS= read -r f; do
-      st="$(sed -n 's/^status: //p' "$f" | head -1)"; mk="${C_DIM}·${C_RESET}"; [[ "$st" == "done" ]] && mk="${C_GREEN}✓${C_RESET}"
-      ui_rail "$mk #$(sed -n 's/^id: //p' "$f" | head -1)  $(sed -n 's/^title: //p' "$f" | head -1)  ${C_DIM}$(loomy_phase_label "$st")${C_RESET}"
-    done < <(ls -r "$ROOT"/.loomy/tasks/*.md | head -8)
+    shown=0
+    for (( task_index=${#TASK_FILES[@]}-1; task_index>=0 && shown<8; task_index-- )); do
+      f="${TASK_FILES[$task_index]}"; shown=$(( shown + 1 ))
+      st="$(report_field "$f" status)" || exit 1; st="$(report_phase "$st")"
+      id="$(report_field "$f" id | safe_display)" || exit 1
+      title="$(report_field "$f" title | safe_display)" || exit 1
+      mk="${C_DIM}·${C_RESET}"; [[ "$st" == "done" ]] && mk="${C_GREEN}✓${C_RESET}"
+      ui_rail "$mk #$id  $title  ${C_DIM}$(loomy_phase_label "$st")${C_RESET}"
+    done
   fi
 fi
 
 # ---------------------------------------------------------------- Markdown file
-# A Markdown report, to keep in the repository (docs/reports/ by default) or share as is.
+# An explicit structural artifact, separate from the useful local human view.
 if (( MD )); then
   if [[ -n "$MD_DIR" ]]; then out_dir="$MD_DIR"
   elif (( ALL )); then out_dir="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/reports"
   else out_dir="$ROOT/docs/reports"; fi
   [[ "$out_dir" == /* ]] || out_dir="${ROOT:-$PWD}/$out_dir"
-  mkdir -p "$out_dir" || { t "Error: cannot create %s" "$out_dir" >&2; echo >&2; exit 1; }
   OUT="$out_dir/report-$(date +%Y-%m-%d)$( (( ALL )) && echo "-all").md"
-  md_cell() { printf '%s' "$1" | tr '|\n' '/ '; }
-  {
+  md_cell() {
+    printf '%s' "$1" | perl -CSDA -pe 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g; s/([\\`*_\[\]{}()|])/\\$1/g; s/[\r\n\t\x{2028}\x{2029}]/ /g'
+  }
+  render_markdown() {
     if (( ALL )); then
       echo "# $(t "Loomy projects")"; echo
       echo "_$(t "Loomy report") · $(date '+%Y-%m-%d %H:%M')_"; echo
@@ -138,11 +195,11 @@ if (( MD )); then
       echo "|---|---|---|---|---|---|---|"
       for m in "${ROWS[@]}"; do
         ph="$(kv "$m" phase)"; [[ "$ph" == "done" ]] && ph="$(t "set up")" || ph="$(loomy_phase_label "$ph")"
-        echo "| $(md_cell "$(kv "$m" name)") | $ph | $(kv "$m" tasks) | $(kv "$m" n) | $(ai_tokens_label "$(kv "$m" tok)") | \$$(kv "$m" cost) | $(kv "$m" last | cut -c1-10) |"
+        echo "| $(md_cell "$(kv "$m" project_id)") | $(md_cell "$ph") | $(kv "$m" tasks) | $(kv "$m" n) | $(ai_tokens_label "$(kv "$m" tok)") | \$$(kv "$m" cost) | $(kv "$m" last | cut -c1-10) |"
       done
     else
       m="${ROWS[0]}"
-      echo "# $(md_cell "$(kv "$m" name)") · $(t "Loomy report")"; echo
+      echo "# $(md_cell "$(kv "$m" project_id)") · $(t "Loomy report")"; echo
       echo "_$(date '+%Y-%m-%d %H:%M') · $(t "from %s to %s" "$(kv "$m" first | cut -c1-10)" "$(kv "$m" last | cut -c1-10)")_"; echo
       ph="$(kv "$m" phase)"; b="$(span "$(kv "$m" bs)" "$(kv "$m" be)")"
       echo "| | |"; echo "|---|---|"
@@ -157,25 +214,108 @@ if (( MD )); then
       echo
       for dim in roles models; do
         [[ -n "$(kv "$m" "$dim")" ]] || continue
-        echo "## $( [[ $dim == roles ]] && t "By role" || t "By model")"; echo
-        echo "| $( [[ $dim == roles ]] && t "Role" || t "Model") | $(t "Delegations") |"; echo "|---|---|"
-        kv "$m" "$dim" | tr ',' '\n' | sort -t: -k2 -rn | while IFS=: read -r k c; do [[ -n "$k" ]] && echo "| $(md_cell "$k") | $c |"; done
+        if [[ "$dim" == roles ]]; then heading="$(t "By role")"; label="$(t "Role")"; else heading="$(t "By model")"; label="$(t "Model")"; fi
+        echo "## $heading"; echo
+        echo "| $label | $(t "Delegations") |"; echo "|---|---|"
+        kv "$m" "$dim" | dimension_rows | while IFS=$'\t' read -r c k; do [[ -n "$k" ]] && echo "| $(md_cell "$k") | $c |"; done
         echo
       done
-      if ls "$ROOT"/.loomy/tasks/*.md >/dev/null 2>&1; then
+      if (( ${#TASK_FILES[@]} )); then
         echo "## $(t "Tasks")"; echo
-        echo "| # | $(t "Task") | $(t "Phase") |"; echo "|---|---|---|"
-        while IFS= read -r f; do
-          st="$(sed -n 's/^status: //p' "$f" | head -1)"
-          echo "| $(sed -n 's/^id: //p' "$f" | head -1) | $(md_cell "$(sed -n 's/^title: //p' "$f" | head -1)") | $( [[ "$st" == "done" ]] && echo "✓ ")$(loomy_phase_label "$st") |"
-        done < <(ls -r "$ROOT"/.loomy/tasks/*.md | head -30)
+        echo "| # | $(t "Phase") |"; echo "|---|---|"
+        shown=0
+        for (( task_index=${#TASK_FILES[@]}-1; task_index>=0 && shown<30; task_index-- )); do
+          f="${TASK_FILES[$task_index]}"; shown=$(( shown + 1 ))
+          # Authored task files use numeric IDs. An invalid ID or arbitrary
+          # status cannot smuggle a title, path or Markdown into this export.
+          id="$(report_field "$f" id)" || return 1; [[ "$id" =~ ^[0-9]{1,18}$ ]] || continue
+          st="$(report_field "$f" status)" || return 1; st="$(report_phase "$st")"
+          echo "| $id | $( [[ "$st" == "done" ]] && echo "✓ ")$(md_cell "$(loomy_phase_label "$st")") |"
+        done
         echo
       fi
     fi
     echo "---"; echo
     echo "_$(t "Costs are estimates at list price; with a subscription, the quota is what counts. Generated by Loomy.")_"
-  } >"$OUT"
+  }
+
+  # Recheck the existing identities before rendering. Snapshot reads never
+  # create, repair or register a project, including on this explicit path.
+  row_index=0
+  for p in "${PROJECTS[@]}"; do
+    project_id="$(report_project_id "$p")" || exit 1
+    [[ "$project_id" == "$(kv "${ROWS[$row_index]}" project_id)" ]] || {
+      t "Read-only policy unavailable: missing or invalid project identity." >&2; echo >&2; exit 1;
+    }
+    row_index=$(( row_index + 1 ))
+  done
+  MARKDOWN="$(render_markdown)" || exit 1
+
+  # O_EXCL protects old reports (including symlinks/hardlinks/FIFOs). Walk and
+  # pin every directory through file descriptors, verify the chain again, and
+  # create new directories/files privately even under a permissive umask.
+  if ! printf '%s\n' "$MARKDOWN" | perl -MFcntl=:DEFAULT,:mode -e '
+    use strict; use warnings;
+    my ($dir,$name)=@ARGV;
+    die "report destination unavailable\n" unless $dir =~ m{\A/} && $dir !~ /[\x00-\x1f\x7f]/
+      && $name =~ /\Areport-\d{4}-\d\d-\d\d(?:-all)?\.md\z/;
+    # macOS exposes these root-owned system aliases. No user-controlled link
+    # or destination component is followed by the directory walk below.
+    for my $alias (qw(tmp var)) {
+      next unless $dir =~ m{\A/$alias(?:/|\z)} && -l "/$alias";
+      my @s=lstat("/$alias"); my $to=readlink("/$alias")//"";
+      die "report destination unavailable\n" unless $s[4]==0 && ($to eq "private/$alias" || $to eq "/private/$alias");
+      $dir =~ s{\A/$alias(?=/|\z)}{/private/$alias};
+    }
+    my @parts=grep {length && $_ ne "."} split m{/},$dir;
+    die "report destination unavailable\n" if grep {$_ eq ".."} @parts;
+    my $body="";
+    while (1) {my $n=sysread(STDIN,my $chunk,65536); die "report input unavailable\n" unless defined $n; last unless $n;
+      $body.=$chunk; die "report input unavailable\n" if length($body)>8388608}
+    my (@chain,@created,$file,$file_stat,$final); my $mask=umask 0077;
+    sub same {my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1] && $a->[2]==$b->[2] && $a->[4]==$b->[4] && $a->[5]==$b->[5]}
+    sub recheck {
+      for my $link (@chain) {chdir $link->[0] or die "report destination changed\n";
+        my @s=lstat($link->[1]); die "report destination changed\n" unless same(\@s,$link->[2])}
+      chdir $final or die "report destination changed\n";
+    }
+    my $ok=eval {
+      sysopen my $parent,"/",O_RDONLY|O_NOFOLLOW or die "report destination unavailable\n";
+      chdir $parent or die "report destination unavailable\n";
+      for my $i (0..$#parts) {
+        my $part=$parts[$i]; my @s=lstat($part); my $new=0;
+        unless (@s) {mkdir $part,0700 or die "report destination unavailable\n"; @s=lstat($part); $new=1}
+        die "report destination unavailable\n" unless @s && S_ISDIR($s[2]);
+        # Only a root-owned sticky system ancestor can be world writable.
+        my $system_tmp=$i<$#parts && $s[4]==0 && ($s[2]&01000);
+        die "report destination unavailable\n" if ($s[2]&022) && !$system_tmp;
+        die "report destination unavailable\n" if $i==$#parts && $s[4]!=$<;
+        sysopen my $child,$part,O_RDONLY|O_NOFOLLOW or die "report destination unavailable\n";
+        my @f=stat($child); die "report destination changed\n" unless same(\@s,\@f);
+        my $link=[$parent,$part,\@f]; push @chain,$link; push @created,$link if $new;
+        chdir $child or die "report destination changed\n"; $parent=$child;
+      }
+      $final=$parent; recheck();
+      sysopen $file,$name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "report destination unavailable\n";
+      my @s=stat($file); $file_stat=\@s;
+      die "report destination changed\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
+      my $at=0; while ($at<length($body)) {my $n=syswrite($file,$body,length($body)-$at,$at); die "report write failed\n" unless $n; $at+=$n}
+      recheck(); my @f=stat($file); my @path=lstat($name);
+      die "report destination changed\n" unless same(\@f,$file_stat) && same(\@path,$file_stat) && $f[3]==1 && $path[3]==1;
+      close $file or die "report write failed\n"; undef $file;
+      1;
+    };
+    unless ($ok) {
+      close $file if $file;
+      if ($final && $file_stat && chdir($final)) {my @s=lstat($name); unlink $name if same(\@s,$file_stat)}
+      for my $link (reverse @created) {next unless chdir($link->[0]); my @s=lstat($link->[1]); rmdir $link->[1] if same(\@s,$link->[2])}
+      die "report destination unavailable\n";
+    }
+    umask $mask;
+  ' "$out_dir" "${OUT##*/}" 2>/dev/null; then
+    t "Markdown report refused: destination is unsafe, already exists, or could not be written." >&2; echo >&2; exit 1
+  fi
   ui_rail ""
-  ui_rail "$(t "Markdown report: %s" "${OUT/#$HOME/~}")"
+  ui_rail "$(t "Markdown report: %s" "$(printf '%s' "${OUT/#$HOME/~}" | safe_display)")"
 fi
 ui_end "$(t "details by day: loomy stats")"

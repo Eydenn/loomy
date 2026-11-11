@@ -7,6 +7,8 @@
 # Delegations (role, model, duration, tokens, success) and Claude Code's own work (lead agent, sub-agents).
 # Subscription: amounts are the API value of the work, covered by the plan, next to the quota; API: the real cost.
 set -euo pipefail
+# An inherited export attribute must not propagate the local project name.
+export -n NAME name 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/ui.sh
@@ -20,11 +22,15 @@ source "$SCRIPT_DIR/lib/config.sh"
 # shellcheck source=lib/usage.sh
 source "$SCRIPT_DIR/lib/usage.sh"
 
+tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
+tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
+export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
+
 ROOT=""; SINCE=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --root) ROOT="${2:-}"; shift ;;
-    --since) SINCE="${2:-}"; shift ;;
+    --root) [[ -n "${2:-}" && "$2" != -* ]] || { t "--root requires a directory" >&2; echo >&2; exit 2; }; ROOT="$2"; shift ;;
+    --since) [[ -n "${2:-}" && "$2" != -* ]] || { t "--since: a date YYYY-MM-DD" >&2; echo >&2; exit 2; }; SINCE="$2"; shift ;;
     --days) [[ "${2:-}" =~ ^[0-9]+$ ]] || { t "--days: a number of days" >&2; echo >&2; exit 2; }
             SINCE="$(date -v-"$2"d +%Y-%m-%d 2>/dev/null || date -d "-$2 days" +%Y-%m-%d)"; shift ;;
     -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//; s/loomy-stats.sh/loomy stats/' | i18n_lines; exit 0 ;;
@@ -38,12 +44,19 @@ done
 
 PC=0; loomy_on_plan claude && PC=1
 PX=0; loomy_on_plan codex && PX=1
-NAME="$(_ai_brief_get "$ROOT/.loomy/brief.md" name)"
+NAME="$(perl "$SCRIPT_DIR/lib/content-export.pl" field "$ROOT/.loomy/brief.md" name 2>/dev/null | perl "$SCRIPT_DIR/lib/content-export.pl" display)" || NAME=""
+DISPLAY_ROOT="$(printf '%s' "${ROOT/#$HOME/~}" | perl "$SCRIPT_DIR/lib/content-export.pl" display)"
+
+# Aggregate the same canonical lifecycle as before, after validating every old
+# or new record through the independent structural export boundary.
+stats_events() {
+  perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical
+}
 
 # One pass over the log: every figure the report needs, as tagged lines.
-DATA="$(ai_journal_all "$ROOT" | ai_journal_canonical | awk -v since="$SINCE" -v pc="$PC" -v px="$PX" '
+DATA="$(stats_events | awk -v since="$SINCE" -v pc="$PC" -v px="$PX" '
   function field(k,   v) { if (match($0, "\"" k "\":\"[^\"]*\"")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", v); sub("\"$", "", v); return v } return "" }
-  function num(k,   v) { if (match($0, "\"" k "\":[0-9.]+")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v + 0 } return 0 }
+  function num(k,   v) { if (match($0, "\"" k "\":[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v + 0 } return 0 }
   {
     ts = field("ts"); if (ts == "" || (since != "" && substr(ts, 1, 10) < since)) next
     ty = field("type"); if (ty != "delegation" && ty != "usage") next
@@ -77,11 +90,11 @@ DATA="$(ai_journal_all "$ROOT" | ai_journal_canonical | awk -v since="$SINCE" -v
     for (d in dt) printf "DAY|%s|%d|%d|%.4f|%.4f\n", d, dn[d], dt[d], da[d], dp[d]
   }')"
 
-IFS='|' read -r _ FIRST LAST N ERR DUR TI TC TO API_COST PLAN_VAL LR LT LV SN ST SV FO SF SUF SP SB PAUSED HANDED RI <<<"$(printf '%s\n' "$DATA" | grep '^ALL|')"
-IFS='|' read -r _ NATIVE <<<"$(printf '%s\n' "$DATA" | grep '^NATIVE|')"
+IFS='|' read -r _ FIRST LAST N ERR DUR TI TC TO API_COST PLAN_VAL LR LT LV SN ST SV FO SF SUF SP SB PAUSED HANDED RI < <(printf '%s\n' "$DATA" | grep '^ALL|')
+IFS='|' read -r _ NATIVE < <(printf '%s\n' "$DATA" | grep '^NATIVE|')
 
 # Only timestamps and lifecycle metadata leave this reader; never request text.
-METRICS="$(ai_journal_all "$ROOT" | ai_journal_canonical | perl -MJSON::PP -MTime::Local=timegm -MCwd=realpath -MFile::Find -e '
+METRICS="$(stats_events | perl -MJSON::PP -MTime::Local=timegm -MCwd=realpath -MFile::Find -e '
   use strict; use warnings;
   my ($root,$sessions,$since)=@ARGV; my (@requests,@workers,%hook,%closed,%seen);
   sub epoch {
@@ -144,7 +157,7 @@ METRICS="$(ai_journal_all "$ROOT" | ai_journal_canonical | perl -MJSON::PP -MTim
   $wall += $hi-$lo if defined $lo;
   printf "%d|%.0f|%.0f|%.2f",scalar(@requests),$duration,@requests ? $duration/@requests : 0,$wall>0 ? $sum/$wall : 0;
 ' "$ROOT" "${CODEX_HOME:-$HOME/.codex}/sessions" "$SINCE")"
-IFS='|' read -r REQUESTS REQUEST_TIME REQUEST_MEAN PARALLEL <<<"$METRICS"
+IFS='|' read -r REQUESTS REQUEST_TIME REQUEST_MEAN PARALLEL < <(printf '%s\n' "$METRICS")
 
 day_of() { local ep; ep="$(ai_ts_epoch "$1")"; [[ -n "$ep" ]] && { date -r "$ep" +%Y-%m-%d 2>/dev/null || date -d "@$ep" +%Y-%m-%d; }; }
 money() {   # money <amount> <on plan: 0|1|2>: real cost, or "≈ API value" when covered by a subscription
@@ -156,7 +169,8 @@ money() {   # money <amount> <on plan: 0|1|2>: real cost, or "≈ API value" whe
 }
 dur_label() { _ui_dur $(( ${1:-0} * 1000 )); printf '%s' "$UI_DUR"; }
 
-ui_banner "$(t "Statistics")" "${NAME:-$(basename "$ROOT")} · ${SINCE:+$(t "since %s" "$SINCE") · }${ROOT/#$HOME/~}"
+[[ -n "$NAME" ]] || NAME="$(basename "$ROOT" | perl "$SCRIPT_DIR/lib/content-export.pl" display)"
+ui_banner "$(t "Statistics")" "$NAME · ${SINCE:+$(t "since %s" "$SINCE") · }$DISPLAY_ROOT"
 (( NATIVE == 0 )) || ui_info "$(t 'native usage unknown') · $(t '%s finished' "$NATIVE")"
 
 if (( REQUESTS > 0 )); then
@@ -219,9 +233,9 @@ for fam in claude codex; do
     q="$(ai_quota_line "$fam")"
     ui_kv "$name" "$(ai_plan_label "$fam" "$plan") · ${q:-${C_DIM}$(ai_quota_hint "$fam")${C_RESET}}"
     # What this month's work would have cost through the API, next to the plan's price.
-    month_val="$(ai_journal_all "$ROOT" | ai_journal_canonical | awk -v fam="\"family\":\"$fam\"" -v ts="\"ts\":\"$(date -u +%Y-%m)" '
+    month_val="$(stats_events | awk -v fam="\"family\":\"$fam\"" -v ts="\"ts\":\"$(date -u +%Y-%m)" '
       (index($0, "\"type\":\"delegation\",") || index($0, "\"type\":\"usage\"")) && index($0, fam) && index($0, ts) && !/"bridge":"subagent"|"bridge":"codex-native"|"cost_in":"usage"/ {
-        if (match($0, /"cost_usd":[0-9.]+/)) c += substr($0, RSTART + 11, RLENGTH - 11) }
+        if (match($0, /"cost_usd":[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?/)) c += substr($0, RSTART + 11, RLENGTH - 11) }
       END { printf "%.2f", c }')"
     monthly="$(loomy_plan_monthly "$fam")"
     ui_rail "                  ${C_DIM}$(t "this month: API value ≈\$%s%s" "$month_val" "${monthly:+ $(t "for a \$%s/month plan" "$monthly")}")${C_RESET}"

@@ -22,6 +22,7 @@ source "$SCRIPT_DIR/lib/models.sh"
 
 REPO="${LOOMY_FEEDBACK_REPO:-Eydenn/loomy}"
 ROOT=""; MSG=""; PRINT=0; SUB=""
+export -n MSG
 SUB_ARGS=()
 # --print is offline even when combined with a follow-up subcommand by mistake.
 for arg in "$@"; do [[ "$arg" != --print ]] || PRINT=1; done
@@ -47,6 +48,9 @@ need_gh() {
 }
 fixed_of() { printf '%s' "$1" | tr ',' '\n' | sed -n 's/^fixed-in://p' | head -1; }
 is_maintainer() { [[ "$(gh api "repos/$REPO" --jq .permissions.push 2>/dev/null)" == "true" ]]; }
+# Presentation filters only; feedback keeps its own structural context projector.
+feedback_preview() { perl "$SCRIPT_DIR/lib/content-export.pl" preview; }
+feedback_display() { perl "$SCRIPT_DIR/lib/content-export.pl" display; }
 if [[ -n "$SUB" ]]; then
   if (( PRINT )); then
     ui_err "$(t "--print is only available when preparing feedback")" "loomy feedback --print"
@@ -55,11 +59,11 @@ if [[ -n "$SUB" ]]; then
   case "$SUB" in
     list)
       need_gh
-      rows="$(gh issue list -R "$REPO" --author @me --state all --search "Feedback in:title" --limit 50 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null || true)"
+      rows="$(gh issue list -R "$REPO" --author @me --state all --search "Feedback in:title" --limit 50 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null | feedback_preview || true)"
       ui_section "$(t "YOUR FEEDBACK")" "$REPO"
       if [[ -z "$rows" ]]; then ui_kv "$(t "Feedback")" "${C_DIM}$(t "none yet: loomy feedback \"…\"")${C_RESET}"
       else
-        while IFS='|' read -r n st labels title; do
+        printf '%s\n' "$rows" | while IFS='|' read -r n st labels title; do
           [[ -n "$n" ]] || continue
           v="$(fixed_of "$labels")"
           if [[ -n "$v" ]]; then s="${C_GREEN}$(t "fixed in %s" "$v")${C_RESET}"; ai_version_ge "$LOOMY_V" "$v" 2>/dev/null && s="$s ${C_DIM}($(t "you have it"))${C_RESET}" || s="$s ${C_DIM}(loomy update)${C_RESET}"
@@ -67,23 +71,25 @@ if [[ -n "$SUB" ]]; then
           elif [[ ",$labels," == *",triaged,"* ]]; then s="${C_YELLOW}$(t "being handled")${C_RESET}"
           else s="$(t "received")"; fi
           ui_kv "#$n" "${title#Feedback: } · $s"
-        done <<<"$rows"
+        done
       fi
       ui_rail_end "https://github.com/$REPO/issues" ;;
     --check-fixed)
       # At launch (once a day, in the background): the user's feedback fixed in the installed version, not yet announced.
       command -v gh >/dev/null 2>&1 || exit 0
       cfg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy"; seen="$(cat "$cfg/feedback-seen" 2>/dev/null || true)"; out=""
-      rows="$(gh issue list -R "$REPO" --author @me --state all --search "Feedback in:title label:fixed-in" --limit 30 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null || true)"
-      while IFS='|' read -r n _ labels title; do
-        [[ -n "$n" ]] || continue
-        v="$(fixed_of "$labels")"; [[ -n "$v" ]] || continue
-        case " $seen " in *" $n "*) continue ;; esac
-        ai_version_ge "$LOOMY_V" "$v" 2>/dev/null || continue
-        out="${out:+$out · }#$n ${title#Feedback: }"; seen="$seen $n"
-      done <<<"$rows"
-      mkdir -p "$cfg" && printf '%s\n' "$seen" >"$cfg/feedback-seen"
-      [[ -n "$out" ]] && printf '%s\n' "$out" >"$cfg/feedback-fixed"
+      rows="$(gh issue list -R "$REPO" --author @me --state all --search "Feedback in:title label:fixed-in" --limit 30 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null | feedback_preview || true)"
+      printf '%s\n' "$rows" | {
+        while IFS='|' read -r n _ labels title; do
+          [[ -n "$n" ]] || continue
+          v="$(fixed_of "$labels")"; [[ -n "$v" ]] || continue
+          case " $seen " in *" $n "*) continue ;; esac
+          ai_version_ge "$LOOMY_V" "$v" 2>/dev/null || continue
+          out="${out:+$out · }#$n ${title#Feedback: }"; seen="$seen $n"
+        done
+        mkdir -p "$cfg" && printf '%s\n' "$seen" >"$cfg/feedback-seen"
+        if [[ -n "$out" ]]; then printf '%s\n' "$out" >"$cfg/feedback-fixed"; fi
+      }
       exit 0 ;;
     mark)
       need_gh; is_maintainer || { ui_err "$(t "Maintainers only")" "$REPO"; exit 1; }
@@ -94,10 +100,10 @@ if [[ -n "$SUB" ]]; then
     close)
       need_gh; is_maintainer || { ui_err "$(t "Maintainers only")" "$REPO"; exit 1; }
       v="${SUB_ARGS[0]:-}"; [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { t "Usage: loomy feedback close <version>" >&2; echo >&2; exit 2; }
-      rows="$(gh issue list -R "$REPO" --state open --label "fixed-in:$v" --limit 100 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null || true)"
+      rows="$(gh issue list -R "$REPO" --state open --label "fixed-in:$v" --limit 100 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null | feedback_preview || true)"
       [[ -n "$rows" ]] || { ui_ok "$(t "Nothing to close for %s" "$v")" ""; exit 0; }
       ui_section "$(t "FEEDBACK FIXED IN %s" "$v")"
-      while IFS='|' read -r n _ _ title; do [[ -n "$n" ]] && ui_kv "#$n" "$title"; done <<<"$rows"
+      printf '%s\n' "$rows" | while IFS='|' read -r n _ _ title; do [[ -n "$n" ]] && ui_kv "#$n" "$title"; done
       msg="$(t "Fixed in Loomy %s, thanks for the feedback! Update with: loomy update" "$v")"
       ui_rail "   ${C_DIM}$(t "comment: %s" "$msg")${C_RESET}"
       # Posted only after an explicit yes (LOOMY_FEEDBACK_YES=1: already approved, for scripts).
@@ -106,10 +112,10 @@ if [[ -n "$SUB" ]]; then
         UI_LABEL="$(t "Close")"; ui_choose "$(t "Comment and close these issues?")" 1 "$(t "Yes, comment and close")" "$(t "No")"
         [[ "${UI_INDEX:-1}" == 0 ]] || { ui_end "$(t "nothing was posted")"; exit 0; }
       fi
-      while IFS='|' read -r n _ _ _; do
+      printf '%s\n' "$rows" | while IFS='|' read -r n _ _ _; do
         [[ -n "$n" ]] || continue
         gh issue close "$n" -R "$REPO" --comment "$msg" >/dev/null 2>&1 && ui_ok "$(t "Closed")" "#$n" || ui_warn "$(t "Not closed")" "#$n"
-      done <<<"$rows"
+      done
       ui_end "" ;;
     triage)
       need_gh; is_maintainer || { ui_err "$(t "Maintainers only")" "$REPO"; exit 1; }
@@ -134,14 +140,14 @@ ver() {
   ' || true
 }
 
-# Reads only bounded metadata and projects historical events in RAM. In particular,
-# effective_policy no longer creates project-id (readers derive it without storing it); feedback still
-# uses project_with_policy with an explicitly structural policy so that it never reads stored grants.
+# Reads only bounded metadata and projects historical events in RAM. The single
+# noncreating policy reader checks identity; its grants never select this view.
+# Feedback owns its structural projector independently of raw/log compatibility.
 context() {
   perl -MFcntl=O_RDONLY,O_NOFOLLOW,O_NONBLOCK,S_ISREG -MJSON::PP -MDigest::SHA=sha256_hex -e '
     use strict; use warnings;
     my ($lib,$version_file,$root,$bash,$git,$claude,$codex,$gh,$os,$release,$arch,$project,
-        $system_label,$project_label,$version_label,$profile_label,$files_label,$journal_label,$events_label)=@ARGV;
+        $system_label,$project_label,$version_label,$profile_label,$files_label,$journal_label,$events_label,$identity_unavailable)=@ARGV;
     require $lib;
     binmode STDOUT, ":raw";
     my $json=JSON::PP->new->utf8->canonical->max_depth(32);
@@ -199,6 +205,13 @@ context() {
     print "| $project_label | $type · $stage · $mode · lead $lead · $profile_label $profile · $files_label $files |\n";
     print "| $version_label | ",version(prefix("$root/.loomy/VERSION",65))," · phase $phase |\n";
 
+    # No export from an absent/unsafe identity, and no read may create one.
+    my $snapshot=Loomy::ContentPolicy::policy_snapshot($root);
+    if ($snapshot->{identity_state} ne "present") {
+      print "| $journal_label | $identity_unavailable |\n";
+      exit;
+    }
+
     # The attachment is structural regardless of project grants or environment.
     my $policy=Loomy::ContentPolicy::defaults();
     # The real project identity never leaves the machine: a per-bundle random salt replaces it, so the hashes in a
@@ -232,26 +245,24 @@ context() {
     "$(ver codex --version)" "$(ver gh --version)" "$(uname -s 2>/dev/null || true)" \
     "$(uname -r 2>/dev/null || true)" "$(uname -m 2>/dev/null || true)" "$IN_PROJECT" \
     "$(t "System")" "$(t "Project")" "$(t "Project's Loomy")" "$(t "profile")" "$(t "ai_files")" \
-    "$(t "Journal content attached")" "$(t "Latest log events (structure only)")"
+    "$(t "Journal content attached")" "$(t "Latest log events (structure only)")" \
+    "$(t "Read-only policy unavailable: missing or invalid project identity.")"
 }
 
 body() {
-  echo "## $(t "Feedback")"
-  echo
-  echo "${MSG:-_($(t "to be completed"))_}"
-  echo
-  echo "## $(t "Context (attached by loomy feedback, anonymized)")"
-  echo
-  echo "| | |"
-  echo "|---|---|"
+  printf '## %s\n\n%s\n\n## %s\n\n| | |\n|---|---|\n' \
+    "$(t "Feedback")" "${MSG:-_($(t "to be completed"))_}" \
+    "$(t "Context (attached by loomy feedback, anonymized)")"
   context
 }
 
-if (( PRINT )) || ! ui_is_interactive; then body; exit 0; fi
+if (( PRINT )) || ! ui_is_interactive; then
+  if [[ -t 1 ]]; then body | feedback_preview; else body; fi
+  exit 0
+fi
 
 # The parent owns cleanup: ui.sh installs its own EXIT/signal traps while prompting.
 # Keep those inside a subshell so an interrupted prompt cannot discard this trap.
-FEEDBACK_TMP=""
 FEEDBACK_CHILD=""
 # shellcheck disable=SC2329  # Invoked by the EXIT trap, including signal exits.
 feedback_cleanup() {
@@ -259,14 +270,11 @@ feedback_cleanup() {
     kill -TERM "$FEEDBACK_CHILD" 2>/dev/null || true
     wait "$FEEDBACK_CHILD" 2>/dev/null || true
   fi
-  [[ -z "$FEEDBACK_TMP" ]] || rm -rf -- "$FEEDBACK_TMP"
 }
 trap feedback_cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-FEEDBACK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/loomy-feedback.XXXXXX")"
-BODY_FILE="$FEEDBACK_TMP/issue.md"
 (
 ui_clear
 ui_banner "$(t "Feedback on Loomy")" "$(t "GitHub issue on %s · nothing is sent without your approval" "$REPO")"
@@ -278,9 +286,13 @@ if [[ -z "$MSG" ]]; then
   [[ -n "$MSG" ]] || { ui_end "$(t "nothing to send")"; exit 0; }
 fi
 TITLE="$(t "Feedback:") $(printf '%s' "$MSG" | cut -c1-70)"
-body >"$BODY_FILE"
+# Freeze exactly the previewed body in shell memory. Content reaches external
+# consumers through pipes, never an intermediate regular file or here-string.
+export -n FEEDBACK_BODY FEEDBACK_PREVIEW
+FEEDBACK_BODY="$(body)"
+FEEDBACK_PREVIEW="$(printf '%s\n' "$FEEDBACK_BODY" | feedback_preview)"
 ui_section "$(t "PREVIEW")" "$(t "issue text")"
-while IFS= read -r l; do ui_rail "${C_DIM}${l}${C_RESET}"; done <"$BODY_FILE"
+while IFS= read -r l; do ui_rail "${C_DIM}${l}${C_RESET}"; done < <(printf '%s\n' "$FEEDBACK_PREVIEW")
 ui_print "${C_RAIL}│${C_RESET}"
 opts=(); UI_DESCS=(); codes=()
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -294,13 +306,12 @@ ui_choose "$(t "What to do with this feedback?")" 0 "${opts[@]}"
 case "${codes[$UI_INDEX]}" in
   create)
     lbl=(); gh label list -R "$REPO" --limit 100 2>/dev/null | cut -f1 | grep -qx feedback && lbl=(--label feedback)
-    if url="$(gh issue create --repo "$REPO" --title "$TITLE" --body-file "$BODY_FILE" ${lbl[@]+"${lbl[@]}"} 2>&1)"; then ui_ok "$(t "Issue created")" "$url"
-    else ui_warn "$(t "Issue not created")" "$(printf '%s' "$url" | tail -1)"; fi ;;
-  web) gh issue create --repo "$REPO" --title "$TITLE" --body-file "$BODY_FILE" --web >/dev/null 2>&1 && ui_ok "$(t "Form opened in the browser")" ;;
-  copy) if ui_copy "$(cat "$BODY_FILE")"; then ui_ok "$(t "Text copied")" "$(t "title: %s" "$TITLE")"; else ui_warn "$(t "Clipboard unavailable")" "loomy feedback --print"; fi ;;
-  *) ui_end "$(t "nothing was sent")"; rm -f "$BODY_FILE"; exit 0 ;;
+    if url="$(printf '%s\n' "$FEEDBACK_BODY" | gh issue create --repo "$REPO" --title "$TITLE" --body-file - ${lbl[@]+"${lbl[@]}"} 2>&1)"; then ui_ok "$(t "Issue created")" "$(printf '%s' "$url" | feedback_display)"
+    else ui_warn "$(t "Issue not created")" "$(printf '%s' "$url" | feedback_display | tail -1)"; fi ;;
+  web) printf '%s\n' "$FEEDBACK_BODY" | gh issue create --repo "$REPO" --title "$TITLE" --body-file - --web >/dev/null 2>&1 && ui_ok "$(t "Form opened in the browser")" ;;
+  copy) if ui_copy "$FEEDBACK_BODY"; then ui_ok "$(t "Text copied")" "$(t "title: %s" "$(printf '%s' "$TITLE" | feedback_display)")"; else ui_warn "$(t "Clipboard unavailable")" "loomy feedback --print"; fi ;;
+  *) ui_end "$(t "nothing was sent")"; exit 0 ;;
 esac
-rm -f "$BODY_FILE"
 ui_end "$(t "thanks! feedback tracking: %s" "https://github.com/$REPO/issues")"
 ) <&0 &
 FEEDBACK_CHILD=$!

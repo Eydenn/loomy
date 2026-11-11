@@ -3,25 +3,53 @@ package Loomy::ContentExport;
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use B ();
 use Digest::SHA ();
 use Encode qw(decode encode FB_DEFAULT);
 use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_NONBLOCK SEEK_SET SEEK_END);
 use JSON::PP ();
 use POSIX qw(tcflush TCIFLUSH);
-use Time::HiRes qw(sleep stat lstat);
+use Time::HiRes qw(time sleep stat lstat);
 
 my $LIB=abs_path(__FILE__); $LIB =~ s{/[^/]+$}{};
 require "$LIB/content-policy.pl";
 # ASCII escapes also keep authorized Unicode/bidi excerpts inert on a terminal.
 my $JSON=JSON::PP->new->utf8->ascii->canonical->max_depth(32);
 my $LIMIT=65536;
+my $WINDOW=4096;          # bounded follow probes (head and tail of the consumed prefix)
+my $INPUT_LIMIT=1048576;  # display/escape/preview stdin cap
 
 sub message {
     my ($key,$fallback)=@_; return ($ENV{"LOOMY_EXPORT_$key"}//$fallback)."\n";
 }
-sub unavailable { die message('UNAVAILABLE','Read-only policy unavailable: missing or invalid project identity.') }
+sub unavailable {
+    my ($root)=@_;
+    # An unsafe (e.g. group-writable legacy) directory reads as a missing identity: name it with its remedy instead.
+    if (defined $root) {
+        my $probe=eval {Loomy::ContentPolicy::_context($root,0); 1} ? '' : $@;
+        my ($dir)=$probe =~ /\Aunsafe directory: (.+) \(group\/world writable\)\n\z/s;
+        if (defined $dir) {
+            my $shown=Loomy::ContentPolicy::display_path($dir);
+            my $text=eval {Loomy::ContentPolicy::_message('UNSAFE_DIRECTORY',$shown)
+                .Loomy::ContentPolicy::_message('UNSAFE_DIRECTORY_HINT',Loomy::ContentPolicy::_shell_quote($shown))};
+            die $text if defined $text;
+            die Loomy::ContentPolicy::_encode_utf8("unsafe directory: $shown (group/world writable)\n");
+        }
+    }
+    die message('UNAVAILABLE','Read-only policy unavailable: missing or invalid project identity.');
+}
 sub refused { die message('REFUSED','Export refused: legacy excerpts require an existing grant for this project or direct human confirmation.') }
 sub read_failed { die message('READ_FAILED','Export failed: journal could not be read safely.') }
+# The active logs directory seen by the policy snapshot must be the one that is read.
+sub logs_key {
+    my ($root)=@_; my $path=abs_path("$root/.loomy/logs"); return '' unless defined $path;
+    my @s=lstat($path); return @s ? "$s[0]:$s[1]" : '';
+}
+sub snapshot {
+    my ($ctx,$mode)=@_; my $before=logs_key($ctx->{root});
+    my $p=eval {Loomy::ContentPolicy::export_policy_snapshot($ctx->{root},$mode)};
+    return ($p,$before eq logs_key($ctx->{root}) && (!defined($ctx->{logs_key}) || $before eq $ctx->{logs_key}));
+}
 sub restricted {
     return ($ENV{LOOMY_JOURNAL_TASKS}//'1') eq '0'
         || (exists($ENV{LOOMY_JOURNAL_CONTENT}) && $ENV{LOOMY_JOURNAL_CONTENT} ne 'legacy-excerpts');
@@ -29,10 +57,11 @@ sub restricted {
 sub context {
     my ($root,$mode,$human)=@_; $mode//='structural';
     die "invalid content export mode\n" unless $mode =~ /\A(?:structural|legacy-excerpts)\z/;
-    my $p=eval {Loomy::ContentPolicy::export_policy_snapshot($root,'structural')}; unavailable() unless $p;
-    my $ctx={root=>$root,mode=>$mode,project_id=>$p->{project_id}};
+    my $ctx={root=>$root,mode=>$mode,logs_key=>logs_key($root)};
+    my ($p,$stable)=snapshot($ctx,'structural'); unavailable($root) unless $p; read_failed() unless $stable;
+    $ctx->{project_id}=$p->{project_id};
     if ($mode eq 'legacy-excerpts' && !restricted()) {
-        my $grant=eval {Loomy::ContentPolicy::export_policy_snapshot($root,$mode)};
+        my ($grant,$same)=snapshot($ctx,$mode); read_failed() unless $same;
         if (!$grant) {
             refused() unless $human && $p->{valid} && Loomy::ContentPolicy::human_tty() && confirm_legacy();
             $ctx->{confirmation_generation}=$p->{policy_generation};
@@ -43,7 +72,8 @@ sub context {
 sub confirm_legacy {
     # The shared origin guard is checked here as well as by the caller. Buffered
     # input cannot approve a one-off export, and no answer/grant leaves RAM.
-    return 0 unless Loomy::ContentPolicy::human_tty();
+    # The prompt goes to stderr: it must be a terminal too, never redirected.
+    return 0 unless Loomy::ContentPolicy::human_tty() && -t STDERR;
     return 0 unless defined(tcflush(fileno(STDIN),TCIFLUSH));
     print STDERR message('LEGACY_LIMITS','Legacy export: task (200), excerpt (60), why (200), nickname (40), relative cwd (256); no grant is saved.') or return 0;
     print STDERR message('CONFIRM','Allow bounded legacy excerpts for this export only? [y/N]') or return 0;
@@ -59,11 +89,12 @@ sub confirm_legacy {
 }
 sub policy {
     my ($ctx)=@_;
-    my $p=eval {Loomy::ContentPolicy::export_policy_snapshot($ctx->{root},'structural')};
-    unavailable() unless $p && $p->{project_id} eq $ctx->{project_id};
+    my ($p,$stable)=snapshot($ctx,'structural');
+    unavailable($ctx->{root}) unless $p && $p->{project_id} eq $ctx->{project_id};
+    read_failed() unless $stable;
     if ($ctx->{mode} eq 'legacy-excerpts' && !restricted()) {
-        my $grant=eval {Loomy::ContentPolicy::export_policy_snapshot($ctx->{root},'legacy-excerpts')};
-        if ($grant) {unavailable() unless $grant->{project_id} eq $ctx->{project_id}; $p=$grant}
+        my ($grant,$same)=snapshot($ctx,'legacy-excerpts'); read_failed() unless $same;
+        if ($grant) {unavailable($ctx->{root}) unless $grant->{project_id} eq $ctx->{project_id}; $p=$grant}
         elsif (defined($ctx->{confirmation_generation}) && $p->{valid}
             && $ctx->{confirmation_generation}==$p->{policy_generation}
             && !exists($ENV{LOOMY_JOURNAL_CONTENT}) && Loomy::ContentPolicy::human_tty()) {
@@ -72,17 +103,57 @@ sub policy {
     }
     return $p;
 }
+# One snapshot per finite read, and one per follow batch/poll (before its output).
+sub refresh {my ($ctx)=@_; return $ctx->{current}=policy($ctx)}
+# JSON::PP is slow for the common case. Flat rows made only of plain ASCII
+# strings and simple numbers use a strict regex reader (checked equivalent by the
+# fixture); anything else (escapes, non-ASCII, nesting, booleans, null, duplicate
+# keys, exponents, unusual spacing) falls back to the full decoder.
+sub decode_row {
+    my ($raw)=@_; my $fast=fast_row($raw); return $fast if $fast;
+    my $event=eval {$JSON->decode($raw)}; return $event;
+}
+sub fast_row {
+    my ($raw)=@_; return unless $raw =~ /\A\{"/; my %h; pos($raw)=1;
+    while (1) {
+        $raw =~ /\G"([A-Za-z0-9_]{1,64})":(?:"([\x20\x21\x23-\x5b\x5d-\x7e]*)"|(0|-?[1-9][0-9]{0,14})(\.[0-9]{1,15})?)/gc or return;
+        my $key=$1; return if exists $h{$key};
+        $h{$key}=defined($2) ? $2 : defined($4) ? 0+($3.$4) : 0+$3;
+        next if $raw =~ /\G,/gc;
+        return $raw =~ /\G\}\r?\n?\z/gc ? \%h : undef;
+    }
+}
+# Flat bodies of plain ASCII strings and plain numbers are written directly, in
+# canonical (sorted) key order; the same bytes as the full encoder (checked by
+# the fixture). Anything else uses the full encoder.
+sub body_json {
+    my ($b)=@_; my @out;
+    for my $key (sort keys %$b) {
+        return substr($JSON->encode($b),1) unless $key =~ /\A[A-Za-z0-9_]{1,64}\z/;
+        my $v=$b->{$key};
+        return substr($JSON->encode($b),1) unless defined($v) && !ref($v);
+        my $flags=B::svref_2object(\$v)->FLAGS;
+        if ($flags & B::SVp_POK) {
+            return substr($JSON->encode($b),1) unless $v =~ /\A[\x20\x21\x23-\x5b\x5d-\x7e]*\z/;
+            push @out,"\"$key\":\"$v\"";
+        } elsif ($flags & (B::SVp_IOK|B::SVp_NOK)) {
+            return substr($JSON->encode($b),1) unless $v =~ /\A-?(?:0|[1-9][0-9]{0,14})(?:\.[0-9]{1,15})?\z/;
+            push @out,"\"$key\":$v";
+        } else {return substr($JSON->encode($b),1)}
+    }
+    return join(',',@out).'}';
+}
 sub line {
     my ($e)=@_; my %body=%$e; my ($ts,$type)=delete @body{qw(ts type)};
-    my $scalar=sub {substr($JSON->encode([$_[0]]),1,-1)};
+    my $scalar=sub {$_[0] =~ /\A[A-Za-z0-9_.:+-]{1,128}\z/ ? '"'.$_[0].'"' : substr($JSON->encode([$_[0]]),1,-1)};
     my $prefix='{"ts":'.$scalar->($ts).',"type":'.$scalar->($type);
     $prefix.=',"id":'.$scalar->(delete $body{id}) if exists $body{id};
-    return $prefix.(keys(%body) ? ','.substr($JSON->encode(\%body),1) : '}')."\n";
+    return $prefix.(keys(%body) ? ','.body_json(\%body) : '}')."\n";
 }
 sub project {
     my ($ctx,$raw,$since)=@_; return unless defined($raw) && length($raw)<=$LIMIT;
-    my $event=eval {$JSON->decode($raw)}; return unless ref($event) eq 'HASH';
-    my $p=policy($ctx);
+    my $event=decode_row($raw); return unless ref($event) eq 'HASH';
+    my $p=$ctx->{current}//policy($ctx);
     my $out=eval {Loomy::ContentPolicy::project_with_policy($p,$event)};
     return unless $out && defined($out->{ts});
     return if length($since//'') && substr($out->{ts},0,length($since)) lt $since;
@@ -103,15 +174,16 @@ sub csv_row {
     print STDOUT join(',',@values)."\n" or read_failed();
 }
 sub reader {
-    my ($fh,$seekable,$watch)=@_; my $r={fh=>$fh,buffer=>'',skipping=>0,seekable=>$seekable};
+    my ($fh,$seekable,$watch)=@_; my $r={fh=>$fh,buffer=>'',skipping=>0,seekable=>$seekable,head=>''};
     if ($seekable) {
         my $at=sysseek($fh,0,1); read_failed() unless defined $at;
-        my $length=$at>128 ? 128 : $at;
+        my $length=$at>$WINDOW ? $WINDOW : $at;
         $r->{probe_at}=$at-$length; $r->{probe}=range($fh,$r->{probe_at},$length);
         $r->{source_stat}=[stat($fh)];
         if ($watch) {
             $r->{digest}=digest_prefix($fh,$at); $r->{consumed}=$at;
-            unless ($r->{digest}) {
+            if ($r->{digest}) {$r->{head}=range($fh,0,$at>$WINDOW ? $WINDOW : $at)}
+            else {
                 defined(sysseek($fh,0,SEEK_SET)) or read_failed();
                 $r->{probe}=''; $r->{probe_at}=0; $r->{consumed}=0;
                 $r->{digest}=Digest::SHA->new(256); $r->{source_stat}=[stat($fh)];
@@ -120,17 +192,27 @@ sub reader {
     }
     return $r;
 }
+# Bounded probes of the consumed prefix: its first and last 4 KiB.
+sub windows_changed {
+    my ($r)=@_;
+    return 1 if length($r->{head}//'') && range($r->{fh},0,length($r->{head})) ne $r->{head};
+    return 1 if length($r->{probe}//'') && range($r->{fh},$r->{probe_at},length($r->{probe})) ne $r->{probe};
+    return 0;
+}
 sub rewritten {
     my ($r,$new)=@_; my $old=$r->{source_stat};
     return 0 unless $r->{digest} && @$old && @$new && ($old->[7]!=$new->[7] || $old->[9]!=$new->[9]);
-    return 1 if $new->[7]<$r->{consumed};
-    # A timestamp change alone is not a new generation (touch and rename must
-    # not replay). Recheck the consumed prefix on source changes, including a
-    # rewrite followed by growth; size/window probes cannot prove an append.
-    # The digest lives only in RAM, never in an event or scratch file.
-    my $current=digest_prefix($r->{fh},$r->{consumed});
-    my $changed=!$current || $current->hexdigest ne $r->{digest}->clone->hexdigest;
-    $r->{source_stat}=$new unless $changed; return $changed;
+    # A shrunk file or another inode/device is a new generation. An append (the
+    # common change) is verified by bounded window probes only, so its cost does
+    # not grow with the journal; a size-preserving change cannot be an append and
+    # is proven by rehashing the consumed prefix (the digest lives only in RAM).
+    return 1 if $new->[7]<$r->{consumed} || $new->[0]!=$old->[0] || $new->[1]!=$old->[1];
+    return 1 if windows_changed($r);
+    if ($old->[7]==$new->[7]) {
+        my $current=digest_prefix($r->{fh},$r->{consumed});
+        return 1 if !$current || $current->hexdigest ne $r->{digest}->clone->hexdigest;
+    }
+    $r->{source_stat}=$new; return 0;
 }
 sub digest_prefix {
     my ($fh,$length)=@_; my $at=sysseek($fh,0,1); read_failed() unless defined $at;
@@ -143,12 +225,12 @@ sub digest_prefix {
     defined(sysseek($fh,$at,SEEK_SET)) or read_failed(); return $sha;
 }
 sub drain {
-    my ($r,$code,$final)=@_;
+    my ($r,$code,$final,$before_output)=@_;
     while (1) {
         my $before=$r->{seekable} ? [stat($r->{fh})] : [];
         if ($r->{seekable} && rewritten($r,$before)) {
             defined(sysseek($r->{fh},0,SEEK_SET)) or read_failed();
-            $r->{buffer}=''; $r->{skipping}=0; $r->{probe}=''; $r->{probe_at}=0;
+            $r->{buffer}=''; $r->{skipping}=0; $r->{probe}=''; $r->{probe_at}=0; $r->{head}='';
             $r->{source_stat}=$before;
             if ($r->{digest}) {$r->{digest}=Digest::SHA->new(256); $r->{consumed}=0}
         }
@@ -156,10 +238,9 @@ sub drain {
         my $n=sysread($r->{fh},my $bytes,$LIMIT); read_failed() unless defined $n;
         last unless $n;
         my $after=$r->{seekable} ? [stat($r->{fh})] : [];
-        if ($r->{seekable} && (rewritten($r,$after) || (length($r->{probe})
-            && range($r->{fh},$r->{probe_at},length($r->{probe})) ne $r->{probe}))) {
+        if ($r->{seekable} && (rewritten($r,$after) || windows_changed($r))) {
             defined(sysseek($r->{fh},0,SEEK_SET)) or read_failed();
-            $r->{buffer}=''; $r->{skipping}=0; $r->{probe}=''; $r->{probe_at}=0;
+            $r->{buffer}=''; $r->{skipping}=0; $r->{probe}=''; $r->{probe_at}=0; $r->{head}='';
             $r->{source_stat}=[stat($r->{fh})];
             if ($r->{digest}) {$r->{digest}=Digest::SHA->new(256); $r->{consumed}=0}
             next;
@@ -173,11 +254,15 @@ sub drain {
         # can truncate/rewrite immediately after seeing a row; a later reread
         # must never adopt those unconsumed bytes as the old generation's probe.
         if ($r->{seekable}) {
-            my $window=($r->{probe}//'').$bytes; $window=substr($window,-128) if length($window)>128;
+            my $window=($r->{probe}//'').$bytes; $window=substr($window,-$WINDOW) if length($window)>$WINDOW;
             $r->{probe_at}=$at+$n-length($window); $r->{probe}=$window;
             $r->{source_stat}=$before;
-            if ($r->{digest}) {$r->{digest}->add($bytes); $r->{consumed}=$at+$n}
+            if ($r->{digest}) {
+                $r->{head}.=substr($bytes,0,$WINDOW-length($r->{head})) if length($r->{head})<$WINDOW && $at==length($r->{head});
+                $r->{digest}->add($bytes); $r->{consumed}=$at+$n;
+            }
         }
+        $before_output->() if $before_output; # restrictions apply before each emitted batch
         while (length($bytes)) {
             my $end=index($bytes,"\n");
             my $part=$end<0 ? $bytes : substr($bytes,0,$end+1);
@@ -228,7 +313,9 @@ sub source_stat {
     return lstat($path);
 }
 sub archives {
-    my ($root,$logs)=@_; $logs//=directory(abs_path("$root/.loomy/logs")) or return ();
+    my ($root,$logs,$key)=@_; $logs//=directory(abs_path("$root/.loomy/logs")) or return ();
+    # The directory read must be the one the policy snapshot was taken for.
+    if (defined $key) {my @s=stat($logs); read_failed() unless @s && "$s[0]:$s[1]" eq $key}
     my ($dir)=directory([$logs,'archive']); return () unless $dir;
     return in_parent($dir,sub {
         opendir my $dh,'.' or read_failed();
@@ -267,10 +354,11 @@ sub raw {
     my $ctx=context($root,$mode,1);
     my $physical=abs_path("$root/.loomy/logs"); return unless defined $physical;
     my ($logs)=directory($physical); read_failed() unless $logs;
-    policy($ctx);
+    {my @s=stat($logs); read_failed() unless @s && "$s[0]:$s[1]" eq $ctx->{logs_key}}
+    refresh($ctx);
     my $path=[$logs,'events.jsonl'];
     my $history=$all || length($since//'');
-    my @archives=archives($root,$logs); my @paths=$history || !$follow ? (@archives,$path) : ($path);
+    my @archives=archives($root,$logs,$ctx->{logs_key}); my @paths=$history || !$follow ? (@archives,$path) : ($path);
     my %seen;
     for my $old (@archives) {my ($fh,$s)=open_source($old); $seen{key($s)}=1 if $fh}
     my @selected; my $left=0+$n;
@@ -285,6 +373,7 @@ sub raw {
         last if !$history && !$left;
     }
     my $emit=sub {emit($ctx,$_[0],$since)}; my ($active,$active_stat);
+    my $before=$follow ? sub {refresh($ctx)} : undef;
     for my $entry (@selected) {
         my ($file,$fh,$s,$start)=@$entry;
         unless ($fh) {
@@ -292,35 +381,63 @@ sub raw {
             read_failed() unless $fh && key($current) eq key($s) && $current->[7]==$s->[7];
         }
         defined(sysseek($fh,$start,SEEK_SET)) or read_failed(); my $r=reader($fh,1,$follow && $file eq $path);
-        drain($r,$emit,!$follow || $file ne $path);
+        drain($r,$emit,!$follow || $file ne $path,$before);
         if ($follow && $file eq $path) {$active=$r; $active_stat=$s}
     }
     return unless $follow;
+    # Poll quickly while the journal is active and back off when idle.
+    my $busy=time;
     while (1) {
-        policy($ctx); # Revocation/identity replacement is observed even while idle.
+        refresh($ctx); # Revocation/identity replacement is observed even while idle.
+        my $worked=0;
         if ($active) {
             my @s=stat($active->{fh}); my $at=sysseek($active->{fh},0,1);
-            if ($s[7]<$at || rewritten($active,\@s) || (length($active->{probe})
-                && range($active->{fh},$active->{probe_at},length($active->{probe})) ne $active->{probe})) {
+            if ($s[7]<$at || rewritten($active,\@s) || windows_changed($active)) {
                 defined(sysseek($active->{fh},0,SEEK_SET)) or read_failed();
                 $active=reader($active->{fh},1,1);
             }
-            drain($active,$emit,0);
+            my $seen=$active->{consumed}; drain($active,$emit,0,$before);
+            $worked=1 if ($active->{consumed}//0)!=($seen//0);
         }
         my @current=source_stat($path);
         if (@current && (!$active || key(\@current) ne key($active_stat))) {
             # Drain retained inodes before reopening by name. Discover intervening
             # immutable rotation segments as well, without replaying old archives.
-            drain($active,$emit,1) if $active;
-            for my $file (archives($root,$logs)) {
+            drain($active,$emit,1,$before) if $active;
+            for my $file (archives($root,$logs,$ctx->{logs_key})) {
                 my ($fh,$s)=open_source($file); next unless $fh;
-                next if $seen{key($s)}++; drain(reader($fh,1),$emit,1);
+                next if $seen{key($s)}++; drain(reader($fh,1),$emit,1,$before);
             }
             my ($fh,$s)=open_source($path);
-            if ($fh) {$active=reader($fh,1,1); $active_stat=$s; $seen{key($s)}=1; next}
+            if ($fh) {$active=reader($fh,1,1); $active_stat=$s; $seen{key($s)}=1; $busy=time; next}
         }
-        sleep 0.05;
+        $busy=time if $worked;
+        my $idle=time-$busy;
+        sleep($idle<0.2 ? 0.001 : $idle<2 ? 0.01 : 0.05);
     }
+}
+# stdin for presentation filters is bounded: a larger input is refused visibly.
+sub bounded_input {
+    my $raw='';
+    while (length($raw)<=$INPUT_LIMIT) {
+        my $n=sysread(STDIN,my $chunk,65536); read_failed() unless defined $n; last unless $n; $raw.=$chunk;
+    }
+    return length($raw)>$INPUT_LIMIT ? undef : $raw;
+}
+sub too_large {message('INPUT_TOO_LARGE','Display refused: input exceeds 1 MiB.')}
+sub escape_text {
+    my ($t,$single)=@_; $t=decode('UTF-8',$t,FB_DEFAULT);
+    $t=~s/[\r\n\t\x{2028}\x{2029}]/ /g if $single;
+    # Visible, inert escapes: nothing here can steer a terminal or reorder text.
+    $t=~s/([\x{202A}-\x{202E}\x{2066}-\x{2069}\x{200E}\x{200F}\x{061C}\x{2028}\x{2029}\x{e0000}-\x{e007f}])/sprintf('\\u{%04X}',ord $1)/ge;
+    $t=~s/([\x00-\x08\x0b-\x1f\x7f-\x9f])/sprintf('\\x%02X',ord $1)/ge;
+    return encode('UTF-8',$t);
+}
+# Short project label for committable reports: derived, never the persistent identity.
+sub report_id {
+    my ($root)=@_; my $ctx={root=>$root,logs_key=>logs_key($root)};
+    my ($p,$stable)=snapshot($ctx,'structural'); unavailable($root) unless $p; read_failed() unless $stable;
+    return substr(Digest::SHA::sha256_hex("loomy-report-v1\0".$p->{project_id}),0,12);
 }
 sub safe_display {
     my ($t,$single)=@_; $single=1 unless defined $single; $t=decode('UTF-8',$t,FB_DEFAULT);
@@ -354,17 +471,24 @@ sub field {
 sub main {
     my ($command,@args)=@_; $|=1;
     if ($command eq 'events') {
-        my $ctx=context($args[0],$args[1],0);
+        my $ctx=context($args[0],$args[1],0); refresh($ctx);
         drain(reader(\*STDIN),sub {emit($ctx,$_[0],'')},1);
     } elsif ($command eq 'csv') {
-        my $ctx=context($args[0],'structural',0);
+        my $ctx=context($args[0],'structural',0); refresh($ctx);
         print STDOUT "date_utc,type,role,agent,family,model,status,duration_s,messages,tokens_in,tokens_cached,tokens_out,cost_usd,cost_source\n" or read_failed();
         drain(reader(\*STDIN),sub {csv_row($ctx,$_[0])},1);
     } elsif ($command eq 'check') {context($args[0],$args[1],0)}
     elsif ($command eq 'history') {raw($args[0],'structural',0,'',0,1)}
     elsif ($command eq 'field') {print STDOUT field(@args) or read_failed()}
     elsif ($command eq 'raw') {raw(@args)}
-    elsif ($command eq 'display' || $command eq 'preview') {local $/; print STDOUT safe_display(<STDIN>//'', $command eq 'display') or read_failed()}
+    elsif ($command eq 'report-id') {print STDOUT report_id($args[0]) or read_failed()}
+    elsif ($command eq 'display' || $command eq 'preview') {
+        my $raw=bounded_input(); print STDOUT defined($raw) ? safe_display($raw,$command eq 'display') : too_large() or read_failed();
+    } elsif ($command eq 'escape' || $command eq 'escape-line') {
+        # The text that is previewed is exactly the text that is sent: refuse, never truncate.
+        my $raw=bounded_input(); unless (defined $raw) {print STDERR too_large(); exit 1}
+        print STDOUT escape_text($raw,$command eq 'escape-line') or read_failed();
+    }
     else {die "invalid content export command\n"}
     close STDOUT or read_failed(); return 0;
 }

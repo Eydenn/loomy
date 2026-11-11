@@ -48,9 +48,14 @@ need_gh() {
 }
 fixed_of() { printf '%s' "$1" | tr ',' '\n' | sed -n 's/^fixed-in://p' | head -1; }
 is_maintainer() { [[ "$(gh api "repos/$REPO" --jq .permissions.push 2>/dev/null)" == "true" ]]; }
+tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."; export LOOMY_EXPORT_INPUT_TOO_LARGE
 # Presentation filters only; feedback keeps its own structural context projector.
 feedback_preview() { perl "$SCRIPT_DIR/lib/content-export.pl" preview; }
 feedback_display() { perl "$SCRIPT_DIR/lib/content-export.pl" display; }
+# The issue text is escaped (control and bidi characters become visible escapes)
+# once; the preview, the posted body and the copied body are that same text.
+feedback_escape() { perl "$SCRIPT_DIR/lib/content-export.pl" escape; }
+feedback_escape_line() { perl "$SCRIPT_DIR/lib/content-export.pl" escape-line; }
 if [[ -n "$SUB" ]]; then
   if (( PRINT )); then
     ui_err "$(t "--print is only available when preparing feedback")" "loomy feedback --print"
@@ -257,7 +262,7 @@ body() {
 }
 
 if (( PRINT )) || ! ui_is_interactive; then
-  if [[ -t 1 ]]; then body | feedback_preview; else body; fi
+  body | feedback_escape || { t "Feedback refused: the text could not be escaped safely (over 1 MiB)." >&2; echo >&2; exit 1; }
   exit 0
 fi
 
@@ -285,14 +290,13 @@ if [[ -z "$MSG" ]]; then
   MSG="$UI_VALUE"
   [[ -n "$MSG" ]] || { ui_end "$(t "nothing to send")"; exit 0; }
 fi
-TITLE="$(t "Feedback:") $(printf '%s' "$MSG" | cut -c1-70)"
+TITLE="$(t "Feedback:") $(printf '%s' "$MSG" | cut -c1-70 | feedback_escape_line)"
 # Freeze exactly the previewed body in shell memory. Content reaches external
 # consumers through pipes, never an intermediate regular file or here-string.
-export -n FEEDBACK_BODY FEEDBACK_PREVIEW
-FEEDBACK_BODY="$(body)"
-FEEDBACK_PREVIEW="$(printf '%s\n' "$FEEDBACK_BODY" | feedback_preview)"
+export -n FEEDBACK_BODY
+FEEDBACK_BODY="$(body | feedback_escape)" || { ui_warn "$(t "Feedback refused: the text could not be escaped safely (over 1 MiB).")" ""; exit 1; }
 ui_section "$(t "PREVIEW")" "$(t "issue text")"
-while IFS= read -r l; do ui_rail "${C_DIM}${l}${C_RESET}"; done < <(printf '%s\n' "$FEEDBACK_PREVIEW")
+while IFS= read -r l; do ui_rail "${C_DIM}${l}${C_RESET}"; done < <(printf '%s\n' "$FEEDBACK_BODY")
 ui_print "${C_RAIL}│${C_RESET}"
 opts=(); UI_DESCS=(); codes=()
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then

@@ -54,6 +54,10 @@ events() {
 if (( CSV )); then
   tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
   tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+  tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+  export LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
   export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
   perl "$SCRIPT_DIR/lib/content-export.pl" check "$ROOT" structural
   # Project before canonical accounting; unknown nested data never reaches its readers.
@@ -72,6 +76,10 @@ if (( RAW )); then
   tv LOOMY_EXPORT_LEGACY_LIMITS "Legacy export: task (200), excerpt (60), why (200), nickname (40), relative cwd (256); no grant is saved."
   tv LOOMY_EXPORT_CONFIRM "Allow bounded legacy excerpts for this export only? [y/N]"
   export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_REFUSED LOOMY_EXPORT_READ_FAILED LOOMY_EXPORT_LEGACY_LIMITS LOOMY_EXPORT_CONFIRM
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+  tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+  export LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
   mode=structural; (( ! LEGACY )) || mode="legacy-excerpts"
   exec perl "$SCRIPT_DIR/lib/content-export.pl" raw "$ROOT" "$mode" "$N" "$SINCE" "$FOLLOW"
 fi

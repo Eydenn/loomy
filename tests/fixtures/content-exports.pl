@@ -624,7 +624,10 @@ my $markdown=@md ? bytes($md[0]) : '';
 is((stat($md_dir))[2]&0777,0700,'new Markdown directory is private even under umask 002');
 is(@md ? (stat($md[0]))[2]&0777 : 0,0600,'Markdown file is private from creation');
 no_canary($markdown,'Markdown report');
-like($markdown,qr/\Q$project_id\E/,'Markdown identifies the project by its approved ID');
+my $report_id=substr(sha256_hex("loomy-report-v1\0".$project_id),0,12);
+my $other_report_id=substr(sha256_hex("loomy-report-v1\0".$other_id),0,12);
+like($markdown,qr/\Q$report_id\E/,'Markdown identifies the project by a derived short ID');
+unlike($markdown,qr/\Q$project_id\E/,'Markdown never contains the persistent project identity');
 like($markdown,qr/\|\s*1\s*\|/,'Markdown retains first task ID');
 like($markdown,qr/\|\s*2\s*\|/,'Markdown retains second task ID');
 like($markdown,qr/\b690\b/,'Markdown token total matches numerical baseline');
@@ -632,7 +635,7 @@ like($markdown,qr/\$2\.00\b/,'Markdown cost matches numerical baseline');
 unlike($markdown,qr/file:|\[x\]|PRIVATE_|\/src\b/,'Markdown contains no authored links, task titles or source paths');
 
 my $today=strftime('%Y-%m-%d',localtime);
-for my $attack (qw(symlink-directory writable-directory symlink-file hardlink-file fifo-file existing-file)) {
+for my $attack (qw(symlink-directory writable-directory symlink-file hardlink-file fifo-file)) {
   my $area="$work/md-$attack"; make_path($area,{mode=>0700});
   my $dest="$area/reports"; my $foreign="$area/foreign"; mkdir $foreign,0700 or die;
   put("$foreign/victim","DESTINATION_CANARY\n");
@@ -644,11 +647,37 @@ for my $attack (qw(symlink-directory writable-directory symlink-file hardlink-fi
     if ($attack eq 'symlink-file') {symlink "$foreign/victim",$file or die}
     elsif ($attack eq 'hardlink-file') {link "$foreign/victim",$file or die}
     elsif ($attack eq 'fifo-file') {mkfifo($file,0600) or die}
-    elsif ($attack eq 'existing-file') {put($file,"EXISTING_REPORT_CANARY\n")}
   }
   my ($s,$out,$e)=readonly("Markdown $attack destination",$work,sub {cli('report',$numeric,'--md',$dest)});
   isnt($s,0,"Markdown refuses $attack without following, blocking, truncating or repairing it");
   unlike($out.$e,qr/DESTINATION_CANARY|EXISTING_REPORT_CANARY/,'destination refusal diagnostics contain no target bytes');
+  like($e,$attack =~ /directory/ ? qr/destination directory is unsafe/ : qr/existing report is not a regular file owned by you/,
+    "$attack refusal names its own cause");
+}
+# A same-day report that Loomy owns is replaced atomically (private temporary file and rename).
+{
+  my $area="$work/md-replace"; make_path($area,{mode=>0700});
+  my $dest="$area/reports"; mkdir $dest,0700 or die; my $file="$dest/report-$today.md";
+  put($file,"EXISTING_REPORT_CANARY\n"); my $inode=(stat($file))[1];
+  my ($s,$out,$e)=cli('report',$numeric,'--md',$dest);
+  is($s,0,'same-day report owned by the user is replaced') or diag $e;
+  my $new=bytes($file);
+  unlike($new,qr/EXISTING_REPORT_CANARY/,'replacement discards the previous same-day contents');
+  like($new,qr/\b690\b/,'replacement is the complete structural report');
+  isnt((stat($file))[1],$inode,'replacement goes through a sibling temporary file and rename');
+  is((stat($file))[2]&0777,0600,'replacement is private');
+  is_deeply([sort grep {!/\A\.\.?\z/} do {opendir my $d,$dest or die; readdir $d}],["report-$today.md"],'no temporary file survives');
+  my ($again,undef,$again_e)=cli('report',$numeric,'--md',$dest);
+  is($again,0,'a third run the same day also succeeds') or diag $again_e;
+}
+# A pre-existing project ancestor (775 under umask 002) is never judged; only what the tool creates is private.
+{
+  my $area="$work/md-ancestor"; make_path($area,{mode=>0700});
+  my $project_dir="$area/shared"; mkdir $project_dir,0775 or die; chmod 0775,$project_dir or die;
+  my ($s,$out,$e)=cli('report',$numeric,'--md',"$project_dir/docs/reports");
+  is($s,0,'a 775 pre-existing ancestor does not refuse the destination') or diag $e;
+  is((stat("$project_dir/docs"))[2]&0777,0700,'directories created by the tool stay private');
+  is((stat("$project_dir/docs/reports"))[2]&0777,0700,'the created report directory stays private');
 }
 put("$coverage/.loomy/project-id","$other_id\n");
 put("$ENV{XDG_CONFIG_HOME}/loomy/projects","$numeric\n$coverage\n");
@@ -663,8 +692,9 @@ my @all_md=glob("$all_dir/*-all.md");
 is(scalar(@all_md),1,'all-project Markdown writes exactly its requested report');
 my $all_markdown=@all_md ? bytes($all_md[0]) : '';
 no_canary($all_markdown,'all-project Markdown');
-like($all_markdown,qr/\Q$project_id\E/,'all-project Markdown retains the first project ID');
-like($all_markdown,qr/\Q$other_id\E/,'all-project Markdown retains the second project ID');
+like($all_markdown,qr/\Q$report_id\E/,'all-project Markdown retains the first derived project ID');
+like($all_markdown,qr/\Q$other_report_id\E/,'all-project Markdown retains the second derived project ID');
+unlike($all_markdown,qr/\Q$project_id\E|\Q$other_id\E/,'all-project Markdown never contains a persistent project identity');
 
 # Follow probes own one known child and drain pipes directly: no tmux/census.
 sub until_output {
@@ -751,7 +781,8 @@ is_deeply([map {$_->{content_policy}} @$vr],[('structural-v1')x3],'TASKS=0 wins 
 # old consumed length. Only the source fixture changes; no fault marker/spool.
 my $fault_root=project('follow-prefix-eof',1);
 my $fault_file="$fault_root/.loomy/logs/events.jsonl";
-put($fault_file,lines({ts=>$stamp,type=>'request',id=>'fault-initial',unknown=>'x'x1024}));
+my $fault_initial=lines({ts=>$stamp,type=>'request',id=>'fault-initial',unknown=>'x'x20000});
+put($fault_file,$fault_initial);
 my $fault_before=manifest($fault_root);
 my $fault_code=q{
   use strict; use warnings;
@@ -771,7 +802,9 @@ my $fault_code=q{
 };
 my $fault=start('',{},'perl','-e',$fault_code,$helper,$fault_root);
 ok(until_output($fault,qr/"id":"fault-initial"/),'rehash fault follow publishes its initial row');
-append($fault_file,lines({ts=>$stamp,type=>'request',id=>'fault-trigger',unknown=>'y'x1024}));
+# A size-preserving change cannot be an append: only then is the consumed prefix rehashed.
+my $fault_changed=$fault_initial; substr($fault_changed,10000,1)='y';
+put($fault_file,$fault_changed);
 ok(until_output($fault,qr/"id":"fault-recovered"/),'short prefix during rehash rewinds and emits the replacement generation');
 ok(!$fault->{done},'rehash EOF recovery keeps the follow process alive');
 my ($fault_s,$fault_out,$fault_err)=stop($fault);
@@ -792,6 +825,167 @@ ok($past_ok,'watch reader initialized beyond a shortened EOF recovers without dy
 is_deeply([map {$_->{id}} @{events(join('',@past_rows),'initial EOF recovery')}],['fault-recovered'],
   'watch initialization with a disappeared prefix emits the complete current source');
 close $past or die;
+
+# Finite reads take one policy snapshot set, independent of the row count.
+{
+  my $count_root=project('policy-count',1); my $calls=0;
+  my $real_snapshot=Loomy::ContentPolicy->can('export_policy_snapshot');
+  my $measure=sub {
+    my ($n,$all)=@_;
+    put("$count_root/.loomy/logs/events.jsonl",lines(map {{ts=>$stamp,type=>'request',id=>"count-$_",session=>'count'}} 1..$n));
+    $calls=0; my $out='';
+    no warnings qw(redefine once);
+    local *Loomy::ContentPolicy::export_policy_snapshot=sub {++$calls; return $real_snapshot->(@_)};
+    {local *STDOUT; open STDOUT,'>',\$out or die; Loomy::ContentExport::raw($count_root,'structural',$n,'',0,$all)}
+    return ($calls,scalar(() = $out =~ /\n/g));
+  };
+  my ($few_calls,$few_rows)=$measure->(10,0); my ($many_calls,$many_rows)=$measure->(600,0);
+  is([$few_rows,$many_rows]->[1],600,'policy-count fixture emits every selected row');
+  is($many_calls,$few_calls,'raw takes the same number of policy snapshots for 10 and 600 rows');
+  cmp_ok($many_calls,'<=',3,'a finite raw read takes a constant, small number of policy snapshots');
+  my ($hist_calls)=$measure->(600,1);
+  is($hist_calls,$few_calls,'history takes the same constant number of snapshots');
+}
+
+# The logs directory read must be the one the policy snapshot was taken for.
+{
+  my $swap=project('logs-swap',1); grant($swap);
+  put("$swap/.loomy/logs/events.jsonl",lines({%$legacy,id=>'owned-active'}));
+  my $other_logs="$work/logs-swap-foreign"; make_path($other_logs,{mode=>0700});
+  put("$other_logs/events.jsonl",lines({%$legacy,id=>'foreign-logs',task=>'FOREIGN_LOGS_CANARY'}));
+  my $real_context=Loomy::ContentExport->can('context'); my $swapped=0; my ($out,$ok,$err)=('',undef,'');
+  {
+    no warnings qw(redefine once);
+    local *Loomy::ContentExport::context=sub {
+      my $ctx=$real_context->(@_);
+      unless ($swapped) {
+        $swapped=1;
+        rename "$swap/.loomy/logs","$swap/.loomy/preserved-logs" or die;
+        symlink $other_logs,"$swap/.loomy/logs" or die;
+      }
+      return $ctx;
+    };
+    local *STDOUT; open STDOUT,'>',\$out or die;
+    $ok=eval {Loomy::ContentExport::raw($swap,'legacy-excerpts',100,'',0); 1}; $err=$@;
+  }
+  is($swapped,1,'logs directory replacement is injected once after the policy snapshot');
+  ok(!$ok,'logs swapped after the snapshot refuses instead of exporting the other directory');
+  unlike($out.$err,qr/FOREIGN_LOGS_CANARY|foreign-logs/,'foreign logs are never exported under the original grant');
+  unlink "$swap/.loomy/logs" or die; rename "$swap/.loomy/preserved-logs","$swap/.loomy/logs" or die;
+  my $ctx=Loomy::ContentExport::context($swap,'structural',0);
+  rename "$swap/.loomy/logs","$swap/.loomy/preserved-logs" or die; symlink $other_logs,"$swap/.loomy/logs" or die;
+  ok(!eval {Loomy::ContentExport::policy($ctx); 1},'a policy refresh refuses a logs directory replaced since the snapshot');
+  unlink "$swap/.loomy/logs" or die; rename "$swap/.loomy/preserved-logs","$swap/.loomy/logs" or die;
+  ok(!eval {Loomy::ContentExport::archives($swap,undef,'1:1'); 1},'archive enumeration refuses a logs directory that is not the pinned one');
+}
+
+# The one-off confirmation prompt goes to stderr, which must be a terminal as well.
+{
+  no warnings qw(redefine once);
+  local *Loomy::ContentPolicy::human_tty=sub {1};
+  my $prompt=''; my $answer;
+  {local *STDERR; open STDERR,'>',\$prompt or die; $answer=Loomy::ContentExport::confirm_legacy()}
+  is($answer,0,'confirmation is refused when stderr is not a terminal');
+  is($prompt,'','no confirmation prompt is written when stderr is not a terminal');
+}
+
+# Presentation filters cap their stdin and refuse visibly instead of truncating.
+for my $command (qw(display preview)) {
+  my ($ok_s,$ok_out)=command('x' x 1048576,{},'perl',$helper,$command);
+  is([$ok_s,length($ok_out)]->[1],1048576,"$command accepts exactly 1 MiB");
+  my ($big_s,$big_out)=command('x' x 1048577,{},'perl',$helper,$command);
+  like($big_out,qr/Display refused: input exceeds 1 MiB\./,"$command refuses a larger input visibly");
+  unlike($big_out,qr/xxx/,"$command refusal never echoes the oversized input");
+}
+{
+  my ($es,$eo,$ee)=command('x' x 1048577,{},'perl',$helper,'escape');
+  isnt($es,0,'escape refuses an oversized body instead of truncating it'); is($eo,'','a refused escape writes no body');
+  like($ee,qr/Display refused/,'the escape refusal is visible');
+}
+
+# An existing human grant applies to every origin; a restriction always wins.
+for my $origin (['pipe',{}],['managed',{LOOMY_CLI_MANAGED=>1}],['hook',{LOOMY_HOOK_CONTEXT=>1}],['cron',{TERM=>'',CI=>1}]) {
+  my ($name,$env)=@$origin;
+  my ($s,$out,$e)=readonly("$name existing-grant compatibility",$root,sub {
+    command('',{LOOMY_CLI_MANAGED=>'',%$env},'/bin/bash',"$repo/scripts/loomy-log.sh",'--root',$root,'--raw','--legacy-excerpts','-n','100')
+  });
+  is($s,0,"$name origin may consume an existing human grant") or diag $e;
+  like($out,qr/PRIVATE_TASK_CANARY/,"existing human grant applies to the $name origin");
+  for my $veto (['TASKS=0',{LOOMY_JOURNAL_TASKS=>0}],['environment structural',{LOOMY_JOURNAL_CONTENT=>'structural',LOOMY_CONTENT_PROJECT=>$root}]) {
+    my ($vname,$venv)=@$veto;
+    my ($vs,$vout,$ve)=readonly("$name $vname veto",$root,sub {
+      command('',{LOOMY_CLI_MANAGED=>'',%$env,%$venv},'/bin/bash',"$repo/scripts/loomy-log.sh",'--root',$root,'--raw','--legacy-excerpts','-n','100')
+    });
+    no_canary($vout.$ve,"$name origin with $vname");
+    unlike($vout,qr/"content_policy":"legacy-excerpts-v1"/,"$vname veto beats the existing grant for the $name origin");
+  }
+}
+
+# A legacy logs directory that is group-writable is named, with its remedy.
+{
+  my $unsafe=project('unsafe-logs',1);
+  put("$unsafe/.loomy/logs/events.jsonl",lines($legacy)); chmod 0775,"$unsafe/.loomy/logs" or die;
+  for my $which ([log=>'--raw'],[log=>'--csv'],[stats=>()],[report=>()]) {
+    my ($cmd,@args)=@$which;
+    my ($s,$out,$e)=cli($cmd,$unsafe,@args);
+    isnt($s,0,"$cmd refuses an unsafe logs directory");
+    like($e,qr/unsafe directory: \S*\.loomy\/logs \(group\/world writable\)/,"$cmd names the unsafe directory");
+    like($e,qr/Fix: chmod g-w,o-w '\S*\.loomy\/logs'/,"$cmd gives the chmod remedy");
+    unlike($e,qr/missing or invalid project identity/,"$cmd does not blame the project identity");
+  }
+}
+
+# Follow never rehashes the consumed prefix for an append.
+{
+  my $hash_root=project('follow-hash',1); my $hash_file="$hash_root/.loomy/logs/events.jsonl";
+  my $hash_log="$work/follow-hash-calls";
+  put($hash_file,lines({ts=>$stamp,type=>'request',id=>'hash-0',unknown=>'x'x20000}));
+  my $hash_code=q{
+    use strict; use warnings;
+    my ($helper,$root,$log)=@ARGV; require $helper; my $real=Loomy::ContentExport->can('digest_prefix');
+    no warnings 'redefine';
+    local *Loomy::ContentExport::digest_prefix=sub {open my $f,'>>',$log or die; print {$f} "$_[1]\n"; close $f or die; return $real->(@_)};
+    $|=1; Loomy::ContentExport::raw($root,'structural',1,'',1);
+  };
+  my $hp=start('',{},'perl','-e',$hash_code,$helper,$hash_root,$hash_log);
+  ok(until_output($hp,qr/"id":"hash-0"/),'append probe follow publishes its initial row');
+  for my $n (1..20) {
+    append($hash_file,lines({ts=>$stamp,type=>'request',id=>"hash-$n",unknown=>'y'x200}));
+    ok(until_output($hp,qr/"id":"hash-$n"/),"append $n is emitted") or last;
+  }
+  my @hashed=-e $hash_log ? grep {$_>0} split /\n/,bytes($hash_log) : ();
+  is(scalar(@hashed),0,'twenty appends never rehash a non-empty consumed prefix');
+  stop($hp);
+}
+
+# The strict fast readers and writer are byte-equivalent to the full JSON encoder.
+{
+  my $full=JSON::PP->new->utf8->ascii->canonical->max_depth(32);
+  my @keys=qw(ts type id role model status tokens_in cost_usd duration_s note a_b A1);
+  my @values=('"plain"','"with space"','""','"a\\"b"','"back\\\\slash"','"\\u00e9"','"caf'."\xc3\xa9".'"','"\\n"','"tab'."\t".'"','"\x7f"',
+    '0','12','-5','0.125','-0.5','1e3','1E-3','1.5e+2','-0','00','01','1.','.5','123456789012345','1234567890123456','true','false','null',
+    '[]','{}','[1]','{"x":"y"}','"x" ','+1','NaN');
+  srand(20260211); my ($rows,$fast,$mismatch,$enc_mismatch)=(0,0,0,0);
+  my @raw=('{}','{} ','{"a":1}'."\n",'{ "a":1}','{"a":1 }','{"a":1,"a":2}','{"a":1,}','{"a":1}x','[1]','"x"','{"a":"b"}'."\r\n",'{"a":-0.0}','{"a":"\\ud83d\\ude00"}');
+  for (1..4000) {
+    my @pairs; for (1..1+int(rand(7))) {push @pairs,'"'.$keys[rand @keys].'":'.$values[rand @values]}
+    push @raw,'{'.join(',',@pairs).'}'.(rand()<0.5 ? "\n" : '');
+  }
+  for my $raw (@raw) {
+    ++$rows; my $got=Loomy::ContentExport::fast_row($raw); my $want=eval {$full->decode($raw)};
+    next unless defined $got; ++$fast;
+    $mismatch++ unless ref($want) eq 'HASH' && $full->encode($got) eq $full->encode($want);
+    $enc_mismatch++ unless Loomy::ContentExport::body_json($got) eq substr($full->encode($got),1);
+  }
+  cmp_ok($fast,'>',100,'the fast reader accepts a substantial share of plain rows');
+  is($mismatch,0,'every row the fast reader accepts decodes identically to the full decoder');
+  is($enc_mismatch,0,'the flat writer emits the same bytes as the full encoder');
+  my $mixed={a=>1,b=>'x',c=>0.5,d=>'12',e=>3};
+  is(Loomy::ContentExport::body_json($mixed),substr($full->encode($mixed),1),'string and numeric kinds stay distinct in the flat writer');
+  for my $odd ({a=>"caf\x{e9}"},{a=>"q\"uote"},{a=>[1]},{a=>undef},{a=>1e20},{a=>JSON::PP::true()},{'a-b'=>1}) {
+    is(Loomy::ContentExport::body_json($odd),substr($full->encode($odd),1),'unusual bodies fall back to the full encoder');
+  }
+}
 
 # Feedback keeps its independent structural bundle, explicit user body and
 # useful versions/type/phase, with no raw-mode dependency or durable body copy.
@@ -822,6 +1016,31 @@ for my $sub (qw(list triage mark close)) {
     command('',{},'/bin/bash',"$repo/scripts/loomy-feedback.sh",$sub,'--print','--root',$root)
   });
   isnt($s,0,"feedback --print refuses accidental $sub instead of contacting GitHub");
+}
+
+# Control and bidi characters are visibly escaped: the previewed text is the text that is sent.
+{
+  my $message="Hidden \x{202e}reverse\x{2066} \e[31mred\e[0m \x{7}bell";
+  my ($s,$out,$e)=command('',{},'/bin/bash',"$repo/scripts/loomy-feedback.sh",'--root',$root,'--print',encode('UTF-8',$message));
+  is($s,0,'feedback --print accepts a message with control and bidi characters') or diag $e;
+  unlike($out,qr/[\x00-\x08\x0b-\x1f\x7f]|\xe2\x80\xae|\xe2\x81\xa6/,'no raw control or bidi byte reaches the printed body');
+  like($out,qr/\\u\{202E\}reverse\\u\{2066\} \\x1B\[31mred\\x1B\[0m \\x07bell/,'control and bidi characters are shown as visible escapes');
+}
+
+# One stale or identity-less project does not block the machine report.
+{
+  my $noid=project('all-no-identity',0); put("$noid/.loomy/logs/events.jsonl",lines($legacy));
+  put("$ENV{XDG_CONFIG_HOME}/loomy/projects","$numeric\n$noid\n$coverage\n");
+  my $registry=bytes("$ENV{XDG_CONFIG_HOME}/loomy/projects");
+  my ($s,$out,$e)=readonly('all-project report with a stale project',$work,sub {cli('report',$numeric,'--all')});
+  is($s,0,'a project without identity is skipped, not fatal') or diag $e;
+  like($out.$e,qr/Skipped \S*all-no-identity: /,'the skipped project is named');
+  like($out.$e,qr/2 project\(s\)/,'the other projects are kept');
+  my $md_all="$work/all-skip-reports"; my ($ms,undef,$me)=cli('report',$numeric,'--all','--md',$md_all);
+  is($ms,0,'explicit all-project Markdown also skips it') or diag $me;
+  my ($skipped_md)=glob("$md_all/*-all.md"); my $skipped_text=$skipped_md ? bytes($skipped_md) : '';
+  unlike($skipped_text,qr/all-no-identity/,'the skipped project does not appear in the Markdown');
+  is(bytes("$ENV{XDG_CONFIG_HOME}/loomy/projects"),$registry,'the registry is not rewritten');
 }
 
 is(-e $calls ? bytes($calls) : '', '', 'all probes made zero provider, network, posting or process-census calls');

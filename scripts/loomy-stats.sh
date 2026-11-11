@@ -25,6 +25,10 @@ source "$SCRIPT_DIR/lib/usage.sh"
 tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
 tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
 export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
+tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+export LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
 
 ROOT=""; SINCE=""
 while [[ $# -gt 0 ]]; do

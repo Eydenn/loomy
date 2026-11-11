@@ -4,7 +4,7 @@
 #   loomy-report.sh --all        every Loomy project on this machine, side by side
 #   loomy-report.sh --md [dir]   also writes it as Markdown, to keep in the repository (docs/reports/ by default)
 # Figures come from the project log (.loomy/logs); costs are estimates at list price, tokens are exact.
-# The Markdown file holds project/task IDs and structural figures, never names or task titles.
+# The Markdown file holds a derived project ID, task IDs and structural figures, never names or task titles.
 set -uo pipefail
 # Caller-exported variables must not turn local display content into a child
 # process environment after assignment.
@@ -24,7 +24,10 @@ source "$SCRIPT_DIR/lib/usage.sh"
 
 tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
 tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
-export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
+tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
 
 ROOT=""; ALL=0; MD=0; MD_DIR=""
 while [[ $# -gt 0 ]]; do
@@ -62,12 +65,9 @@ report_phase() {
     *) printf '%s' unknown ;;
   esac
 }
-report_project_id() {
-  perl -e 'require $ARGV[0]; my $p=Loomy::ContentPolicy::export_policy_snapshot($ARGV[1],"structural"); print $p->{project_id}' \
-    "$SCRIPT_DIR/lib/content-policy.pl" "$1" 2>/dev/null || {
-      t "Read-only policy unavailable: missing or invalid project identity." >&2; echo >&2; return 1;
-    }
-}
+# A short derived label, never the persistent project identity or its salt: this
+# value may reach a committable Markdown file. The helper names unsafe directories.
+report_project_id() { perl "$SCRIPT_DIR/lib/content-export.pl" report-id "$1" || return 1; }
 
 # metrics <root>: allowlisted figures only. Keep the existing aggregation after
 # forcing validation/projection, independently of any legacy journal grant.
@@ -118,11 +118,25 @@ else
   PROJECTS=("$ROOT")
 fi
 
-ROWS=()
+ROWS=(); SKIPPED=(); OK_PROJECTS=()
 for p in "${PROJECTS[@]}"; do
-  row="$(metrics "$p")" || exit 1
-  ROWS+=("$row")
+  if (( ALL )); then
+    # One stale, unsafe or identity-less project must not block the machine report.
+    row="$(metrics "$p" 2>/dev/null)" || { SKIPPED+=("$p"); continue; }
+  else
+    row="$(metrics "$p")" || exit 1
+  fi
+  ROWS+=("$row"); OK_PROJECTS+=("$p")
 done
+if (( ALL )); then
+  if (( ${#ROWS[@]} == 0 )); then
+    for p in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
+      t "Skipped %s: identity, policy or project files are missing, unsafe or unreadable." "$(printf '%s' "${p/#$HOME/~}" | safe_display)" >&2; echo >&2
+    done
+    t "No project could be reported." >&2; echo >&2; exit 1
+  fi
+  PROJECTS=("${OK_PROJECTS[@]}")
+fi
 TASK_FILES=()
 if (( ! ALL )); then
   for f in "$ROOT"/.loomy/tasks/*.md; do [[ ! -f "$f" ]] || TASK_FILES+=("$f"); done
@@ -134,6 +148,9 @@ else ui_banner "$(t "Report")" "${C_RESET}${C_TITLE}$(project_name "$ROOT")${C_R
 
 if (( ALL )); then
   ui_section "$(t "PROJECTS")"
+  for p in ${SKIPPED[@]+"${SKIPPED[@]}"}; do
+    ui_warn "$(t "Skipped %s: identity, policy or project files are missing, unsafe or unreadable." "$(printf '%s' "${p/#$HOME/~}" | safe_display)")"
+  done
   tn=0; tc=0; tt=0
   row_index=0
   for m in "${ROWS[@]}"; do
@@ -251,70 +268,96 @@ if (( MD )); then
   done
   MARKDOWN="$(render_markdown)" || exit 1
 
-  # O_EXCL protects old reports (including symlinks/hardlinks/FIFOs). Walk and
-  # pin every directory through file descriptors, verify the chain again, and
-  # create new directories/files privately even under a permissive umask.
-  if ! printf '%s\n' "$MARKDOWN" | perl -MFcntl=:DEFAULT,:mode -e '
+  # Walk and pin every directory through descriptors and verify the chain again.
+  # Only directories this tool creates (private from creation), the target
+  # directory and the target file are safety-checked; pre-existing project
+  # ancestors (e.g. a 775 project under umask 002) are never judged. A same-day
+  # report that Loomy owns (regular file, same uid, no-follow, one link) is
+  # replaced atomically through a private temporary file and rename; anything
+  # else at that name is refused untouched.
+  rc=0
+  printf '%s\n' "$MARKDOWN" | perl -MFcntl=:DEFAULT,:mode -e '
     use strict; use warnings;
-    my ($dir,$name)=@ARGV;
-    die "report destination unavailable\n" unless $dir =~ m{\A/} && $dir !~ /[\x00-\x1f\x7f]/
+    my ($dir,$name,$lib)=@ARGV; require "$lib/content-policy.pl";
+    sub fail {die {code=>$_[0]}}   # 1 other, 3 existing file not ours, 4 unsafe directory
+    fail(1) unless $dir =~ m{\A/} && $dir !~ /[\x00-\x1f\x7f]/
       && $name =~ /\Areport-\d{4}-\d\d-\d\d(?:-all)?\.md\z/;
     # macOS exposes these root-owned system aliases. No user-controlled link
     # or destination component is followed by the directory walk below.
     for my $alias (qw(tmp var)) {
       next unless $dir =~ m{\A/$alias(?:/|\z)} && -l "/$alias";
       my @s=lstat("/$alias"); my $to=readlink("/$alias")//"";
-      die "report destination unavailable\n" unless $s[4]==0 && ($to eq "private/$alias" || $to eq "/private/$alias");
+      fail(1) unless $s[4]==0 && ($to eq "private/$alias" || $to eq "/private/$alias");
       $dir =~ s{\A/$alias(?=/|\z)}{/private/$alias};
     }
     my @parts=grep {length && $_ ne "."} split m{/},$dir;
-    die "report destination unavailable\n" if grep {$_ eq ".."} @parts;
+    fail(1) if grep {$_ eq ".."} @parts;
     my $body="";
-    while (1) {my $n=sysread(STDIN,my $chunk,65536); die "report input unavailable\n" unless defined $n; last unless $n;
-      $body.=$chunk; die "report input unavailable\n" if length($body)>8388608}
-    my (@chain,@created,$file,$file_stat,$final); my $mask=umask 0077;
+    while (1) {my $n=sysread(STDIN,my $chunk,65536); fail(1) unless defined $n; last unless $n;
+      $body.=$chunk; fail(1) if length($body)>8388608}
+    my (@chain,@created,$tmp,$tmpname,$tmp_stat,$final); my $mask=umask 0077;
     sub same {my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1] && $a->[2]==$b->[2] && $a->[4]==$b->[4] && $a->[5]==$b->[5]}
+    sub ident {my ($a,$b)=@_; return @$a && @$b && $a->[0]==$b->[0] && $a->[1]==$b->[1]}
     sub recheck {
-      for my $link (@chain) {chdir $link->[0] or die "report destination changed\n";
-        my @s=lstat($link->[1]); die "report destination changed\n" unless same(\@s,$link->[2])}
-      chdir $final or die "report destination changed\n";
+      for my $link (@chain) {chdir $link->[0] or fail(1);
+        my @s=lstat($link->[1]); fail(1) unless same(\@s,$link->[2])}
+      chdir $final or fail(1);
     }
     my $ok=eval {
-      sysopen my $parent,"/",O_RDONLY|O_NOFOLLOW or die "report destination unavailable\n";
-      chdir $parent or die "report destination unavailable\n";
+      sysopen my $parent,"/",O_RDONLY|O_NOFOLLOW or fail(1);
+      chdir $parent or fail(1);
       for my $i (0..$#parts) {
         my $part=$parts[$i]; my @s=lstat($part); my $new=0;
-        unless (@s) {mkdir $part,0700 or die "report destination unavailable\n"; @s=lstat($part); $new=1}
-        die "report destination unavailable\n" unless @s && S_ISDIR($s[2]);
-        # Only a root-owned sticky system ancestor can be world writable.
-        my $system_tmp=$i<$#parts && $s[4]==0 && ($s[2]&01000);
-        die "report destination unavailable\n" if ($s[2]&022) && !$system_tmp;
-        die "report destination unavailable\n" if $i==$#parts && $s[4]!=$<;
-        sysopen my $child,$part,O_RDONLY|O_NOFOLLOW or die "report destination unavailable\n";
-        my @f=stat($child); die "report destination changed\n" unless same(\@s,\@f);
+        unless (@s) {mkdir $part,0700 or fail(1); @s=lstat($part); $new=1}
+        fail(4) unless @s && S_ISDIR($s[2]);
+        if ($i==$#parts) {
+          # The target directory receives the file: ours, and not group/world writable
+          # (group write only for the private group).
+          fail(4) if $s[4]!=$< || Loomy::ContentPolicy::_dir_unsafe($s[2],$s[5],1);
+        }
+        sysopen my $child,$part,O_RDONLY|O_NOFOLLOW or fail(4);
+        my @f=stat($child); fail(1) unless same(\@s,\@f);
         my $link=[$parent,$part,\@f]; push @chain,$link; push @created,$link if $new;
-        chdir $child or die "report destination changed\n"; $parent=$child;
+        chdir $child or fail(1); $parent=$child;
       }
       $final=$parent; recheck();
-      sysopen $file,$name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "report destination unavailable\n";
-      my @s=stat($file); $file_stat=\@s;
-      die "report destination changed\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
-      my $at=0; while ($at<length($body)) {my $n=syswrite($file,$body,length($body)-$at,$at); die "report write failed\n" unless $n; $at+=$n}
-      recheck(); my @f=stat($file); my @path=lstat($name);
-      die "report destination changed\n" unless same(\@f,$file_stat) && same(\@path,$file_stat) && $f[3]==1 && $path[3]==1;
-      close $file or die "report write failed\n"; undef $file;
+      my @t=lstat($name); my $exists=scalar(@t);
+      if ($exists) {
+        fail(3) unless S_ISREG($t[2]) && $t[3]==1 && $t[4]==$< && !Loomy::ContentPolicy::_dir_unsafe($t[2],$t[5],1);
+        sysopen my $old,$name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or fail(3);
+        my @o=stat($old); fail(3) unless ident(\@t,\@o);
+      }
+      for my $try (1..16) {
+        $tmpname=sprintf(".%s.%d.%d.tmp",$name,$$,int(rand(1e9)));
+        last if sysopen($tmp,$tmpname,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600);
+        undef $tmpname; fail(1) if $try==16;
+      }
+      my @s=stat($tmp); $tmp_stat=\@s;
+      fail(1) unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
+      my $at=0; while ($at<length($body)) {my $n=syswrite($tmp,$body,length($body)-$at,$at); fail(1) unless $n; $at+=$n}
+      close $tmp or fail(1); undef $tmp;
+      recheck();
+      if ($exists) {rename($tmpname,$name) or fail(1)}
+      else {link($tmpname,$name) or fail(-e $name ? 3 : 1); unlink $tmpname}
+      undef $tmpname;
+      my @f=lstat($name); fail(1) unless ident(\@f,$tmp_stat) && $f[3]==1;
       1;
     };
+    my $err=$@;
     unless ($ok) {
-      close $file if $file;
-      if ($final && $file_stat && chdir($final)) {my @s=lstat($name); unlink $name if same(\@s,$file_stat)}
+      close $tmp if $tmp;
+      if ($final && defined($tmpname) && chdir($final)) {my @s=lstat($tmpname); unlink $tmpname if $tmp_stat && ident(\@s,$tmp_stat)}
       for my $link (reverse @created) {next unless chdir($link->[0]); my @s=lstat($link->[1]); rmdir $link->[1] if same(\@s,$link->[2])}
-      die "report destination unavailable\n";
+      exit(ref($err) eq "HASH" ? $err->{code} : 1);
     }
     umask $mask;
-  ' "$out_dir" "${OUT##*/}" 2>/dev/null; then
-    t "Markdown report refused: destination is unsafe, already exists, or could not be written." >&2; echo >&2; exit 1
-  fi
+  ' "$out_dir" "${OUT##*/}" "$SCRIPT_DIR/lib" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) ;;
+    3) t "Markdown report refused: an existing report is not a regular file owned by you." >&2; echo >&2; exit 1 ;;
+    4) t "Markdown report refused: the destination directory is unsafe (not yours, or writable by others)." >&2; echo >&2; exit 1 ;;
+    *) t "Markdown report refused: the destination could not be written." >&2; echo >&2; exit 1 ;;
+  esac
   ui_rail ""
   ui_rail "$(t "Markdown report: %s" "$(printf '%s' "${OUT/#$HOME/~}" | safe_display)")"
 fi

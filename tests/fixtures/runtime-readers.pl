@@ -38,6 +38,7 @@ $ENV{PATH}='/usr/bin:/bin:/usr/sbin:/sbin';
 my $json=JSON::PP->new->utf8->canonical;
 require "$repo/scripts/lib/runtime-paths.pl";
 require "$repo/scripts/lib/content-policy.pl";
+{ no warnings "redefine"; *Loomy::PrivateGroup::_primary_uids=sub {[$<]} }
 
 my $project_id='p'.('a'x64);
 my $other_id='p'.('b'x64);

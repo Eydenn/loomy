@@ -2636,5 +2636,9 @@ _t_fr() {
     'remote host is this machine, so its hooks would run through your own ssh: refused (%s)') _T='hôte distant = cette machine, ses hooks passeraient par ton propre ssh : refusé (%s)' ;;
     'Earlier privacy choices are not recorded on this machine · choose again') _T='Les choix de confidentialité précédents ne sont pas enregistrés sur cette machine · choisis à nouveau' ;;
     'Earlier privacy choices are not recorded on this machine · run loomy privacy labels recommended') _T='Les choix de confidentialité précédents ne sont pas enregistrés sur cette machine · lance loomy privacy labels recommended' ;;
+    'No absolute folder for %s: records are not saved') _T='Aucun dossier absolu pour %s : les enregistrements ne sont pas sauvegardés' ;;
+    'set HOME to an absolute path, or %s to an absolute path') _T='définis HOME avec un chemin absolu, ou %s avec un chemin absolu' ;;
+    'USER FOLDERS') _T='DOSSIERS UTILISATEUR' ;;
+    'where consent, companion, cache and quarantine records are kept') _T='où sont gardés les consentements, compagnons, caches et quarantaines' ;;
   esac
 }

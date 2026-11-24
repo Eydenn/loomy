@@ -528,6 +528,18 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
         }
         ok(!-e "$x/tracked" && !-e "$other/tracked",'LR7 no file named tracked anywhere');
     }
+    {   # D5: the gate cache follows the one XDG rule: an unset, empty or relative XDG_CACHE_HOME with an unset, empty or relative HOME never creates anything relative.
+        my $x=project(1); put("$x/.loomy/logs/events.jsonl","orig\n"); git($x,'add','-f','.loomy/logs/events.jsonl'); commit_all($x); sleep 2.2;
+        my $other="$work/d5cwd".++$pn; make_path($other);
+        for my $cache (undef,'','rel/cache') { for my $home (undef,'','relhome') {
+            my @before=map {[$_,manifest($_)]} ($x,$other);
+            my $o=run(['bash','-c','cd "$1" && perl -e \'require "$ARGV[0]/scripts/lib/journal-gate.pl"; exit(Loomy::JournalGate::check("$ARGV[1]/.loomy/logs") ? 0 : 1)\' "$2" "$3"','_',$other,$repo,$x],
+                env=>{XDG_CACHE_HOME=>$cache,HOME=>$home,XDG_RUNTIME_DIR=>undef,TMPDIR=>undef});
+            isnt($o->{rc},0,'D5 gate: tracked runtime refused without an absolute cache base ('.join(',',map {defined $_ ? "[$_]" : 'unset'} $cache,$home).')');
+            is_deeply([map {manifest($_->[0])} @before],[map {$_->[1]} @before],'D5 gate: nothing created in the project or the working directory');
+        } }
+        ok(!-e "$other/rel" && !-e "$other/relhome" && !-e "$x/rel" && !-e "$x/relhome",'D5 gate: no relative cache folder anywhere');
+    }
     {   # LR7: an aliased worktree (its logs symlinked to the main project logs, which track events.jsonl) writes nothing into main.
         my $m=project(1); my $w="$work/wt".++$pn; git($m,'worktree','add','--quiet','-b',"wt$pn",$w);   # the worktree is taken before the main project tracks anything
         put("$m/.loomy/logs/events.jsonl","orig\n"); git($m,'add','-f','.loomy/logs/events.jsonl'); commit_all($m);
@@ -709,6 +721,23 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
           my $d5=run(['bash',"$repo/scripts/loomy-doctor.sh",'--root',$r5,'--fix'],env=>{XDG_STATE_HOME=>$sg});
           if ($priv) { like($d5->{all},qr/removed from the Git index/,'LR8-5 private group (this machine): a 0775 state folder is accepted and the fix works'); ok(-d "$sg/loomy/quarantine",'LR8-5 and used') }
           else { like($d5->{all},qr/Could not move the shipped files/,'LR8-5 shared group (this machine): a 0775 state folder is refused'); ok(!-e "$sg/loomy",'LR8-5 and untouched') } }
+        # D5: the quarantine base follows the one XDG rule: an unset, empty or relative XDG_STATE_HOME with an unset, empty or relative HOME
+        # moves nothing, creates nothing relative to the working directory, and doctor names the cause; an absolute HOME is the fallback.
+        { my $r6=project(1); put("$r6/.loomy/logs/content-policy.conf",$granting); chmod 0600,"$r6/.loomy/logs/content-policy.conf"; git($r6,'add','-f','.loomy/logs/content-policy.conf'); commit_all($r6); sleep 2.2;
+          my $cwd="$work/d5state".++$pn; make_path($cwd);
+          for my $st (undef,'','rel/state') { for my $home (undef,'','relhome') {
+            my $lbl=join(',',map {defined $_ ? "[$_]" : 'unset'} $st,$home);
+            my $f=run(['bash','-c','cd "$1" && bash "$2/scripts/loomy-doctor.sh" --root "$3" --fix','_',$cwd,$repo,$r6],env=>{XDG_STATE_HOME=>$st,HOME=>$home});
+            like($f->{all},qr/Could not move the shipped files/,"D5 quarantine: no absolute base ($lbl) fails closed"); like($f->{all},qr/set HOME or XDG_STATE_HOME/,"D5 quarantine: and says which variables to set ($lbl)");
+            is(scalar(grep {$_ ne '.' && $_ ne '..'} do {opendir(my $dh,$cwd); readdir $dh}),0,"D5 quarantine: nothing created in the working directory ($lbl)");
+            like(`git -C '$r6' ls-files .loomy/logs`,qr/content-policy\.conf/,"D5 quarantine: the shipped policy stays tracked ($lbl)");
+          } }
+          my $dn=run(['bash','-c','cd "$1" && bash "$2/scripts/loomy-doctor.sh" --root "$3"','_',$cwd,$repo,$r6],env=>{XDG_STATE_HOME=>'rel/state',XDG_CACHE_HOME=>'',XDG_CONFIG_HOME=>'rel/cfg',HOME=>'relhome'});
+          for my $v (qw(XDG_STATE_HOME XDG_CACHE_HOME XDG_CONFIG_HOME)) { like($dn->{all},qr/No absolute folder for \Q$v\E/,"D5 doctor names the unusable base $v") }
+          my $h="$work/d5home".++$pn; make_path($h,{mode=>0700});
+          my $fb=run(['bash','-c','cd "$1" && bash "$2/scripts/loomy-doctor.sh" --root "$3" --fix','_',$cwd,$repo,$r6],env=>{XDG_STATE_HOME=>'rel/state',HOME=>$h});
+          like($fb->{all},qr/removed from the Git index/,'D5 quarantine: a relative XDG_STATE_HOME falls back to the absolute HOME/.local/state'); ok(-d "$h/.local/state/loomy/quarantine",'D5 quarantine: and it is used');
+          is(scalar(grep {$_ ne '.' && $_ ne '..'} do {opendir(my $dh,$cwd); readdir $dh}),0,'D5 quarantine: still nothing in the working directory'); }
     }
     {   # RCUX: an unrecorded policy (0.17.9, moved project, hand edit) says why its choices were reset: privacy labels, status hint, first-use screen.
         my %msg=(en=>'Earlier privacy choices are not recorded on this machine · choose again',fr=>'Les choix de confidentialité précédents ne sont pas enregistrés sur cette machine · choisis à nouveau');

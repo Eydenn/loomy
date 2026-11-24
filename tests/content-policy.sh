@@ -42,6 +42,7 @@ use JSON::PP;
 use Fcntl qw(:mode :flock);
 use Time::HiRes qw(time);
 my ($repo,$work)=@ARGV; require "$repo/scripts/lib/content-policy.pl";
+{ no warnings "redefine"; *Loomy::PrivateGroup::_primary_uids=sub {[$<]} }   # the host passwd database stays out of the in-project group tests (the scan itself: LR8-5, D5)
 my $json=JSON::PP->new->utf8->canonical;
 sub project {
     my ($name)=@_; my $r="$work/$name"; make_path("$r/.loomy/logs",{mode=>0700}); return $r;
@@ -734,6 +735,28 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
     { local $ENV{XDG_CONFIG_HOME}=$d; $stub->([],[$<]); ok(eval {Loomy::PolicyRecord::record($root,'1:2',('b' x 64)); 1},'LR8-5 consent records: a 0775 base of a private group is used'); ok(!defined Loomy::PolicyRecord::unsafe_base(),'LR8-5 (not reported unsafe)');
       $stub->(['x'],[$<]); ok(!eval {Loomy::PolicyRecord::record($root,'1:2',('b' x 64)); 1},'LR8-5 consent records: a shared group is refused'); is(Loomy::PolicyRecord::unsafe_base(),$d,'LR8-5 (and named)'); }
     { local $ENV{XDG_CACHE_HOME}=$d; $stub->([],[$<]); ok(defined Loomy::JournalGate::_cdir(1),'LR8-5 barrier cache: a 0775 base of a private group is used'); $stub->(['x'],[$<]); ok(!defined Loomy::JournalGate::_cdir(0),'LR8-5 barrier cache: a shared group is refused'); }
+    # D5: one XDG rule. A variable is used only when absolute; else HOME/.config when HOME is absolute; else nothing is persisted
+    # (the record dies, the consent is not trusted, nothing is created relative to the working directory).
+    { my $cwd="$work/d5-cwd"; make_path($cwd); require Cwd; my $back=Cwd::getcwd(); chdir $cwd or die; $stub->([],[$<]);
+      my $okhome="$work/d5-home"; make_path("$okhome/.config",{mode=>0700});
+      for my $cfg (undef,'','rel/cfg','./cfg') {
+        { local $ENV{HOME}=$okhome; local ($ENV{XDG_CONFIG_HOME})=($cfg); delete $ENV{XDG_CONFIG_HOME} unless defined $cfg;
+          is(Loomy::PolicyRecord::_base(),"$okhome/.config",'D5 consent base falls back to HOME/.config for '.(defined $cfg ? "[$cfg]" : 'unset')); }
+        for my $home (undef,'','relhome') {
+          local $ENV{XDG_CONFIG_HOME}=$cfg; delete $ENV{XDG_CONFIG_HOME} unless defined $cfg;
+          local $ENV{HOME}=$home; delete $ENV{HOME} unless defined $home;
+          my $ok=eval {Loomy::PolicyRecord::record($root,'1:2',('c' x 64)); 1};
+          ok(!$ok && !defined Loomy::PolicyRecord::_base() && !defined Loomy::PolicyRecord::unsafe_base(),'D5 consent record: no absolute base ('.join(',',map {defined $_ ? "[$_]" : 'unset'} $cfg,$home).') records nothing');
+        }
+      }
+      opendir(my $dh,$cwd); my @left=grep {$_ ne '.' && $_ ne '..'} readdir $dh; closedir $dh; is(scalar(@left),0,'D5 nothing created relative to the working directory'); chdir $back;
+      # The in-project rule keeps its behaviour and gains the passwd scan: another account with the group as primary group is refused.
+      my $user=(getpwuid($<))[0]; no warnings 'redefine';
+      local *Loomy::ContentPolicy::_group_info=sub {($user,'')};
+      $stub->([],[$<]); ok(!Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: private group accepted');
+      $stub->([],[$<,$<+1]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: a group shared through another passwd entry is now refused');
+      $stub->([],[$<]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,0),'D5 in-project: group write stays refused outside .loomy and memory');
+    }
     no warnings 'redefine'; *Loomy::PrivateGroup::_members=$real_m; *Loomy::PrivateGroup::_primary_uids=$real_p; Loomy::PrivateGroup::_reset();
 }
 done_testing();

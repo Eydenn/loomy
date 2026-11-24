@@ -34,9 +34,8 @@ unless (@$hits) { print "none\n"; exit 0 }
 # directory of ours; the files are then created relative to the final directory, pinned by chdir and re-checked by stat.
 # Returns the path or undef (the caller prints the failure line).
 sub _quarantine_dir {
-    my $home=$ENV{HOME}; my $base=$ENV{XDG_STATE_HOME};
-    $base=(defined $home && $home =~ m{\A/}) ? "$home/.local/state" : undef unless defined $base && $base =~ m{\A/};
-    return unless defined $base; $base =~ s{/+\z}{};
+    my $base=Loomy::PrivateGroup::xdg_base('XDG_STATE_HOME','.local/state');
+    return unless defined $base;
     my $old=umask 0077; my $cur=""; my $res;
     $res=eval {
         my @parts=grep {length} split m{/},$base;

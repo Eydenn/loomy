@@ -2,6 +2,10 @@
 
 Loomy stays at 0.x until the whole thing has been validated in real conditions. 1.0.0 will come after that validation.
 
+## Unreleased
+
+- User-level records (consent, private-history companion and its verdict cache, journal gate cache, doctor quarantine) now share one rule for their folders: an `XDG_*_HOME` value is used only when it is an absolute path, otherwise `$HOME/<default>` when `HOME` is absolute, otherwise nothing is saved and `loomy doctor` names the variable to set. Their base folder must be yours and not world writable, and group writable only for your own private group (checked against the passwd database, also for `.loomy` and `.loomy/memory`); the companion lock file is created `0600`. A private-history companion that was recorded under a relative `XDG_CONFIG_HOME` is no longer matched: it shows `Private history not verified · run loomy privacy adopt`, and `loomy privacy adopt` records it again.
+
 ## 0.17.10 — 2026-11-20
 
 ### One live collector per project

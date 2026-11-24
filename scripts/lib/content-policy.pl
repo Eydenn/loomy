@@ -83,15 +83,9 @@ sub parse_policy {
 # a write; check the registered locations again before committing. Existing modes stay intact.
 # Group write is tolerated on .loomy and .loomy/memory only when the directory
 # group is the user's private group (group name == user name, nobody else a
-# member). Shared groups such as macOS staff, and any world write, are refused.
+# member, no other account with it as primary group). Shared groups such as macOS staff, and any world write, are refused.
 sub _group_info { my @g=getgrgid($_[0]); return @g ? ($g[0],$g[3]) : () }
-sub _private_group {
-    my ($gid)=@_; my @pw=getpwuid($<); my ($name,$members)=_group_info($gid);
-    # getgrgid lists only secondary members: also require the group to be the user's own primary group.
-    return 0 unless @pw && defined($name) && $name eq $pw[0] && $gid==$pw[3];
-    for my $m (split ' ',$members//'') { return 0 unless $m eq $pw[0] }
-    return 1;
-}
+sub _private_group { return Loomy::RuntimePaths::private_group($_[0],\&_group_info) }
 sub _dir_unsafe {
     return Loomy::RuntimePaths::dir_unsafe(@_,\&_private_group);
 }

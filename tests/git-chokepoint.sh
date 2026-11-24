@@ -139,6 +139,61 @@ if (( rc == 0 )) && [[ -n "$(git -C "$BARE" for-each-ref refs/heads/main)" ]]; t
 if grep -q "$G" "$WORK/config/loomy/companions" 2>/dev/null; then ok 'created companion: provenance recorded in the per-user config'; else : >"$OUT"; ko 'created companion: nothing recorded'; fi
 printf 'b\n' >>"$G/AGENTS.md"; bash "$REPO/bin/loomy" privacy sync >"$OUT" 2>&1; rc=$?
 if (( rc == 0 )) && [[ "$(git --git-dir="$BARE" show main:AGENTS.md 2>/dev/null | wc -l | tr -d ' ')" == 2 ]]; then ok 'created companion: sync keeps working after the hardening'; else ko 'created companion: sync broken'; fi
+# ── D5: one XDG rule, one private-group rule, lock mode (companion store and verdict cache) ──
+LIBD="$REPO/scripts/lib"; mode_of() { perl -e 'printf "%o", (stat $ARGV[0])[2] & 07777' "$1"; }
+x_base() { ( cd "$XW" && env "$@" bash -c 'source "$1/scripts/lib/privacy.sh"; loomy_xdg_base "$2"' _ "$REPO" "$K" 2>/dev/null ); }
+XW="$WORK/xdgcwd"; mkdir -p "$XW"
+bad=""
+for K in config cache state; do
+  V="XDG_$(printf '%s' "$K" | tr '[:lower:]' '[:upper:]')_HOME"; D=".config"; [[ $K == cache ]] && D=".cache"; [[ $K == state ]] && D=".local/state"
+  [[ "$(K=$K x_base HOME=/h "$V=/abs/x/")" == /abs/x ]] || bad="$bad $K:absolute"
+  for rv in "" "rel/x" "./x" "tilde$(printf '\176')/x"; do [[ "$(K=$K x_base HOME=/h "$V=$rv")" == "/h/$D" ]] || bad="$bad $K:[$rv]"; done
+  [[ "$(K=$K x_base -u "$V" HOME=/h)" == "/h/$D" ]] || bad="$bad $K:unset"
+  for hv in "" "relhome"; do for rv in "" "rel/x"; do K=$K x_base "HOME=$hv" "$V=$rv" >"$OUT"; [[ ! -s "$OUT" ]] || bad="$bad $K:home[$hv][$rv]"; done; done
+  K=$K x_base -u HOME "$V=rel/x" >"$OUT"; [[ ! -s "$OUT" ]] || bad="$bad $K:nohome"
+  K=$K x_base -u HOME -u "$V" >"$OUT"; [[ ! -s "$OUT" ]] || bad="$bad $K:nohome-unset"
+done
+printf '%s\n' "$bad" >"$OUT"
+if [[ -z "$bad" ]]; then ok 'XDG bases: an absolute variable, else absolute HOME/<default>, else none (unset, empty, relative; config, cache, state)'; else ko 'XDG base resolution differs'; fi
+# Recording a companion under hostile bases never writes relative to the working directory.
+cp "$WORK/config/loomy/companions" "$WORK/companions.keep"; rm -rf "${XW:?}"/*
+( cd "$XW" && env -u HOME XDG_CONFIG_HOME=cfg XDG_CACHE_HOME= XDG_STATE_HOME=st bash "$REPO/bin/loomy" privacy adopt ) >"$OUT" 2>&1 </dev/null
+if [[ -z "$(ls -A "$XW")" ]]; then ok 'no absolute base (HOME unset, relative XDG): adopt creates nothing in the working directory'; else ls -A "$XW" >"$OUT"; ko 'a relative base was created in the working directory'; fi
+( cd "$G" && env HOME=relhome XDG_CONFIG_HOME=cfg XDG_CACHE_HOME= XDG_STATE_HOME=st bash "$REPO/bin/loomy" privacy sync ) >"$OUT" 2>&1 </dev/null; rc=$?
+if (( rc != 0 )) && grep -q 'not verified' "$OUT" && [[ ! -e "$G/cfg" && ! -e "$G/relhome" && ! -e "$G/st" ]]; then ok 'no absolute base: the companion is not verified, sync refuses, nothing relative is created'; else ko 'companion trusted or relative folder created without an absolute base'; fi
+( cd "$G" && env HOME=relhome XDG_CONFIG_HOME=cfg XDG_CACHE_HOME= XDG_STATE_HOME=st bash "$REPO/scripts/loomy-doctor.sh" --root "$G" ) >"$OUT" 2>&1 </dev/null
+if grep -q 'No absolute folder for XDG_CONFIG_HOME' "$OUT" && grep -q 'No absolute folder for XDG_CACHE_HOME' "$OUT" && grep -q 'No absolute folder for XDG_STATE_HOME' "$OUT" && grep -q 'Private history not verified' "$OUT"; then ok 'doctor names each unusable base (config, cache, state) and the unverified companion'; else ko 'doctor does not name the unusable bases'; fi
+( cd "$G" && env XDG_CONFIG_HOME=cfg XDG_CACHE_HOME= bash "$REPO/scripts/loomy-doctor.sh" --root "$G" ) >"$OUT" 2>&1 </dev/null
+if ! grep -q 'No absolute folder' "$OUT"; then ok 'relative or empty XDG values fall back to the absolute HOME defaults: doctor reports no unusable base'; else ko 'doctor reported a base that has an absolute HOME fallback'; fi
+# A companion recorded under a relative XDG_CONFIG_HOME (older Loomy) no longer matches: upgrade path is the adopt note.
+mkdir -p "$G/relcfg/loomy"; cp "$WORK/companions.keep" "$G/relcfg/loomy/companions"
+rm -f "$WORK/config/loomy/companions"; ( cd "$G" && XDG_CONFIG_HOME=relcfg bash "$REPO/bin/loomy" privacy sync ) >"$OUT" 2>&1 </dev/null; rc=$?
+if (( rc != 0 )) && grep -q 'not verified' "$OUT"; then ok 'a companion recorded under a relative XDG_CONFIG_HOME is unrecorded now: "not verified · run loomy privacy adopt"'; else ko 'a relative-base record still trusted'; fi
+rm -rf "$G/relcfg"; cp "$WORK/companions.keep" "$WORK/config/loomy/companions"
+# Lock mode: explicit 0600, also for a lock file that already exists with a wider mode.
+L="$WORK/config/loomy/companions.lock"
+if [[ -e "$L" && "$(mode_of "$L")" == 600 ]]; then ok 'companion lock file is 0600'; else mode_of "$L" >"$OUT" 2>&1; ko 'companion lock file is not 0600'; fi
+chmod 666 "$L"; perl "$LIBD/companion.pl" forget "$WORK/config/loomy/companions" "$WORK/none" >/dev/null 2>&1
+if [[ "$(mode_of "$L")" == 600 ]]; then ok 'a wider existing lock file is tightened to 0600'; else mode_of "$L" >"$OUT"; ko 'existing lock file kept a wide mode'; fi
+( umask 000; rm -f "$L"; perl "$LIBD/companion.pl" forget "$WORK/config/loomy/companions" "$WORK/none" >/dev/null 2>&1 )
+if [[ "$(mode_of "$L")" == 600 ]]; then ok 'a lock file created under umask 000 is 0600'; else mode_of "$L" >"$OUT"; ko 'new lock file ignores the explicit mode'; fi
+# Group-writable base: refused under a shared group, accepted under a user-private group (stubbed group lookup).
+GW="$WORK/gwbase"; mkdir -p "$GW"; chgrp "$(id -g)" "$GW" 2>/dev/null; chmod 775 "$GW"
+K64="$(printf 'a%.0s' $(seq 64))"
+cpl_stub() { local members="$1"; shift; perl -e 'my $l=shift; my $m=shift; require "$l/private-group.pl"; no warnings "redefine"; *Loomy::PrivateGroup::_members=sub{[split /,/,$m]}; *Loomy::PrivateGroup::_primary_uids=sub{[$<]}; Loomy::PrivateGroup::_reset(); do "$l/companion.pl"; die $@ if $@' "$LIBD" "$members" "$@"; }
+cpl_stub "someone-else" vadd "$GW/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )) && [[ ! -e "$GW/loomy/companion-verdicts" ]]; then ok 'group-writable base under a shared group: verdict cache write refused'; else ko 'shared-group base accepted for the verdict cache'; fi
+cpl_stub "someone-else" write "$GW/loomy/companions" "$G/.loomy/ai.git" "$K64" - >/dev/null 2>&1; rc=$?
+if (( rc != 0 )) && [[ ! -e "$GW/loomy/companions" ]]; then ok 'group-writable base under a shared group: companion store write refused'; else ko 'shared-group base accepted for the companion store'; fi
+cpl_stub "someone-else" unsafe "$GW" >"$OUT" 2>&1; rc=$?
+if (( rc == 0 )) && [[ "$(cat "$OUT")" == "$GW" ]]; then ok 'group-writable base under a shared group: reported unsafe (doctor)'; else ko 'unsafe base not reported'; fi
+mkdir -p "$GW/loomy"; cpl_stub "" vadd "$GW/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc == 0 )) && [[ -s "$GW/loomy/companion-verdicts" ]]; then ok 'group-writable base under a user-private group: accepted'; else ko 'private-group base refused'; fi
+cpl_stub "" unsafe "$GW" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'group-writable base under a user-private group: not reported unsafe'; else ko 'private-group base reported unsafe'; fi
+chmod 777 "$GW"; cpl_stub "" vadd "$GW/loomy/other" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'world-writable base: always refused'; else ko 'world-writable base accepted'; fi
+
 # Adopting a clean companion created by an older Loomy (no record) works, and hooks put there afterwards never run.
 rm -f "$WORK/config/loomy/companions"
 bash "$REPO/bin/loomy" privacy sync >"$OUT" 2>&1; rc=$?

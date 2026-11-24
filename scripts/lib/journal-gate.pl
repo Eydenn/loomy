@@ -53,8 +53,8 @@ sub _ident {
 # cache base HOME must be ours to create it; the fallback bases must already exist. Returns the directory or undef.
 sub _cdir {
     my $create=shift; my @bases;
-    my $b=$ENV{XDG_CACHE_HOME}; $b=defined $ENV{HOME} && $ENV{HOME} =~ m{\A/} ? "$ENV{HOME}/.cache" : "" unless defined $b && $b =~ m{\A/};
-    push @bases,[$b,1] if length $b;
+    my $b=Loomy::PrivateGroup::xdg_base('XDG_CACHE_HOME','.cache');
+    push @bases,[$b,1] if defined $b;
     for my $v (qw(XDG_RUNTIME_DIR TMPDIR)) { my $x=$ENV{$v}; push @bases,[$x,0] if defined $x && $x =~ m{\A/} }
     for my $e (@bases) { my $d=_cdir_in($e->[0],$create,$e->[1]); return $d if defined $d }
     return;

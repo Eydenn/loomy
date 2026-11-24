@@ -157,8 +157,39 @@ privacy_companion_present() { local d; d="$(privacy_ai_git_dir "$1")"; [[ -e "$d
 # user explicitly adopts, in the per-user config (outside any project). Trust is re-checked on EVERY call: the record, the
 # nonce, the unchanged remote URLs, the config allow-list and the absence of operations in progress. Any failure after the
 # record exists REVOKES it: trust only comes back through `loomy privacy adopt`.
-privacy_companions_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/companions"; }
-privacy_verdict_file() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/loomy/companion-verdicts"; }
+# loomy_xdg_base <config|cache|state>: the user-level base folder for records kept outside a project, or return 1 (nothing is
+# persisted; loomy doctor names the cause). One rule, the same as Loomy::PrivateGroup::xdg_base (scripts/lib/private-group.pl):
+# $XDG_*_HOME only when its value is absolute; else $HOME/<default> when HOME is absolute; else none. Trailing slashes dropped.
+loomy_xdg_base() {
+  local var def v
+  case "${1:-}" in
+    config) var=XDG_CONFIG_HOME def=.config ;;
+    cache) var=XDG_CACHE_HOME def=.cache ;;
+    state) var=XDG_STATE_HOME def=.local/state ;;
+    *) return 1 ;;
+  esac
+  v="${!var:-}"
+  if [[ "$v" != /* ]]; then
+    [[ "${HOME:-}" == /* ]] || return 1
+    v="$HOME/$def"
+  fi
+  while [[ "$v" == */ ]]; do v="${v%/}"; done
+  [[ -n "$v" ]] || return 1
+  printf '%s\n' "$v"
+}
+# The companion store and its verdict cache: empty output and status 1 when no absolute base exists (the record is then never
+# written and never trusted). The private-group rule on the base is enforced by companion.pl on every read and write.
+privacy_companions_file() { local b; b="$(loomy_xdg_base config)" || return 1; printf '%s\n' "$b/loomy/companions"; }
+privacy_verdict_file() { local b; b="$(loomy_xdg_base cache)" || return 1; printf '%s\n' "$b/loomy/companion-verdicts"; }
+# privacy_xdg_problems: one tab-separated line "<kind> none" or "<kind> unsafe <folder>" per user-level base Loomy cannot use, for loomy doctor. Causes: none (no absolute
+# XDG value or HOME) or unsafe:<folder> (not ours, or world/shared-group writable).
+privacy_xdg_problems() {
+  local kind b
+  for kind in config cache state; do
+    if ! b="$(loomy_xdg_base "$kind")"; then printf '%s\tnone\n' "$kind"; continue; fi
+    ! _privacy_cpl unsafe "$b" >/dev/null 2>&1 || printf '%s\tunsafe\t%s\n' "$kind" "$b"
+  done
+}
 # _privacy_mkdir700 <dir>: creates the missing levels one by one with mode 0700 (never changes a directory that already exists:
 # it may not be ours). The user's cache base keeps its own mode; only the levels Loomy creates are private.
 _privacy_mkdir700() {
@@ -174,10 +205,11 @@ _privacy_cpl() { perl "$(dirname "${BASH_SOURCE[0]}")/companion.pl" "$@"; }
 
 # privacy_companion_forget <root>: drops the record of the companion of <root> (the folder may already be gone).
 privacy_companion_forget() {
-  local real
+  local real cfile
   real="$(cd "$1" 2>/dev/null && pwd -P)" || return 0
-  [[ -f "$(privacy_companions_file)" ]] || return 0
-  _privacy_cpl forget "$(privacy_companions_file)" "$real/.loomy/ai.git" 2>/dev/null || true
+  cfile="$(privacy_companions_file)" || return 0
+  [[ -f "$cfile" ]] || return 0
+  _privacy_cpl forget "$cfile" "$real/.loomy/ai.git" 2>/dev/null || true
 }
 
 # _privacy_worktree_roots <root>: fills _PRIVACY_WT with every worktree path git lists for the project (cold paths only: adopt and record).
@@ -243,7 +275,7 @@ privacy_problems_print() {
 # Created by Loomy: local remotes are allowed. Adopted ("adopt" mode): only an absolute path outside the project. On failure the
 # translated problems are left in PRIVACY_RECORD_WHY.
 privacy_companion_record() {
-  local root d out digest cdir mode="${2:-ready}"
+  local root d out digest cdir cfile mode="${2:-ready}"
   PRIVACY_RECORD_WHY=""
   root="$(privacy_companion_worktree "$1")" || return 1
   d="$(privacy_ai_git_dir "$root")"
@@ -252,16 +284,18 @@ privacy_companion_record() {
   if grep -q '^P' <<<"$out"; then PRIVACY_RECORD_WHY="$(privacy_problems_print <<<"$out")"; return 1; fi
   digest="$(awk -F'\t' '$1=="D"{print $2}' <<<"$out")"
   [[ -n "$digest" ]] || return 1
-  cdir="$(dirname "$(privacy_companions_file)")"
+  cfile="$(privacy_companions_file)" || return 1
+  cdir="$(dirname "$cfile")"
+  _privacy_cpl unsafe "$(dirname "$cdir")" >/dev/null 2>&1 && return 1
   _privacy_mkdir700 "$cdir"
   [[ ! -O "$cdir" ]] || chmod 700 "$cdir" 2>/dev/null || true
-  _privacy_cpl write "$(privacy_companions_file)" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
+  _privacy_cpl write "$cfile" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
 }
 
 # privacy_companion_why <root>: why the companion is refused (empty when it is trusted). One of
 # missing | link | owner | tracked | unrecorded | changed. A tracked, changed or failing companion has its record revoked.
 privacy_companion_why() {
-  local root d out digest rec rinfo key cache scanned
+  local root d out digest rec rinfo key cache scanned cfile
   d="$(privacy_ai_git_dir "$1")"
   if ! privacy_companion_present "$1"; then privacy_companion_forget "$1"; echo missing; return 0; fi
   root="$(privacy_companion_worktree "$1")" || { echo unrecorded; return 0; }
@@ -272,20 +306,23 @@ privacy_companion_why() {
   if [[ -n "$(loomy_git -C "$root" ls-files -z -- ':(icase).loomy/ai.git' 2>/dev/null | head -c 1 || true)" ]]; then
     privacy_companion_forget "$root"; echo tracked; return 0
   fi
-  rec="$(_privacy_cpl match "$(privacy_companions_file)" "$d" 2>/dev/null)" || { echo unrecorded; return 0; }
+  cfile="$(privacy_companions_file)" || { echo unrecorded; return 0; }
+  rec="$(_privacy_cpl match "$cfile" "$d" 2>/dev/null)" || { echo unrecorded; return 0; }
   rinfo="${rec#*$'\t'}"; rec="${rec%%$'\t'*}"
   # A local remote is checked on EVERY call, outside the verdict cache: git resolves its path again at each push, so a retargeted
   # symlink or a replaced directory (another device/inode) must stop the push. A few stats, no git spawn.
   if [[ -n "$rinfo" && "$rinfo" != "-" ]] && ! _privacy_cpl rcheck "$root" "$rinfo" 2>/dev/null; then privacy_companion_forget "$root"; echo changed; return 0; fi
   key="$(_privacy_cpl key "$d" "$rec")" || { echo changed; return 0; }
-  cache="$(privacy_verdict_file)"
-  if [[ -f "$cache" ]] && _privacy_cpl vhas "$cache" "$key" 2>/dev/null; then return 0; fi
+  cache="$(privacy_verdict_file)" || cache=""   # no usable cache base: no verdict is kept, the audit runs every time
+  if [[ -n "$cache" && -f "$cache" ]] && _privacy_cpl vhas "$cache" "$key" 2>/dev/null; then return 0; fi
   out="$(privacy_companion_scan "$d" ready "$root")"
   digest="$(awk -F'\t' '$1=="D"{print $2}' <<<"$out")"
   scanned="$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
   if grep -q '^P' <<<"$out" || [[ -z "$digest" || "$digest" != "$rec" || "$scanned" != "$rinfo" ]]; then privacy_companion_forget "$root"; echo changed; return 0; fi
-  _privacy_mkdir700 "$(dirname "$cache")"
-  _privacy_cpl vadd "$cache" "$key" 2>/dev/null || true
+  if [[ -n "$cache" ]] && ! _privacy_cpl unsafe "$(dirname "$(dirname "$cache")")" >/dev/null 2>&1; then
+    _privacy_mkdir700 "$(dirname "$cache")"
+    _privacy_cpl vadd "$cache" "$key" 2>/dev/null || true
+  fi
   return 0
 }
 

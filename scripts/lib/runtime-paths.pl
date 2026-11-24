@@ -9,14 +9,15 @@ use Time::HiRes qw(stat lstat);
 my $GIT_BYTES = 1048576;
 my $WORKTREES = 256;
 
+my $LIB=__FILE__; $LIB =~ s{/[^/]+\z}{}; require "$LIB/private-group.pl";
 sub _group_info { my @g=getgrgid($_[0]); return @g ? ($g[0],$g[3]) : () }
+# The in-project rule (.loomy, memory): the shared strict rule (Loomy::PrivateGroup: primary group, no other member, no other
+# passwd entry with it as primary group) plus the group is named like the user.
 sub private_group {
     my ($gid,$group_info)=@_; $group_info//=\&_group_info;
-    my @pw=getpwuid($<); my ($name,$members)=$group_info->($gid);
-    # gr_mem omits primary-only members, so both the name and primary gid matter.
-    return 0 unless @pw && defined($name) && $name eq $pw[0] && $gid==$pw[3];
-    for my $m (split ' ',$members//'') { return 0 unless $m eq $pw[0] }
-    return 1;
+    my @pw=getpwuid($<); my ($name)=$group_info->($gid);
+    return 0 unless @pw && defined($name) && $name eq $pw[0];
+    return Loomy::PrivateGroup::private_group($gid,$group_info);
 }
 sub dir_unsafe {
     my ($mode,$gid,$lenient,$private_group)=@_; $private_group//=\&private_group;

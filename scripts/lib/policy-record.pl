@@ -22,9 +22,7 @@ my $LIB=__FILE__; $LIB =~ s{/[^/]+\z}{}; require "$LIB/private-group.pl";
 # writable (anyone who can write there can swap what is under it: no fallback, the policy is then never trusted and
 # unsafe_base() says which folder to fix); a loomy or policies level of ours that is group/world writable is tightened to 0700.
 sub _base {
-    my $base=$ENV{XDG_CONFIG_HOME};
-    $base=(defined $ENV{HOME} && $ENV{HOME} =~ m{\A/}) ? "$ENV{HOME}/.config" : undef unless defined $base && $base =~ m{\A/};
-    return unless defined $base; $base =~ s{/+\z}{}; return length($base) ? $base : undef;
+    return Loomy::PrivateGroup::xdg_base('XDG_CONFIG_HOME','.config');
 }
 # The base folder when it exists and breaks the rule above, else undef (doctor says so in one line).
 sub unsafe_base {

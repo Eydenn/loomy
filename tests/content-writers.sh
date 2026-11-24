@@ -553,7 +553,7 @@ for path in (repo/'scripts').rglob('*'):
         assert re.search(r'sysopen[^\n]+\$LABELS[^\n]+O_APPEND',text), 'uncensused content-policy sink'
         assert 'events.jsonl' not in text
         continue
-    if re.search(r'sysopen[^\n]+O_APPEND',text) and path.name!='watch-errors.pl':
+    if re.search(r'sysopen[^\n]+O_APPEND',text) and path.name not in ('watch-errors.pl','companion.pl'):  # companion.pl: an append-mode lock file, not a journal
         relative=str(path.relative_to(repo)); appenders.add(relative)
         append_counts[relative]=len(re.findall(r'sysopen[^\n]+O_APPEND',text))
 assert appenders=={'scripts/lib/live-state.pl','scripts/lib/claude-native.pl','scripts/lib/codex-native.pl','scripts/lib/journal.sh'}, appenders

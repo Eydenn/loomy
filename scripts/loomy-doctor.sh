@@ -164,7 +164,7 @@ loomy_doctor_tracking() {
             error) FIX_REFUSED=1
               if [[ "$fix_n" == gitlink ]]; then ui_warn "$(t '%s is a Git submodule' "${fix_names:-.loomy/logs}")" "$(t 'delete it, then run loomy doctor --fix')"
               elif [[ "$fix_n" == quarantine ]]; then
-                fix_state="${XDG_STATE_HOME:-${HOME:+$HOME/.local/state}}"
+                fix_state="$(loomy_xdg_base state)" || fix_state=""
                 if [[ -n "$fix_state" ]]; then ui_warn "$(t 'Could not move the shipped files out of the project')" "$(t 'check %s is writable and private, then loomy doctor --fix again' "$fix_state")"
                 else ui_warn "$(t 'Could not move the shipped files out of the project')" "$(t 'set HOME or XDG_STATE_HOME, then loomy doctor --fix again')"; fi
               else ui_warn "$(t 'Could not remove them from the Git index')" "$(t 'run git status here, then loomy doctor --fix again')"; fi ;;
@@ -348,6 +348,26 @@ loomy_doctor_content() {
 }
 # Only inside a Loomy project: elsewhere the section would show a policy path that does not exist.
 if [[ -d "$ROOT/.loomy" ]]; then loomy_doctor_content; fi
+
+# The user-level folders for consent, companion, cache and quarantine records: an absolute XDG value or an absolute HOME only.
+# Silent when every base is usable.
+loomy_doctor_folders() {
+  local rows kind cause dir var
+  rows="$(privacy_xdg_problems 2>/dev/null || true)"
+  [[ -n "$rows" ]] || return 0
+  ui_section "$(t 'USER FOLDERS')" "$(t 'where consent, companion, cache and quarantine records are kept')"
+  while IFS=$'\t' read -r kind cause dir; do
+    [[ -n "$kind" ]] || continue
+    var="XDG_$(printf '%s' "$kind" | tr '[:lower:]' '[:upper:]')_HOME"
+    if [[ "$cause" == none ]]; then
+      ui_warn "$(t 'No absolute folder for %s: records are not saved' "$var")" "$(t 'set HOME to an absolute path, or %s to an absolute path' "$var")"
+    else
+      ui_warn "$(t 'Unsafe content directory (group or world writable)')" "$dir"
+      ui_info "$(t 'Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)' "$(ui_shell_quote "$dir")")"
+    fi
+  done <<<"$rows"
+}
+loomy_doctor_folders
 
 # ---------------------------------------------------------------- CLI IA
 ui_section "$(t "AI CLIS")" "$(t "at least one required; ideal: both, for hybrid mode")"

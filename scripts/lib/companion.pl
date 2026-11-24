@@ -12,11 +12,19 @@
 #   forget RECORDS REAL          removes the record of REAL (exact field compare)
 #   key DIR RECORDDIGEST         sha256 over the stat of every file the audit reads
 #   vhas|vadd CACHE KEY          verdict cache (bounded), written with a rename
+#   unsafe BASE                  prints BASE and exits 0 when it exists and is not ours or breaks the private-group rule
+# Every command that reads or writes a record file or the verdict cache (<base>/loomy/<file>) first requires its base folder
+# (the XDG config or cache folder, a symlink to a folder of ours is fine) to be ours, not world writable, and group writable
+# only for the user's private group (scripts/lib/private-group.pl); otherwise it exits 1 and nothing is read or written.
 # The record file is 0600 in a 0700 folder, written through a temp file in the same folder under an flock, and fields
 # containing a tab, newline or NUL are refused.
 use strict; use warnings;
 use Digest::SHA qw(sha256_hex); use Fcntl qw(:flock); use File::Basename qw(dirname);
 my ($cmd, @a) = @ARGV; $cmd //= '';
+{ my $lib = __FILE__; $lib =~ s{/[^/]+\z}{}; $lib = '.' unless $lib =~ m{/}; require "$lib/private-group.pl"; }
+sub base_unsafe { my $b = shift; my @s = stat($b); return 0 unless @s && -d _; return ($s[4] != $< || !Loomy::PrivateGroup::mode_ok($s[2], $s[5])) ? 1 : 0 }
+if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b && base_unsafe($b); print "$b\n"; exit 0 }
+if ($cmd =~ /\A(?:write|match|forget|vhas|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f && !base_unsafe(dirname(dirname($f))) }
 # Escapes control bytes, C1 controls (U+0080-009F), bidi controls (U+200E/F, U+202A-E, U+2066-9) and invalid UTF-8 as \xNN
 # (per byte); other valid UTF-8 stays readable. Strings here are raw bytes.
 sub esc { my $v = shift; my $o = '';
@@ -27,7 +35,8 @@ sub bad { $_[0] =~ /[\t\n\r\0]/ }
 sub dirid { my $d = shift; return unless -d $d && !-l $d; my @s = lstat($d) or return; my $r = Cwd::abs_path($d); return unless defined $r; return ($r, "$s[0]:$s[1]") }
 require Cwd;
 sub locked(&$) { my ($code, $file) = @_; my $dir = dirname($file); unless (-d $dir) { require File::Path; File::Path::make_path($dir, { mode => 0700 }) }
-  open(my $lk, '>>', "$file.lock") or die "lock: $!"; flock($lk, LOCK_EX) or die "flock"; my $r = $code->(); close $lk; $r }
+  my $lo = umask(077); sysopen(my $lk, "$file.lock", Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "lock: $!"; umask($lo);
+  chmod(0600, $lk); flock($lk, LOCK_EX) or die "flock"; my $r = $code->(); close $lk; $r }
 sub slurp_lines { my $f = shift; open(my $h, '<', $f) or return (); my @l = <$h>; close $h; chomp @l; @l }
 sub rewrite { my ($file, @lines) = @_; my $tmp = sprintf("%s.tmp.%d.%d", $file, $$, int(rand(1e9)));
   my $old = umask(077); open(my $o, '>', $tmp) or die "write: $!"; print $o map { "$_\n" } @lines; close $o or die; umask($old); chmod(0600, $tmp); rename($tmp, $file) or die "rename: $!" }

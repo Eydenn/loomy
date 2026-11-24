@@ -608,7 +608,7 @@ PYFRAC
 # Group-writable parents (umask 002). Private group = group name equals the user name and nobody else
 # is a member; shared groups (macOS staff) and world write are always refused.
 check 'directory group rule: private group accepted, shared group, other members and world write refused' perl -e '
-  require shift; no warnings "redefine"; my $u=(getpwuid($<))[0];
+  require shift; no warnings "redefine"; *Loomy::PrivateGroup::_primary_uids=sub {[$<]}; my $u=(getpwuid($<))[0];
   my %g=(private=>[$u,""],alone=>[$u,$u],shared=>["staff",""],crowd=>[$u,"$u other"]);
   my $cur; local *Loomy::ContentPolicy::_group_info=sub {@{$g{$cur}}};
   my $gid=(getpwuid($<))[3];

@@ -57,34 +57,55 @@ sub store_dir {
         my $n="$cur/$l"; @s=lstat($n);
         if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($n,0700); umask $o; return unless $m; @s=lstat($n) }
         # Dotfile managers (stow, chezmoi, yadm) make the first level a symlink: accepted when the link is ours and its target is a
-        # real folder of ours reached only through folders nobody else can change; everything below is then used from the
-        # resolved path. Any other symlink stays refused.
-        if (@s && -l _) { return unless $first && $s[4]==$<; my $t=_resolved_private_dir($n); return unless defined $t; $n=$t; @s=lstat($n) }
+        # real folder of ours reached only through links of ours or root and folders nobody else can change; everything below is
+        # then used from the resolved path. Any other symlink stays refused.
+        if (@s && -l _) { return unless $first && $s[4]==$<; my $t=_resolved_private_dir($n,$create); return unless defined $t; $n=$t; @s=lstat($n) }
         $first=0;
         return unless @s && -d _ && !-l _ && $s[4]==$<;
-        if ($s[2]&022) { chmod(0700,$n) or return; @s=lstat($n); return unless @s && !($s[2]&022) }
+        if ($s[2]&022) { return unless $create; chmod(0700,$n) or return; @s=lstat($n); return unless @s && !($s[2]&022) }   # never chmod from a read-only check (doctor)
         $cur=$n;
     }
     return $cur;
 }
-# The resolved target of the symlink $link when it is a real folder of ours that passes mode_ok (tightened to 0700 when it is group
-# or world writable) and every ancestor up to / is owned by us or root and cannot be changed by another account: not group or
-# world writable, except a sticky folder (/tmp: others cannot rename or delete what is not theirs) and a group-writable folder of
-# ours under a private group. Undef otherwise.
+# A folder on the way to a link target is safe when it is owned by us or root and no other account can change it: not group or world
+# writable, except a sticky folder (/tmp: others cannot rename or delete what is not theirs) and a group-writable folder of ours
+# under a user-private group. Argument: its stat array.
+sub _anc_ok {
+    my @a=@_; return 0 unless @a && ($a[4]==$< || $a[4]==0);
+    return 1 unless $a[2]&022; return 1 if $a[2]&01000;
+    return (!($a[2]&002) && $a[4]==$< && mode_ok($a[2],$a[5])) ? 1 : 0;
+}
+# The target of the symlink $link resolved by hand, one component at a time (never following a link on trust): at most 40 hops,
+# every symlink met is owned by us or root and sits in a folder that passes _anc_ok (macOS /tmp -> /private/tmp is root's), every
+# folder entered passes _anc_ok. The final folder must be a real one of ours that passes mode_ok; it is opened O_DIRECTORY|O_NOFOLLOW
+# and compared by device and inode, and tightened to 0700 through that handle when it is group/world writable and $create (a read-only
+# check never changes a mode). Returns the physical path or undef.
 sub _resolved_private_dir {
-    my $link=shift; my $t=Cwd::abs_path($link); return unless defined $t && $t =~ m{\A/} && $t ne '/';
-    my @s=lstat($t); return unless @s && -d _ && !-l _ && $s[4]==$<;
-    if ($s[2]&022) { chmod(0700,$t) or return; @s=lstat($t); return unless @s && !($s[2]&022) }
-    return unless mode_ok($s[2],$s[5]);
-    my $p=$t;
-    while ($p ne '/') {
-        $p =~ s{/[^/]+\z}{}; $p='/' unless length $p;
-        my @a=lstat($p); return unless @a && -d _ && !-l _ && ($a[4]==$< || $a[4]==0);
-        next unless $a[2]&022;
-        next if $a[2]&01000;
-        return unless !($a[2]&002) && $a[4]==$< && mode_ok($a[2],$a[5]);
+    my ($link,$create)=@_; (my $dir=$link) =~ s{/[^/]*\z}{}; $dir='/' unless length $dir;
+    my $cur=Cwd::abs_path($dir); return unless defined $cur;     # the base itself was vetted by the caller (like the consent base)
+    my $first=readlink($link); return unless defined $first && length $first;
+    my @q=grep {length && $_ ne '.'} split m{/+},$first; if ($first =~ m{\A/}) { $cur='/' }
+    my $hops=1;
+    while (@q) {
+        my $c=shift @q;
+        if ($c eq '..') { $cur =~ s{/[^/]+\z}{}; $cur='/' unless length $cur; next }
+        my $n=$cur eq '/' ? "/$c" : "$cur/$c"; my @s=lstat($n); return unless @s;
+        if (-l _) {
+            return if ++$hops>40; return unless $s[4]==$< || $s[4]==0;
+            my @p=lstat($cur); return unless _anc_ok(@p);
+            my $t=readlink($n); return unless defined $t && length $t;
+            unshift @q,grep {length && $_ ne '.'} split m{/+},$t; $cur='/' if $t =~ m{\A/}; next;
+        }
+        return unless -d _; return unless @q ? _anc_ok(@s) : 1; $cur=$n;
     }
-    return $t;
+    return if $cur eq '/';
+    my @s=lstat($cur); return unless @s && -d _ && !-l _ && $s[4]==$<;
+    my @p=lstat(do { (my $x=$cur) =~ s{/[^/]+\z}{}; length $x ? $x : '/' }); return unless _anc_ok(@p);
+    sysopen(my $h,$cur,Fcntl::O_RDONLY()|Fcntl::O_DIRECTORY()|Fcntl::O_NOFOLLOW()) or return;
+    my @f=stat($h); return unless @f && $f[0]==$s[0] && $f[1]==$s[1] && $f[4]==$<;
+    if ($f[2]&022) { return unless $create; chmod(0700,$h) or return; @f=stat($h); return unless @f && !($f[2]&022) }
+    return unless mode_ok($f[2],$f[5]);
+    return $cur;
 }
 # The content of a record file of ours, opened without following a link or blocking on a FIFO: a regular file of ours with one
 # link, not group or world writable, at most $cap bytes. Undef otherwise (also when it does not exist).

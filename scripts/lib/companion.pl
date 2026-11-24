@@ -45,27 +45,36 @@ sub locked(&$) { my ($code, $file) = @_; my $dir = dirname($file);
   die "companion lock busy: another loomy process holds it\n" unless $got;
   my $r = $code->(); close $lk; $r }
 # Lines of a record file of ours (see Loomy::PrivateGroup::read_file); none when it is absent or unsafe. $cap bounds its size.
-sub slurp_lines { my ($f, $cap) = @_; my $raw = Loomy::PrivateGroup::read_file($f, $cap // 4194304); return () unless defined $raw; my @l = split /\n/, $raw, -1; pop @l if @l && $l[-1] eq ''; @l }
+# $strict (every path that rewrites the file): an existing file that is refused (oversized, hard-linked, linked, not ours, group/world
+# writable) stops the command instead of being rebuilt from nothing, which would silently drop every other entry.
+sub slurp_lines { my ($f, $cap, $strict) = @_; my $raw = Loomy::PrivateGroup::read_file($f, $cap // 4194304);
+  unless (defined $raw) { die "companion record file refused (not a plain private file of yours, or too large): " . esc($f) . "\n" if $strict && lstat($f); return () }
+  my @l = split /\n/, $raw, -1; pop @l if @l && $l[-1] eq ''; @l }
 sub rewrite { my ($file, @lines) = @_; my $tmp = sprintf("%s.tmp.%d.%d", $file, $$, int(rand(1e9)));
   my $old = umask(077); sysopen(my $o, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL() | Fcntl::O_NOFOLLOW(), 0600) or die "write: $!"; print $o map { "$_\n" } @lines; close $o or die; umask($old); chmod(0600, $tmp); rename($tmp, $file) or die "rename: $!" }
 sub base_unsafe { my $b = shift; my @s = stat($b); return 0 unless @s && -d _; return ($s[4] != $< || !Loomy::PrivateGroup::mode_ok($s[2], $s[5])) ? 1 : 0 }
 sub store_for { my ($file, $create) = @_; return Loomy::PrivateGroup::store_dir(dirname(dirname($file)), ['loomy'], $create) }
 if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b;
-  my $bad = base_unsafe($b) ? $b : ((lstat("$b/loomy") && !defined Loomy::PrivateGroup::store_dir($b, ['loomy'], 0)) ? "$b/loomy" : undef);
-  exit 1 unless defined $bad; print esc($bad), "\n"; exit 0 }
+  # "D<TAB>folder" when the base or <base>/loomy cannot be used, "F<TAB>file" when a record file there is refused (never rewritten from empty).
+  if (base_unsafe($b)) { print "D\t", esc($b), "\n"; exit 0 }
+  if (lstat("$b/loomy")) {
+    my $d = Loomy::PrivateGroup::store_dir($b, ['loomy'], 0); if (!defined $d) { print "D\t", esc("$b/loomy"), "\n"; exit 0 }
+    for my $f (['companions', 4194304], ['companion-verdicts', 65536]) { my $p = "$d/$f->[0]"; if (lstat($p) && !defined Loomy::PrivateGroup::read_file($p, $f->[1])) { print "F\t", esc($p), "\n"; exit 0 } }
+  }
+  exit 1 }
 if ($cmd eq 'esc') { print esc(defined $a[0] ? $a[0] : ''), "\n"; exit 0 }
 # From here on the record, cache and lock paths are rebuilt under the resolved store folder (a dotfile manager may link <base>/loomy).
 if ($cmd =~ /\A(?:write|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; my $d = store_for($f, 1); exit 1 unless defined $d; $a[0] = "$d/" . (split m{/}, $f)[-1] }
 if ($cmd =~ /\A(?:match|forget|vhas)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; my $d = store_for($f, 0); exit($cmd eq 'forget' ? 0 : 1) unless defined $d; $a[0] = "$d/" . (split m{/}, $f)[-1] }
 if ($cmd eq 'id') { my ($r, $i) = dirid($a[0]) or exit 1; exit 1 if bad($r); print "$r\t$i\n"; exit 0 }
 if ($cmd eq 'nonce') { open(my $r, '<', '/dev/urandom') or exit 1; binmode $r; read($r, my $b, 16) == 16 or exit 1; print unpack('H*', $b), "\n"; exit 0 }
-if ($cmd eq 'forget') { my ($file, $real) = @a; exit 0 unless -f $file; locked { rewrite($file, grep { (split /\t/, $_, -1)[0] ne $real } slurp_lines($file)); 1 } $file; exit 0 }
+if ($cmd eq 'forget') { my ($file, $real) = @a; exit 0 unless -f $file; locked { rewrite($file, grep { (split /\t/, $_, -1)[0] ne $real } slurp_lines($file, undef, 1)); 1 } $file; exit 0 }
 if ($cmd eq 'write') {
   my ($file, $dir, $digest, $rinfo) = @a; $rinfo = '-' unless defined $rinfo && length $rinfo; my ($r, $i) = dirid($dir) or exit 1; exit 1 if bad($r) || bad($digest) || bad($rinfo);
   open(my $n, '<', '/dev/urandom') or exit 1; binmode $n; read($n, my $b, 16) == 16 or exit 1; my $nonce = unpack('H*', $b);
   my $pf = "$dir/loomy-provenance"; unlink $pf; my $old = umask(077);
   sysopen(my $p, $pf, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL(), 0600) or exit 1; print $p "$nonce\n"; close $p; umask($old);
-  locked { rewrite($file, (grep { (split /\t/, $_, -1)[0] ne $r } slurp_lines($file)), join("\t", $r, $i, $nonce, $digest, $rinfo)); 1 } $file; exit 0 }
+  locked { rewrite($file, (grep { (split /\t/, $_, -1)[0] ne $r } slurp_lines($file, undef, 1)), join("\t", $r, $i, $nonce, $digest, $rinfo)); 1 } $file; exit 0 }
 if ($cmd eq 'match') {
   my ($file, $dir) = @a; my ($r, $i) = dirid($dir) or exit 1; exit 1 if bad($r);
   my $pf = "$dir/loomy-provenance"; my @s = lstat($pf) or exit 1; exit 1 if -l $pf || !-f _ || $s[4] != $> || ($s[2] & 077);
@@ -80,7 +89,7 @@ if ($cmd eq 'key') {
 if ($cmd eq 'vhas' || $cmd eq 'vadd') {
   my ($file, $key) = @a; exit 1 unless defined $key && $key =~ /\A[0-9a-f]{64}\z/;
   if ($cmd eq 'vhas') { exit((grep { $_ eq $key } slurp_lines($file, 65536)) ? 0 : 1) }
-  locked { my @l = grep { $_ ne $key } slurp_lines($file, 65536); push @l, $key; @l = @l[-200..-1] if @l > 200; rewrite($file, @l); 1 } $file; exit 0 }
+  locked { my @l = grep { $_ ne $key } slurp_lines($file, 65536, 1); push @l, $key; @l = @l[-200..-1] if @l > 200; rewrite($file, @l); 1 } $file; exit 0 }
 if ($cmd eq 'files') {
   my $d = $a[0]; my @p;
   for my $f (qw(commondir gitdir objects/info/alternates info/grafts)) { push @p, ["redirect", $f] if -e "$d/$f" || -l "$d/$f" }

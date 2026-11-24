@@ -169,7 +169,9 @@ privacy_xdg_problems() {
   for kind in config cache state; do
     if ! b="$(loomy_xdg_base "$kind")"; then printf '%s\tnone\n' "$kind"; continue; fi
     # The path is printed escaped by companion.pl (control, bidi and invalid UTF-8 bytes, newline included): one row per base.
-    if bad="$(_privacy_cpl unsafe "$b" 2>/dev/null)"; then printf '%s\tunsafe\t%s\n' "$kind" "$bad"; fi
+    if bad="$(_privacy_cpl unsafe "$b" 2>/dev/null)"; then
+      case "$bad" in F"$(printf '\t')"*) printf '%s\tfile\t%s\n' "$kind" "${bad#*$'\t'}" ;; *) printf '%s\tunsafe\t%s\n' "$kind" "${bad#*$'\t'}" ;; esac
+    fi
   done
 }
 # _privacy_mkdir700 <dir>: creates the missing levels one by one with mode 0700 (never changes a directory that already exists:
@@ -270,8 +272,8 @@ privacy_companion_record() {
   cdir="$(dirname "$cfile")"
   _privacy_cpl unsafe "$(dirname "$cdir")" >/dev/null 2>&1 && return 1
   _privacy_mkdir700 "$cdir"
-  # The folder must be a real one of ours (companion.pl checks it again, and tightens it to 0700 when it is group/world writable).
-  [[ ! -L "$cdir" && -d "$cdir" && -O "$cdir" ]] || return 1
+  # companion.pl applies the whole store rule (a real folder of ours, or a dotfile-manager link to a private one) and tightens it.
+  [[ -d "$cdir" ]] || return 1
   _privacy_cpl write "$cfile" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
 }
 

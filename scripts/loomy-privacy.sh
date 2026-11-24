@@ -472,7 +472,7 @@ create_companion() {
   # Recorded once its remote is set: the record carries a digest of every url, so any later change needs `loomy privacy adopt`.
   # Created in this call, so a failed record removes it again: no half-made companion is left to be refused later.
   if ! privacy_companion_record "$ROOT"; then
-    ui_err "$(t "Can't record the private repository")" "$(loomy_xdg_base config 2>/dev/null || echo "XDG_CONFIG_HOME")/loomy"
+    ui_err "$(t "Can't record the private repository")" "$(_privacy_cpl esc "$(loomy_xdg_base config 2>/dev/null || echo "XDG_CONFIG_HOME")")/loomy"
     while IFS= read -r line; do [[ -z "$line" ]] || ui_rail "    ${C_DIM}$line${C_RESET}"; done <<<"${PRIVACY_RECORD_WHY:-}"
     rm -rf "$(privacy_ai_git_dir "$ROOT")"; privacy_companion_forget "$ROOT"
     return 1

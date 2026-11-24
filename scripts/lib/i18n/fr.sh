@@ -2640,5 +2640,7 @@ _t_fr() {
     'set HOME to an absolute path, or %s to an absolute path') _T='définis HOME avec un chemin absolu, ou %s avec un chemin absolu' ;;
     'USER FOLDERS') _T='DOSSIERS UTILISATEUR' ;;
     'where consent, companion, cache and quarantine records are kept') _T='où sont gardés les consentements, compagnons, caches et quarantaines' ;;
+    'Record file not usable (linked, not yours, writable or too large)') _T='Fichier de suivi inutilisable (lien, pas à toi, modifiable ou trop gros)' ;;
+    'Fix: move it aside, then run loomy privacy adopt again') _T='Correctif : déplace-le, puis relance loomy privacy adopt' ;;
   esac
 }

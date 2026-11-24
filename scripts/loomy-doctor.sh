@@ -361,6 +361,9 @@ loomy_doctor_folders() {
     var="XDG_$(printf '%s' "$kind" | tr '[:lower:]' '[:upper:]')_HOME"
     if [[ "$cause" == none ]]; then
       ui_warn "$(t 'No absolute folder for %s: records are not saved' "$var")" "$(t 'set HOME to an absolute path, or %s to an absolute path' "$var")"
+    elif [[ "$cause" == file ]]; then
+      ui_warn "$(t 'Record file not usable (linked, not yours, writable or too large)')" "$dir"
+      ui_info "$(t 'Fix: move it aside, then run loomy privacy adopt again')"
     else
       ui_warn "$(t 'Unsafe content directory (group or world writable)')" "$dir"
       ui_info "$(t 'Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)' "$(ui_shell_quote "$dir")")"

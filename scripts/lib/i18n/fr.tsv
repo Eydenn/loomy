@@ -2643,3 +2643,5 @@ No absolute folder for %s: records are not saved	Aucun dossier absolu pour %s : 
 set HOME to an absolute path, or %s to an absolute path	définis HOME avec un chemin absolu, ou %s avec un chemin absolu
 USER FOLDERS	DOSSIERS UTILISATEUR
 where consent, companion, cache and quarantine records are kept	où sont gardés les consentements, compagnons, caches et quarantaines
+Record file not usable (linked, not yours, writable or too large)	Fichier de suivi inutilisable (lien, pas à toi, modifiable ou trop gros)
+Fix: move it aside, then run loomy privacy adopt again	Correctif : déplace-le, puis relance loomy privacy adopt

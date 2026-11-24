@@ -10,6 +10,7 @@ round() { local w="${1%%.*}" f="${1#*.}"; [[ "$1" == *.* ]] || f=0; w="${w:-0}";
 
 # shellcheck source=lib/xdg.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/xdg.sh" 2>/dev/null || true
+declare -F loomy_xdg_path >/dev/null 2>&1 || exit 0   # fail closed: no base, nothing is read or run
 CFG="$(loomy_xdg_path config "loomy")"
 INPUT="$(cat 2>/dev/null || true)"
 flat="$(printf '%s' "$INPUT" | tr -d '\n\r')"

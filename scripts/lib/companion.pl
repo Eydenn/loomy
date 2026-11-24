@@ -54,8 +54,9 @@ if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b;
   my $bad = base_unsafe($b) ? $b : ((lstat("$b/loomy") && !defined Loomy::PrivateGroup::store_dir($b, ['loomy'], 0)) ? "$b/loomy" : undef);
   exit 1 unless defined $bad; print esc($bad), "\n"; exit 0 }
 if ($cmd eq 'esc') { print esc(defined $a[0] ? $a[0] : ''), "\n"; exit 0 }
-if ($cmd =~ /\A(?:write|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f && defined store_for($f, 1) }
-if ($cmd =~ /\A(?:match|forget|vhas)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; exit($cmd eq 'forget' ? 0 : 1) unless defined store_for($f, 0) }
+# From here on the record, cache and lock paths are rebuilt under the resolved store folder (a dotfile manager may link <base>/loomy).
+if ($cmd =~ /\A(?:write|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; my $d = store_for($f, 1); exit 1 unless defined $d; $a[0] = "$d/" . (split m{/}, $f)[-1] }
+if ($cmd =~ /\A(?:match|forget|vhas)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; my $d = store_for($f, 0); exit($cmd eq 'forget' ? 0 : 1) unless defined $d; $a[0] = "$d/" . (split m{/}, $f)[-1] }
 if ($cmd eq 'id') { my ($r, $i) = dirid($a[0]) or exit 1; exit 1 if bad($r); print "$r\t$i\n"; exit 0 }
 if ($cmd eq 'nonce') { open(my $r, '<', '/dev/urandom') or exit 1; binmode $r; read($r, my $b, 16) == 16 or exit 1; print unpack('H*', $b), "\n"; exit 0 }
 if ($cmd eq 'forget') { my ($file, $real) = @a; exit 0 unless -f $file; locked { rewrite($file, grep { (split /\t/, $_, -1)[0] ne $real } slurp_lines($file)); 1 } $file; exit 0 }

@@ -196,9 +196,9 @@ if (( rc != 0 )); then ok 'world-writable base: always refused'; else ko 'world-
 
 # D5-2: the whole store, not only the base: <base>/loomy, record files, the lock, the doctor display, and non-record readers.
 GB="$WORK/gbase2"; mkdir -p "$GB"; chmod 700 "$GB"
-ln -s "$WORK/gbase2-elsewhere" "$GB/loomy"; mkdir -p "$WORK/gbase2-elsewhere"
+mkdir -p "$WORK/gbase2-ww/target"; chmod 777 "$WORK/gbase2-ww"; chmod 700 "$WORK/gbase2-ww/target"; ln -s "$WORK/gbase2-ww/target" "$GB/loomy"
 cpl_stub "" vadd "$GB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
-if (( rc != 0 )) && [[ ! -e "$WORK/gbase2-elsewhere/companion-verdicts" ]]; then ok 'a symlinked <base>/loomy level is refused: nothing written through it'; else ko 'symlinked loomy level accepted'; fi
+if (( rc != 0 )) && [[ ! -e "$WORK/gbase2-ww/target/companion-verdicts" ]]; then ok 'a symlinked <base>/loomy level into a world-writable ancestor is refused: nothing written through it'; else ko 'symlink under a writable ancestor accepted'; fi
 cpl_stub "" unsafe "$GB" >"$OUT" 2>&1; if [[ "$(cat "$OUT")" == "$GB/loomy" ]]; then ok 'the unsafe <base>/loomy level is named (doctor)'; else ko 'unsafe loomy level not named'; fi
 rm "$GB/loomy"; mkdir -m 777 "$GB/loomy"; chmod 777 "$GB/loomy"
 cpl_stub "" vadd "$GB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
@@ -243,6 +243,34 @@ if [[ "$a1" == "$a2" && "$a1" == "/nonexistent-home/.config/loomy/config|"*"|/no
 a3="$(lang_in "$PL" rel)"
 printf '%s\n' "$a3" >"$OUT"
 if [[ "$a3" == "/dev/null/loomy-xdg-unavailable/loomy/config|"*"|/dev/null/loomy-xdg-unavailable/loomy/models.state" ]]; then ok 'no absolute base: readers get an unusable path, never a relative one'; else ko 'unusable base resolved relative'; fi
+
+# D5-3: a dotfile manager may link <base>/loomy; accepted only for a link of ours to a private folder under safe ancestors.
+DB="$WORK/dotbase"; DT="$WORK/dotfiles/loomy"; mkdir -p "$DB" "$DT"; chmod 700 "$DB" "$DT"; ln -s "$DT" "$DB/loomy"
+cpl_stub "" vadd "$DB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc == 0 )) && [[ -s "$DT/companion-verdicts" && "$(mode_of "$DT/companion-verdicts")" == 600 ]] && cpl_stub "" vhas "$DB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; then ok 'a symlinked <base>/loomy into a private dotfiles folder works for the verdict cache'; else ko 'dotfiles symlink refused for the verdict cache'; fi
+cat >"$WORK/store-test.pl" <<'PLEOF'
+BEGIN { our %FAKE; *CORE::GLOBAL::lstat = sub (;*) { my @s = @_ ? CORE::lstat($_[0]) : CORE::lstat($_); $s[4] = $FAKE{$_[0]} if @s && @_ && defined $_[0] && exists $FAKE{$_[0]}; @s } }
+my ($lib, $w) = @ARGV; require "$lib/private-group.pl"; no warnings 'redefine'; our %FAKE; my $me = (getpwuid($<))[0]; my $gn = $me;
+*Loomy::PrivateGroup::_primary_uids = sub { [$<] }; *Loomy::PrivateGroup::_members = sub { [] }; *Loomy::PrivateGroup::_group_name = sub { $gn };
+use File::Path qw(make_path); my $n = 0; sub t { my ($ok, $m) = @_; $n++; print(($ok ? 'ok' : 'not ok'), " $n $m\n") }
+sub base { my $b = shift; make_path($b); chmod 0700, $b; $b }
+my $b = base("$w/s1"); make_path("$w/s1dot/loomy"); chmod 0700, "$w/s1dot", "$w/s1dot/loomy"; symlink("$w/s1dot/loomy", "$b/loomy");
+my $d = Loomy::PrivateGroup::store_dir($b, ['loomy', 'policies'], 1); my $real = Cwd::abs_path("$w/s1dot/loomy");
+t(defined $d && $d eq "$real/policies" && -d "$real/policies" && ((stat $d)[2] & 07777) == 0700, 'private dotfiles target: accepted, levels below are created in the target and returned by their resolved path');
+my $b2 = base("$w/s2"); symlink('/usr', "$b2/loomy"); t(!defined Loomy::PrivateGroup::store_dir($b2, ['loomy'], 0), 'a target owned by someone else is refused');
+my $b3 = base("$w/s3"); make_path("$w/s3ww/t"); chmod 0700, "$w/s3ww/t"; chmod 0777, "$w/s3ww"; symlink("$w/s3ww/t", "$b3/loomy"); t(!defined Loomy::PrivateGroup::store_dir($b3, ['loomy'], 0), 'a target under a world-writable ancestor is refused');
+my $b4 = base("$w/s4"); make_path("$w/s4gw/t"); chmod 0700, "$w/s4gw/t"; chmod 0775, "$w/s4gw"; chown -1, (getpwuid($<))[3], "$w/s4gw"; symlink("$w/s4gw/t", "$b4/loomy");
+$gn = 'shared-group'; t(!defined Loomy::PrivateGroup::store_dir($b4, ['loomy'], 0), 'a target under a group-writable ancestor of a shared group is refused'); $gn = $me;
+Loomy::PrivateGroup::_reset(); t(defined Loomy::PrivateGroup::store_dir($b4, ['loomy'], 0), 'and accepted when that group is the user-private group');
+my $b5 = base("$w/s5"); make_path("$w/s5dot/loomy"); chmod 0700, "$w/s5dot", "$w/s5dot/loomy"; symlink("$w/s5dot/loomy", "$b5/loomy"); $FAKE{"$b5/loomy"} = ($< == 0 ? 12345 : 0);
+t(!defined Loomy::PrivateGroup::store_dir($b5, ['loomy'], 0), 'a symlink not owned by us is refused'); delete $FAKE{"$b5/loomy"};
+make_path("$w/s6dot/loomy/real"); chmod 0700, "$w/s6dot", "$w/s6dot/loomy", "$w/s6dot/loomy/real"; my $b6 = base("$w/s6"); symlink("$w/s6dot/loomy", "$b6/loomy"); symlink("$w/s6dot/loomy/real", "$w/s6dot/loomy/policies");
+t(!defined Loomy::PrivateGroup::store_dir($b6, ['loomy', 'policies'], 0), 'a symlink below the first level stays refused');
+my $b7 = base("$w/s7"); make_path("$w/s7dot/loomy"); chmod 0777, "$w/s7dot/loomy"; chmod 0700, "$w/s7dot"; symlink("$w/s7dot/loomy", "$b7/loomy");
+t(defined Loomy::PrivateGroup::store_dir($b7, ['loomy'], 0) && ((stat "$w/s7dot/loomy")[2] & 07777) == 0700, 'a writable target of ours is tightened to 0700');
+PLEOF
+perl "$WORK/store-test.pl" "$LIBD" "$WORK" >"$OUT" 2>&1
+if ! grep -q '^not ok\|rror' "$OUT" && [[ "$(grep -c '^ok' "$OUT")" == 8 ]]; then ok "store_dir with a symlinked first level: $(grep -c '^ok' "$OUT") cases (accepted, foreign target, writable ancestors, foreign link, nested link, tightened)"; else ko 'store_dir symlink rules'; fi
 
 # Adopting a clean companion created by an older Loomy (no record) works, and hooks put there afterwards never run.
 rm -f "$WORK/config/loomy/companions"

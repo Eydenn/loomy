@@ -713,7 +713,7 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
       is(scalar(grep {/\/\.content-policy\.conf\./} glob("$b/.loomy/logs/.*")),0,'LR8-4 and leaves no temp file'); is(policy($b)->{label_max_graphemes},96,'LR8-4 and the unrecorded policy is not trusted');
       is(Loomy::PolicyRecord::unsafe_base(),$gw,'LR8-4 doctor can name the group-writable config folder'); ok(!-e "$gw/loomy",'LR8-4 nothing is created in it'); }
     # Levels: symlinked loomy level refused, loosened level of ours tightened, a symlinked base to our own directory accepted.
-    my $c1="$work/cfg-l1"; make_path("$c1/real"); symlink("$c1/real","$c1/loomy"); { local $ENV{XDG_CONFIG_HOME}=$c1; ok(!eval {Loomy::PolicyRecord::record($a,'1:2',('a' x 64)); 1},'LR8-4 a symlinked loomy level is refused'); }
+    my $c1="$work/cfg-l1"; make_path("$c1/real"); make_path("$work/cfg-l1w/real"); chmod 0777,"$work/cfg-l1w"; symlink("$work/cfg-l1w/real","$c1/loomy"); { local $ENV{XDG_CONFIG_HOME}=$c1; ok(!eval {Loomy::PolicyRecord::record($a,'1:2',('a' x 64)); 1},'LR8-4 a symlinked loomy level is refused'); }
     my $c2="$work/cfg-l2"; make_path("$c2/loomy/policies",{mode=>0775}); chmod 0775,"$c2/loomy","$c2/loomy/policies"; chmod 0755,$c2;
     { local $ENV{XDG_CONFIG_HOME}=$c2; ok(eval {Loomy::PolicyRecord::record($a,'1:2',('a' x 64)); 1},'LR8-4 a level of ours created group-writable is used'); is(((stat "$c2/loomy")[2]&07777),0700,'LR8-4 and tightened to 0700'); is(((stat "$c2/loomy/policies")[2]&07777),0700,'LR8-4 (policies)'); }
     my $c3="$work/cfg-real3"; make_path($c3,{mode=>0700}); symlink($c3,"$work/cfg-link3"); { local $ENV{XDG_CONFIG_HOME}="$work/cfg-link3"; ok(eval {Loomy::PolicyRecord::record($a,'1:2',('a' x 64)); 1},'LR8-4 a base that is a symlink to our own directory is accepted'); }
@@ -758,6 +758,12 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
       $stub->([],[$<,$<+1]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: a group shared through another passwd entry is now refused');
       $stub->([],[$<]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,0),'D5 in-project: group write stays refused outside .loomy and memory');
     }
+    # D5-3: a dotfile manager links <base>/loomy: the consent record works through a link of ours into a private folder.
+    { my $db="$work/d53-base"; my $dt="$work/d53-dot/loomy"; make_path($db,{mode=>0700}); make_path($dt,{mode=>0700}); chmod 0700,$db,$dt,"$work/d53-dot"; symlink($dt,"$db/loomy") or die;
+      local $ENV{XDG_CONFIG_HOME}=$db; $stub->([],[$<]); my $r53=project('d53-root');
+      ok(eval {Loomy::PolicyRecord::record($r53,'1:2',('d' x 64)); 1},'D5-3 consent record: a symlinked loomy level into a private dotfiles folder is used');
+      my @e53=glob("$dt/policies/[0-9a-f]*"); ok(-d "$dt/policies" && @e53>=1,'D5-3 and the entry lands in the dotfiles folder');
+      ok(Loomy::PolicyRecord::trusted($r53,'1:2',('d' x 64)),'D5-3 and is trusted through the link'); ok(!defined Loomy::PolicyRecord::unsafe_base(),'D5-3 (not reported unsafe)'); }
     no warnings 'redefine'; *Loomy::PrivateGroup::_members=$real_m; *Loomy::PrivateGroup::_primary_uids=$real_p; *Loomy::PrivateGroup::_group_name=$real_n; Loomy::PrivateGroup::_reset();
 }
 done_testing();

@@ -8,6 +8,7 @@ package Loomy::PrivateGroup;
 use strict;
 use warnings;
 use Fcntl ();
+use Cwd ();
 my (%answer,$scanned,%primary);
 # Test seams: the group name, the group member list and the passwd scan.
 sub _group_name { my @g=getgrgid($_[0]); return @g ? $g[0] : undef }
@@ -51,15 +52,39 @@ sub store_dir {
     my @s=lstat($base);
     if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($base,0700); umask $o; return unless $m; @s=lstat($base) }
     @s=stat($base) if -l _; return unless @s && -d _ && $s[4]==$< && mode_ok($s[2],$s[5]);
-    my $cur=$base;
+    my $cur=$base; my $first=1;
     for my $l (@$levels) {
         my $n="$cur/$l"; @s=lstat($n);
         if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($n,0700); umask $o; return unless $m; @s=lstat($n) }
+        # Dotfile managers (stow, chezmoi, yadm) make the first level a symlink: accepted when the link is ours and its target is a
+        # real folder of ours reached only through folders nobody else can change; everything below is then used from the
+        # resolved path. Any other symlink stays refused.
+        if (@s && -l _) { return unless $first && $s[4]==$<; my $t=_resolved_private_dir($n); return unless defined $t; $n=$t; @s=lstat($n) }
+        $first=0;
         return unless @s && -d _ && !-l _ && $s[4]==$<;
         if ($s[2]&022) { chmod(0700,$n) or return; @s=lstat($n); return unless @s && !($s[2]&022) }
         $cur=$n;
     }
     return $cur;
+}
+# The resolved target of the symlink $link when it is a real folder of ours that passes mode_ok (tightened to 0700 when it is group
+# or world writable) and every ancestor up to / is owned by us or root and cannot be changed by another account: not group or
+# world writable, except a sticky folder (/tmp: others cannot rename or delete what is not theirs) and a group-writable folder of
+# ours under a private group. Undef otherwise.
+sub _resolved_private_dir {
+    my $link=shift; my $t=Cwd::abs_path($link); return unless defined $t && $t =~ m{\A/} && $t ne '/';
+    my @s=lstat($t); return unless @s && -d _ && !-l _ && $s[4]==$<;
+    if ($s[2]&022) { chmod(0700,$t) or return; @s=lstat($t); return unless @s && !($s[2]&022) }
+    return unless mode_ok($s[2],$s[5]);
+    my $p=$t;
+    while ($p ne '/') {
+        $p =~ s{/[^/]+\z}{}; $p='/' unless length $p;
+        my @a=lstat($p); return unless @a && -d _ && !-l _ && ($a[4]==$< || $a[4]==0);
+        next unless $a[2]&022;
+        next if $a[2]&01000;
+        return unless !($a[2]&002) && $a[4]==$< && mode_ok($a[2],$a[5]);
+    }
+    return $t;
 }
 # The content of a record file of ours, opened without following a link or blocking on a FIFO: a regular file of ours with one
 # link, not group or world writable, at most $cap bytes. Undef otherwise (also when it does not exist).

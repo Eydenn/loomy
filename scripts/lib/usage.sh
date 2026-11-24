@@ -39,7 +39,7 @@ ai_quota() {
       [[ -d "$dir" ]] || return 0
       # Discovery has its own 15-second cache, including a negative result.
       cache="$(loomy_xdg_path config "loomy/codex-limits")"
-      if [[ "${AI_QUOTA_READ_ONLY:-0}" != 1 ]]; then mkdir -p "${cache%/*}" 2>/dev/null || true; fi
+      if [[ "${AI_QUOTA_READ_ONLY:-0}" != 1 ]]; then loomy_mkdir_private "${cache%/*}" 2>/dev/null || true; fi
       f="$(perl "${BASH_SOURCE[0]%/*}/quota-source.pl" "$dir" "$cache.source" "$now" "${AI_QUOTA_READ_ONLY:-0}" 2>/dev/null)"
       [[ -n "$f" ]] || return 0
       mt="${f%%$'\t'*}"; f="${f#*$'\t'}"
@@ -48,7 +48,7 @@ ai_quota() {
         # Only the end of the log: readings are frequent, logs can be large.
         line="$(tail -c 400000 "$f" 2>/dev/null | grep -o '"rate_limits":{[^{}]*\({[^{}]*}[^{}]*\)*}' | tail -1 || true)"
         if [[ "${AI_QUOTA_READ_ONLY:-0}" != 1 ]]; then
-          mkdir -p "${cache%/*}" 2>/dev/null && printf '%s\n%s\n' "$mt $f" "$line" >"$cache" 2>/dev/null || true
+          loomy_mkdir_private "${cache%/*}" 2>/dev/null && printf '%s\n%s\n' "$mt $f" "$line" >"$cache" 2>/dev/null || true
         fi
       fi
       [[ -n "$line" ]] || return 0
@@ -214,7 +214,7 @@ ai_provider_refusal() {
     [[ ! "$known" =~ ^[0-9]+$ ]] || { (( known <= reset )) || reset="$known"; }
     [[ ! "$saved" =~ ^[0-9]+$ ]] || { (( saved <= reset )) || reset="$saved"; }
   fi
-  mkdir -p "${f%/*}" 2>/dev/null || return 0
+  loomy_mkdir_private "${f%/*}" 2>/dev/null || return 0
   tmp="$(mktemp "$f.XXXXXX")" || return 0
   printf 'reason=provider refusal (quota, credits or rate limit)\nresume_at=%s\n' "$reset" >"$tmp"
   mv "$tmp" "$f"

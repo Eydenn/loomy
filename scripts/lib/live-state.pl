@@ -214,9 +214,9 @@ sub _flush_handles {
     }
 }
 # One stable lock protects rotation and every writer, including native collectors.
-sub journal_gate {   # leak barrier (journal-gate.pl): may this logs directory be written? Cached verdict, fail closed.
-    my $dir=shift; $gate_lib =~ s{/[^/]+$}{/journal-gate.pl} unless $gate_loaded++;
-    require $gate_lib; return Loomy::JournalGate::check($dir);
+sub journal_gate {   # leak barrier (journal-gate.pl): may this logs directory be written? Cached verdict, fail closed. $nostore: ask only (a caller that may turn out to be a follower must not write the cache marker).
+    my ($dir,$nostore)=@_; $gate_lib =~ s{/[^/]+$}{/journal-gate.pl} unless $gate_loaded++;
+    require $gate_lib; return Loomy::JournalGate::check($dir,$nostore);
 }
 # Every caller passes the barrier here, before events.lock exists: the blocking ones are the hook writers
 # (journal_append, agent start/finish, rotation), the non-blocking ones the elected collectors (which also pass it

@@ -202,6 +202,7 @@ my %E=(
 sub fresh {
     my ($e)=@_; my $p=project(1); codex_source($p); claude_source($p,'claude-'.(++$seq),1);
     status($p);   # one owned command first: identity, checkpoints and marker exist
+    { my $t=time-3; utime($t,$t,"$p/.git/index"); }   # backdated: the gate key is always computable, so a follower that stores would write gate-v1
     claude_source($p,'claude-late-'.(++$seq),1);   # a source nobody has polled yet: a non-owner that polls would journal it
     unlink "$p/.loomy/logs/checkpoint-v2" if $e->{marker};
     return $p;

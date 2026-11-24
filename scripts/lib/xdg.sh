@@ -28,3 +28,13 @@ loomy_xdg_path() {
   local b
   if b="$(loomy_xdg_base "$1")"; then printf '%s\n' "$b/$2"; else printf '%s\n' "/dev/null/loomy-xdg-unavailable/$2"; fi
 }
+# loomy_mkdir_private <dir>: creates the missing levels one at a time with mode 0700 (umask 002 must not leave a 0775 ~/.config/loomy).
+# A level that already exists is never touched: it may not be ours. Status 0 when <dir> is a directory afterwards.
+loomy_mkdir_private() {
+  local d="$1" parent
+  [[ -n "$d" ]] || return 1
+  [[ -d "$d" ]] && return 0
+  parent="$(dirname "$d")"
+  [[ "$parent" == "$d" ]] || loomy_mkdir_private "$parent" || return 1
+  mkdir -m 700 "$d" 2>/dev/null || [[ -d "$d" ]]
+}

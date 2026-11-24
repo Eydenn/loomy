@@ -32,7 +32,7 @@ loomy_config_get() {
 loomy_config_set() {
   local file tmp
   file="$(loomy_config_file)"
-  mkdir -p "$(dirname "$file")"
+  loomy_mkdir_private "$(dirname "$file")"
   touch "$file"
   tmp="$file.tmp.$$"
   grep -v "^$1=" "$file" >"$tmp" || true
@@ -90,6 +90,6 @@ loomy_plan_monthly() {
 loomy_project_register() {
   local f; f="$(loomy_xdg_path config "loomy/projects")"
   [[ -n "${1:-}" && -d "$1/.loomy" ]] || return 0
-  mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
+  loomy_mkdir_private "$(dirname "$f")" 2>/dev/null || return 0
   grep -qxF "$1" "$f" 2>/dev/null || printf '%s\n' "$1" >>"$f" 2>/dev/null || true
 }

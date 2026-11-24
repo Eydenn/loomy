@@ -54,7 +54,7 @@ sub in_scope { my ($roots,$f)=@_; return scope_match($roots,$f->{meta}{cwd}//'')
 # Dies "collector owner CODE\n" for fenced/invalid/wrong-runtime guards.
 # Leak barrier (journal-gate.pl): a project whose runtime state is tracked by Git is never written into. Asked at the
 # start of every call, so an owner that watches over many polls stops at the next poll when a file becomes tracked.
-sub gate_open { my $r=shift; return Loomy::LiveState::journal_gate("$r/.loomy/logs") ? 1 : 0 }
+sub gate_open { my ($r,$nostore)=@_; return Loomy::LiveState::journal_gate("$r/.loomy/logs",$nostore) ? 1 : 0 }
 sub begin_call {
     my ($root,$opt,$tag)=@_;
     load_owner() if defined $opt || $bare_election;
@@ -79,7 +79,7 @@ sub begin_call {
     }
     my $ctx=eval { Loomy::RuntimePaths::resolve($abs) } or return;
     return unless $ctx->{loomy} && $ctx->{logs};
-    return unless gate_open($ctx->{root});   # the resolved runtime (an aliased worktree logs directory) is the one that is written
+    return unless gate_open($ctx->{root},1);   # the resolved runtime (an aliased worktree logs directory) is the one that is written; asked without storing: a follower must mutate nothing, the elected owner stores later (journal_lock, _write_record)
     my $r=Loomy::CollectorOwner::try_acquire($ctx,build_id());
     return unless ref($r) eq 'HASH' && ($r->{status}//'') eq 'owned';
     return {guard=>$r->{guard},context=>$ctx,store=>$ctx->{root},roots=>scope_roots($r->{scope_set}),

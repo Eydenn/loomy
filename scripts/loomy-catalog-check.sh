@@ -17,7 +17,7 @@ checked="$(sed -n 's/^checked=//p' "$CACHE" 2>/dev/null | head -1)"
 remote="$(sed -n 's/^remote=//p' "$CACHE" 2>/dev/null | head -1)"
 
 if [[ "$checked" != "$today" ]]; then
-  mkdir -p "$(dirname "$CACHE")" 2>/dev/null || exit 0
+  loomy_mkdir_private "$(dirname "$CACHE")" 2>/dev/null || exit 0
   (
     d=""
     if command -v gh >/dev/null 2>&1; then

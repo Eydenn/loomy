@@ -29,7 +29,7 @@ if [[ "$flat" == *'"rate_limits"'* ]]; then
   new=""
   [[ -n "${p5:-}" && -n "${r5:-}" ]] && new="${new}five_hour_pct=$(round "$p5")"$'\n'"five_hour_reset=$r5"$'\n'
   [[ -n "${p7:-}" && -n "${r7:-}" ]] && new="${new}seven_day_pct=$(round "$p7")"$'\n'"seven_day_reset=$r7"$'\n'
-  if [[ -n "$new" ]] && mkdir -p "$CFG" 2>/dev/null; then
+  if [[ -n "$new" ]] && loomy_mkdir_private "$CFG" 2>/dev/null; then
     f="$CFG/claude-limits"
     # Written only when it changes (the status line refreshes often), atomically.
     if [[ "$(grep -v '^updated=' "$f" 2>/dev/null || true)"$'\n' != "$new" ]]; then

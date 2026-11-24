@@ -70,7 +70,7 @@ _rp_log() { loomy_xdg_path config "loomy/logs/repair-$1.log"; }
 # _rp_run <tool> <label> <shell command>: one step, its output in the repair log; true when the tool is then fine.
 _rp_run() {
   local tool="$1" label="$2" cmd="$3" log st
-  log="$(_rp_log "$tool")"; mkdir -p "$(dirname "$log")"
+  log="$(_rp_log "$tool")"; loomy_mkdir_private "$(dirname "$log")"
   ui_info "$label"
   { printf '\n=== %s · %s\n$ %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$label" "$cmd"; } >>"$log"
   bash -c "$cmd" </dev/null >>"$log" 2>&1 || true

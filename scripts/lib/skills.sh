@@ -168,7 +168,7 @@ _sk_fetch() {
   fi
   repo="SKILLS_REPO_$src"; repo="${!repo:-}"; [[ -n "$repo" ]] || return 1
   [[ -L "$SKILLS_CACHE" ]] && return 1
-  mkdir -p "$SKILLS_CACHE" || return 1
+  loomy_mkdir_private "$SKILLS_CACHE" || return 1
   arch="$SKILLS_CACHE/${repo//\//-}-$commit.tar.gz"
   [[ -L "$arch" ]] && return 1
   # A cached archive that doesn't check out is fetched again.

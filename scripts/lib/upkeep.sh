@@ -22,7 +22,7 @@ _up_remote_loomy() {
   cache="$(loomy_xdg_path config "loomy/loomy.remote")"; today="$(date +%Y-%m-%d)"
   checked="$(sed -n 's/^checked=//p' "$cache" 2>/dev/null | head -1)"; remote="$(sed -n 's/^remote=//p' "$cache" 2>/dev/null | head -1)"
   if [[ "$checked" != "$today" ]]; then
-    mkdir -p "$(dirname "$cache")" 2>/dev/null || true
+    loomy_mkdir_private "$(dirname "$cache")" 2>/dev/null || true
     (
       v="$(LOOMY_REPO="$repo" loomy_latest_tag | sed 's/^v//')"
       [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || v="$remote"

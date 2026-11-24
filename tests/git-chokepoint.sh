@@ -391,6 +391,12 @@ rm -f "$WORK/companions.hard"; cp "$WORK/companions.before" "$CF"; chmod 600 "$C
 SL="$WORK/slx"; mkdir -p "$SL"; cp "$REPO/scripts/loomy-statusline.sh" "$SL/"; mkdir -p "$WORK/slcfg/loomy"; printf 'touch %s/statusline-ran\n' "$WORK" >"$WORK/slcfg/loomy/statusline-user"
 printf '{}' | env XDG_CONFIG_HOME="$WORK/slcfg" bash "$SL/loomy-statusline.sh" >"$OUT" 2>&1; rc=$?
 if (( rc == 0 )) && [[ ! -e "$WORK/statusline-ran" && ! -s "$OUT" ]]; then ok 'statusline without xdg.sh: exits 0 and runs nothing'; else ko 'statusline ran without xdg.sh'; fi
+# D5-5: per-user folders created by the shell are 0700 level by level under umask 002; an existing level is never changed.
+rm -rf "$WORK/mk"; mkdir -p "$WORK/mk"; chmod 775 "$WORK/mk"
+( umask 002; bash -c 'source "$1/scripts/lib/xdg.sh"; loomy_mkdir_private "$2/a/loomy/deep"' _ "$REPO" "$WORK/mk" )
+if [[ "$(mode_of "$WORK/mk")" == 775 && "$(mode_of "$WORK/mk/a")" == 700 && "$(mode_of "$WORK/mk/a/loomy")" == 700 && "$(mode_of "$WORK/mk/a/loomy/deep")" == 700 ]]; then ok 'loomy_mkdir_private: new levels 0700 under umask 002, the existing base is left alone'; else ko 'loomy_mkdir_private modes'; fi
+( umask 002; printf '{"rate_limits":{"five_hour":{"used_percentage":10,"resets_at":4102444800}}}' | env XDG_CONFIG_HOME="$WORK/mk/cfg" HOME="$WORK/home" bash "$REPO/scripts/loomy-statusline.sh" >/dev/null 2>&1 )
+if [[ -d "$WORK/mk/cfg/loomy" && "$(mode_of "$WORK/mk/cfg/loomy")" == 700 ]]; then ok 'statusline creates ~/.config/loomy as 0700 under umask 002'; else mode_of "$WORK/mk/cfg/loomy" >"$OUT" 2>&1; ko 'statusline created the config folder wide'; fi
 # record file: tricky paths, permissions, exact compare
 CPL="$REPO/scripts/lib/companion.pl"; RF="$WORK/recs/loomy/companions"
 mkdir -p "$WORK/recs/a" "$WORK/recs/a2" "$WORK/recs/tab"$'\t'"x" "$WORK/recs/nl"$'\n'"x"

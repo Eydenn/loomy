@@ -81,7 +81,7 @@ if [[ -n "$SUB" ]]; then
         ai_version_ge "$LOOMY_V" "$v" 2>/dev/null || continue
         out="${out:+$out · }#$n ${title#Feedback: }"; seen="$seen $n"
       done <<<"$rows"
-      mkdir -p "$cfg" && printf '%s\n' "$seen" >"$cfg/feedback-seen"
+      loomy_mkdir_private "$cfg" && printf '%s\n' "$seen" >"$cfg/feedback-seen"
       [[ -n "$out" ]] && printf '%s\n' "$out" >"$cfg/feedback-fixed"
       exit 0 ;;
     mark)

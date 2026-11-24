@@ -884,7 +884,7 @@ ai_upcoming_probe_daily() {
   declare -F ai_provider_saturated >/dev/null || source "${BASH_SOURCE[0]%/*}/usage.sh"
   f="$(loomy_xdg_path config "loomy/upcoming.checked")"; today="$(date +%Y-%m-%d)"
   [[ "$(cat "$f" 2>/dev/null)" == "$today" ]] && return 0
-  mkdir -p "$(dirname "$f")" 2>/dev/null && echo "$today" >"$f" 2>/dev/null || return 0
+  loomy_mkdir_private "$(dirname "$f")" 2>/dev/null && echo "$today" >"$f" 2>/dev/null || return 0
   (
     for e in $AI_UPCOMING; do
       fam="${e%%:*}"; m="${e##*:}"

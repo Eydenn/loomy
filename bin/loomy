@@ -406,7 +406,7 @@ case "$cmd" in
       sk="$(mktemp)"
       if { command -v gh >/dev/null 2>&1 && gh api -H "Accept: application/vnd.github.raw" "repos/$LOOMY_REPO/contents/catalog/skills.conf" >"$sk" 2>/dev/null; } \
          || curl -fsSL "https://raw.githubusercontent.com/$LOOMY_REPO/main/catalog/skills.conf" -o "$sk" 2>/dev/null; then
-        grep -q '^date=' "$sk" && mkdir -p "$(loomy_xdg_path config "loomy")" && mv "$sk" "$(loomy_xdg_path config "loomy/skills.conf")"
+        grep -q '^date=' "$sk" && loomy_mkdir_private "$(loomy_xdg_path config "loomy")" && mv "$sk" "$(loomy_xdg_path config "loomy/skills.conf")"
       fi
       rm -f "$sk"
       # Model and price catalog, published in the repository (public URL, or gh when available).
@@ -422,7 +422,7 @@ case "$cmd" in
         rm -f "$tmp"; ui_ok "$(t "Catalog up to date")" "$(t "from %s" "$AI_CATALOG_DATE") ($(t "$AI_CATALOG_SOURCE"))"; ui_end ""; exit 0
       fi
       old_models="$AI_MODEL_CLAUDE_TOP $AI_MODEL_CLAUDE_MID $AI_MODEL_CLAUDE_FAST $AI_MODEL_CODEX_TOP $AI_MODEL_CODEX_MID $AI_MODEL_CODEX_FAST"
-      mkdir -p "$(dirname "$(ai_catalog_file)")"; mv "$tmp" "$(ai_catalog_file)"
+      loomy_mkdir_private "$(dirname "$(ai_catalog_file)")"; mv "$tmp" "$(ai_catalog_file)"
       new_models="$(bash -c 'source "$1/lib/models.sh"; echo "$AI_MODEL_CLAUDE_TOP $AI_MODEL_CLAUDE_MID $AI_MODEL_CLAUDE_FAST $AI_MODEL_CODEX_TOP $AI_MODEL_CODEX_MID $AI_MODEL_CODEX_FAST"' _ "$S")"
       ui_ok "$(t "Catalog updated")" "$(t "from %s to %s" "$AI_CATALOG_DATE" "$newd")"
       if [[ "$old_models" != "$new_models" ]]; then ui_info "$(t "routed models: %s" "$new_models")"; ui_info "$(t "check that they answer: loomy doctor --live")"; fi

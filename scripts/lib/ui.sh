@@ -69,7 +69,7 @@ UI_SCREEN=0; UI_PAGE_L=(); UI_PAGE_BODY=0
 _ui_screen_mode() {
   local m="${LOOMY_SCREEN:-}"
   if [[ -z "$m" ]]; then
-    m="$(sed -n 's/^screen=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config" 2>/dev/null | head -1)"
+    m="$(sed -n 's/^screen=//p' "$(loomy_xdg_path config "loomy/config")" 2>/dev/null | head -1)"
   fi
   case "$m" in alt|clear) echo "$m"; return 0 ;; esac
   case "${TERM_PROGRAM:-}" in claude-desktop) echo clear ;; *) echo alt ;; esac

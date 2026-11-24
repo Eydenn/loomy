@@ -267,7 +267,7 @@ case "$cmd" in
         source "$S/lib/project.sh"
         loomy_project_repair "$p_root" 2>/dev/null || true
         # Feedback: one line when one of yours is fixed in the installed version (checked once a day, in the background).
-        fbf="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/feedback-fixed"
+        fbf="$(loomy_xdg_path config "loomy/feedback-fixed")"
         if [[ -s "$fbf" && -t 2 ]]; then t "Your feedback is fixed in this version: %s" "$(cat "$fbf")" >&2; echo >&2; rm -f "$fbf"; fi
         if [[ "$(loomy_config_get feedback_checked 2>/dev/null || true)" != "$(date +%Y-%m-%d)" ]] && command -v gh >/dev/null 2>&1; then
           loomy_config_set feedback_checked "$(date +%Y-%m-%d)" 2>/dev/null || true
@@ -406,7 +406,7 @@ case "$cmd" in
       sk="$(mktemp)"
       if { command -v gh >/dev/null 2>&1 && gh api -H "Accept: application/vnd.github.raw" "repos/$LOOMY_REPO/contents/catalog/skills.conf" >"$sk" 2>/dev/null; } \
          || curl -fsSL "https://raw.githubusercontent.com/$LOOMY_REPO/main/catalog/skills.conf" -o "$sk" 2>/dev/null; then
-        grep -q '^date=' "$sk" && mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/loomy" && mv "$sk" "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/skills.conf"
+        grep -q '^date=' "$sk" && mkdir -p "$(loomy_xdg_path config "loomy")" && mv "$sk" "$(loomy_xdg_path config "loomy/skills.conf")"
       fi
       rm -f "$sk"
       # Model and price catalog, published in the repository (public URL, or gh when available).

@@ -180,7 +180,7 @@ install_codex_hooks() {
 # Only custom global status lines are chained. Exact current, historical and
 # trusted native forms share the settings engine's classifier, never a substring.
 remember_user_statusline() {
-  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy"
+  local cfg; cfg="$(loomy_xdg_path config "loomy")"
   # shellcheck source=lib/hooks.sh
   source "$LOOMY_ROOT/scripts/lib/hooks.sh" 2>/dev/null || return 0
   perl - "$_LOOMY_HOOKS_HELPER" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" "$cfg" <<'PERL' 2>/dev/null || true

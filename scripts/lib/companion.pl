@@ -12,19 +12,19 @@
 #   forget RECORDS REAL          removes the record of REAL (exact field compare)
 #   key DIR RECORDDIGEST         sha256 over the stat of every file the audit reads
 #   vhas|vadd CACHE KEY          verdict cache (bounded), written with a rename
-#   unsafe BASE                  prints BASE and exits 0 when it exists and is not ours or breaks the private-group rule
-# Every command that reads or writes a record file or the verdict cache (<base>/loomy/<file>) first requires its base folder
-# (the XDG config or cache folder, a symlink to a folder of ours is fine) to be ours, not world writable, and group writable
-# only for the user's private group (scripts/lib/private-group.pl); otherwise it exits 1 and nothing is read or written.
+#   unsafe BASE                  prints the escaped folder and exits 0 when BASE, or BASE/loomy, exists and cannot be used
+#   esc TEXT                     TEXT with control, bidi and invalid UTF-8 bytes escaped (one line, for display)
+# Every command that reads or writes a record file or the verdict cache (<base>/loomy/<file>) first applies the shared rule of
+# scripts/lib/private-group.pl (Loomy::PrivateGroup::store_dir): the base (the XDG config or cache folder; a symlink to a folder
+# of ours is fine) is ours, not world writable, group writable only for the user's private group, and <base>/loomy is a real
+# folder of ours (tightened to 0700); otherwise it exits 1 and nothing is read or written. Record files are read without
+# following a link (regular, ours, one link, not group/world writable, bounded size); temp files are created O_EXCL|O_NOFOLLOW.
 # The record file is 0600 in a 0700 folder, written through a temp file in the same folder under an flock, and fields
 # containing a tab, newline or NUL are refused.
 use strict; use warnings;
 use Digest::SHA qw(sha256_hex); use Fcntl qw(:flock); use File::Basename qw(dirname);
 my ($cmd, @a) = @ARGV; $cmd //= '';
 { my $lib = __FILE__; $lib =~ s{/[^/]+\z}{}; $lib = '.' unless $lib =~ m{/}; require "$lib/private-group.pl"; }
-sub base_unsafe { my $b = shift; my @s = stat($b); return 0 unless @s && -d _; return ($s[4] != $< || !Loomy::PrivateGroup::mode_ok($s[2], $s[5])) ? 1 : 0 }
-if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b && base_unsafe($b); print "$b\n"; exit 0 }
-if ($cmd =~ /\A(?:write|match|forget|vhas|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f && !base_unsafe(dirname(dirname($f))) }
 # Escapes control bytes, C1 controls (U+0080-009F), bidi controls (U+200E/F, U+202A-E, U+2066-9) and invalid UTF-8 as \xNN
 # (per byte); other valid UTF-8 stays readable. Strings here are raw bytes.
 sub esc { my $v = shift; my $o = '';
@@ -34,12 +34,28 @@ sub esc { my $v = shift; my $o = '';
 sub bad { $_[0] =~ /[\t\n\r\0]/ }
 sub dirid { my $d = shift; return unless -d $d && !-l $d; my @s = lstat($d) or return; my $r = Cwd::abs_path($d); return unless defined $r; return ($r, "$s[0]:$s[1]") }
 require Cwd;
-sub locked(&$) { my ($code, $file) = @_; my $dir = dirname($file); unless (-d $dir) { require File::Path; File::Path::make_path($dir, { mode => 0700 }) }
-  my $lo = umask(077); sysopen(my $lk, "$file.lock", Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW(), 0600) or die "lock: $!"; umask($lo);
-  chmod(0600, $lk); flock($lk, LOCK_EX) or die "flock"; my $r = $code->(); close $lk; $r }
-sub slurp_lines { my $f = shift; open(my $h, '<', $f) or return (); my @l = <$h>; close $h; chomp @l; @l }
+use Time::HiRes ();
+# The lock: a regular file of ours with one link (opened without following a link or blocking on a FIFO), 0600; flock with a
+# bounded wait (about 5 s), then a clear failure instead of a hang. The folder is made by the caller's store_for.
+sub locked(&$) { my ($code, $file) = @_; my $dir = dirname($file);
+  my $lo = umask(077); sysopen(my $lk, "$file.lock", Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK(), 0600) or die "companion lock unavailable: $!\n"; umask($lo);
+  my @ls = stat($lk); die "companion lock refused: not a regular file of ours with a single link\n" unless @ls && -f $lk && $ls[4] == $< && $ls[3] == 1;
+  chmod(0600, $lk) or die "companion lock refused: cannot set mode 0600\n";
+  my $got = 0; for my $try (1 .. 50) { if (flock($lk, LOCK_EX | LOCK_NB)) { $got = 1; last } Time::HiRes::sleep(0.1) }
+  die "companion lock busy: another loomy process holds it\n" unless $got;
+  my $r = $code->(); close $lk; $r }
+# Lines of a record file of ours (see Loomy::PrivateGroup::read_file); none when it is absent or unsafe. $cap bounds its size.
+sub slurp_lines { my ($f, $cap) = @_; my $raw = Loomy::PrivateGroup::read_file($f, $cap // 4194304); return () unless defined $raw; my @l = split /\n/, $raw, -1; pop @l if @l && $l[-1] eq ''; @l }
 sub rewrite { my ($file, @lines) = @_; my $tmp = sprintf("%s.tmp.%d.%d", $file, $$, int(rand(1e9)));
-  my $old = umask(077); open(my $o, '>', $tmp) or die "write: $!"; print $o map { "$_\n" } @lines; close $o or die; umask($old); chmod(0600, $tmp); rename($tmp, $file) or die "rename: $!" }
+  my $old = umask(077); sysopen(my $o, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL() | Fcntl::O_NOFOLLOW(), 0600) or die "write: $!"; print $o map { "$_\n" } @lines; close $o or die; umask($old); chmod(0600, $tmp); rename($tmp, $file) or die "rename: $!" }
+sub base_unsafe { my $b = shift; my @s = stat($b); return 0 unless @s && -d _; return ($s[4] != $< || !Loomy::PrivateGroup::mode_ok($s[2], $s[5])) ? 1 : 0 }
+sub store_for { my ($file, $create) = @_; return Loomy::PrivateGroup::store_dir(dirname(dirname($file)), ['loomy'], $create) }
+if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b;
+  my $bad = base_unsafe($b) ? $b : ((lstat("$b/loomy") && !defined Loomy::PrivateGroup::store_dir($b, ['loomy'], 0)) ? "$b/loomy" : undef);
+  exit 1 unless defined $bad; print esc($bad), "\n"; exit 0 }
+if ($cmd eq 'esc') { print esc(defined $a[0] ? $a[0] : ''), "\n"; exit 0 }
+if ($cmd =~ /\A(?:write|vadd)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f && defined store_for($f, 1) }
+if ($cmd =~ /\A(?:match|forget|vhas)\z/) { my $f = $a[0]; exit 1 unless defined $f && length $f; exit($cmd eq 'forget' ? 0 : 1) unless defined store_for($f, 0) }
 if ($cmd eq 'id') { my ($r, $i) = dirid($a[0]) or exit 1; exit 1 if bad($r); print "$r\t$i\n"; exit 0 }
 if ($cmd eq 'nonce') { open(my $r, '<', '/dev/urandom') or exit 1; binmode $r; read($r, my $b, 16) == 16 or exit 1; print unpack('H*', $b), "\n"; exit 0 }
 if ($cmd eq 'forget') { my ($file, $real) = @a; exit 0 unless -f $file; locked { rewrite($file, grep { (split /\t/, $_, -1)[0] ne $real } slurp_lines($file)); 1 } $file; exit 0 }
@@ -62,8 +78,8 @@ if ($cmd eq 'key') {
   my ($r, $i) = dirid($dir); print sha256_hex("$s\n$rec\n" . ($r // '') . "\n" . ($i // '')), "\n"; exit 0 }
 if ($cmd eq 'vhas' || $cmd eq 'vadd') {
   my ($file, $key) = @a; exit 1 unless defined $key && $key =~ /\A[0-9a-f]{64}\z/;
-  if ($cmd eq 'vhas') { exit((grep { $_ eq $key } slurp_lines($file)) ? 0 : 1) }
-  locked { my @l = grep { $_ ne $key } slurp_lines($file); push @l, $key; @l = @l[-200..-1] if @l > 200; rewrite($file, @l); 1 } $file; exit 0 }
+  if ($cmd eq 'vhas') { exit((grep { $_ eq $key } slurp_lines($file, 65536)) ? 0 : 1) }
+  locked { my @l = grep { $_ ne $key } slurp_lines($file, 65536); push @l, $key; @l = @l[-200..-1] if @l > 200; rewrite($file, @l); 1 } $file; exit 0 }
 if ($cmd eq 'files') {
   my $d = $a[0]; my @p;
   for my $f (qw(commondir gitdir objects/info/alternates info/grafts)) { push @p, ["redirect", $f] if -e "$d/$f" || -l "$d/$f" }

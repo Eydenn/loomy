@@ -564,7 +564,7 @@ loomy_watch_feed() {
       $guard=undef;
     }
     exit $drain;
-  ' "$ROOT" "${XDG_CONFIG_HOME:-$HOME/.config}/loomy" "$1" "$AI_CODEX_NATIVE_LIB" "${CODEX_HOME:-$HOME/.codex}/sessions" "$AI_LIVE_STATE_LIB" "$AI_CLAUDE_NATIVE_LIB" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" "$$" "$UNTIL" "$errors" "$PLAN_C" "$PLAN_X" "${AI_LEAD:-}" 2>/dev/null
+  ' "$ROOT" "$(loomy_xdg_path config "loomy")" "$1" "$AI_CODEX_NATIVE_LIB" "${CODEX_HOME:-$HOME/.codex}/sessions" "$AI_LIVE_STATE_LIB" "$AI_CLAUDE_NATIVE_LIB" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" "$$" "$UNTIL" "$errors" "$PLAN_C" "$PLAN_X" "${AI_LEAD:-}" 2>/dev/null
 }
 
 # A slow frame must not queue old clocks ahead of input. Read no further than the first key.

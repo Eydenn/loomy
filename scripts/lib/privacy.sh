@@ -157,26 +157,7 @@ privacy_companion_present() { local d; d="$(privacy_ai_git_dir "$1")"; [[ -e "$d
 # user explicitly adopts, in the per-user config (outside any project). Trust is re-checked on EVERY call: the record, the
 # nonce, the unchanged remote URLs, the config allow-list and the absence of operations in progress. Any failure after the
 # record exists REVOKES it: trust only comes back through `loomy privacy adopt`.
-# loomy_xdg_base <config|cache|state>: the user-level base folder for records kept outside a project, or return 1 (nothing is
-# persisted; loomy doctor names the cause). One rule, the same as Loomy::PrivateGroup::xdg_base (scripts/lib/private-group.pl):
-# $XDG_*_HOME only when its value is absolute; else $HOME/<default> when HOME is absolute; else none. Trailing slashes dropped.
-loomy_xdg_base() {
-  local var def v
-  case "${1:-}" in
-    config) var=XDG_CONFIG_HOME def=.config ;;
-    cache) var=XDG_CACHE_HOME def=.cache ;;
-    state) var=XDG_STATE_HOME def=.local/state ;;
-    *) return 1 ;;
-  esac
-  v="${!var:-}"
-  if [[ "$v" != /* ]]; then
-    [[ "${HOME:-}" == /* ]] || return 1
-    v="$HOME/$def"
-  fi
-  while [[ "$v" == */ ]]; do v="${v%/}"; done
-  [[ -n "$v" ]] || return 1
-  printf '%s\n' "$v"
-}
+declare -F loomy_xdg_base >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 # The companion store and its verdict cache: empty output and status 1 when no absolute base exists (the record is then never
 # written and never trusted). The private-group rule on the base is enforced by companion.pl on every read and write.
 privacy_companions_file() { local b; b="$(loomy_xdg_base config)" || return 1; printf '%s\n' "$b/loomy/companions"; }
@@ -184,10 +165,11 @@ privacy_verdict_file() { local b; b="$(loomy_xdg_base cache)" || return 1; print
 # privacy_xdg_problems: one tab-separated line "<kind> none" or "<kind> unsafe <folder>" per user-level base Loomy cannot use, for loomy doctor. Causes: none (no absolute
 # XDG value or HOME) or unsafe:<folder> (not ours, or world/shared-group writable).
 privacy_xdg_problems() {
-  local kind b
+  local kind b bad
   for kind in config cache state; do
     if ! b="$(loomy_xdg_base "$kind")"; then printf '%s\tnone\n' "$kind"; continue; fi
-    ! _privacy_cpl unsafe "$b" >/dev/null 2>&1 || printf '%s\tunsafe\t%s\n' "$kind" "$b"
+    # The path is printed escaped by companion.pl (control, bidi and invalid UTF-8 bytes, newline included): one row per base.
+    if bad="$(_privacy_cpl unsafe "$b" 2>/dev/null)"; then printf '%s\tunsafe\t%s\n' "$kind" "$bad"; fi
   done
 }
 # _privacy_mkdir700 <dir>: creates the missing levels one by one with mode 0700 (never changes a directory that already exists:
@@ -288,7 +270,8 @@ privacy_companion_record() {
   cdir="$(dirname "$cfile")"
   _privacy_cpl unsafe "$(dirname "$cdir")" >/dev/null 2>&1 && return 1
   _privacy_mkdir700 "$cdir"
-  [[ ! -O "$cdir" ]] || chmod 700 "$cdir" 2>/dev/null || true
+  # The folder must be a real one of ours (companion.pl checks it again, and tightens it to 0700 when it is group/world writable).
+  [[ ! -L "$cdir" && -d "$cdir" && -O "$cdir" ]] || return 1
   _privacy_cpl write "$cfile" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
 }
 

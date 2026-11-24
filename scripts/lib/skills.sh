@@ -8,9 +8,11 @@
 # Policy: loomy config set skills auto|ask|off (auto: official skills installed on their own, each one announced).
 # Bash 3.2. Every public function returns normally and never stops its caller (set -e / set -u callers).
 
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 SKILLS_REPO_anthropic="anthropics/skills"
 SKILLS_REPO_openai="openai/skills"
-SKILLS_CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/loomy/skills"
+SKILLS_CACHE="$(loomy_xdg_path cache "loomy/skills")"
 # Each installation is logged (loomy watch, the agent tree): the log library is loaded when the caller hasn't.
 # shellcheck source=journal.sh
 declare -F ai_journal_write >/dev/null || source "$(dirname "${BASH_SOURCE[0]}")/journal.sh" 2>/dev/null || true
@@ -19,7 +21,7 @@ SK_LAST=""   # what the last call did, one line, for the caller to announce
 # skills_catalog: the catalog file (the one fetched by loomy update --catalog when newer, otherwise the installed one).
 skills_catalog() {
   local base="${LOOMY_HOME:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}" u
-  u="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/skills.conf"
+  u="$(loomy_xdg_path config "loomy/skills.conf")"
   if [[ -f "$u" && ! -L "$u" ]] && [[ "$(sed -n 's/^date=//p' "$u" | head -1)" > "$(sed -n 's/^date=//p' "$base/catalog/skills.conf" 2>/dev/null | head -1)" ]]; then
     echo "$u"; else echo "$base/catalog/skills.conf"; fi
 }

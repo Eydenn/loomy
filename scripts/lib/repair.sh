@@ -7,6 +7,8 @@
 # To be sourced after models.sh and ui.sh. Bash 3.2 compatible.
 #   LOOMY_CLAUDE_INSTALLER / LOOMY_CODEX_INSTALLER   replace the official installer command (tests)
 
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 AI_CLAUDE_INSTALLER="${LOOMY_CLAUDE_INSTALLER:-curl -fsSL https://claude.ai/install.sh | bash}"
 AI_CODEX_INSTALLER="${LOOMY_CODEX_INSTALLER:-curl -fsSL https://chatgpt.com/codex/install.sh | sh}"
 
@@ -64,7 +66,7 @@ ai_tool_state() {
   else echo "old $v $first"; fi
 }
 
-_rp_log() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/logs/repair-$1.log"; }
+_rp_log() { loomy_xdg_path config "loomy/logs/repair-$1.log"; }
 # _rp_run <tool> <label> <shell command>: one step, its output in the repair log; true when the tool is then fine.
 _rp_run() {
   local tool="$1" label="$2" cmd="$3" log st

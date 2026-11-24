@@ -164,7 +164,7 @@ loomy_doctor_tracking() {
             error) FIX_REFUSED=1
               if [[ "$fix_n" == gitlink ]]; then ui_warn "$(t '%s is a Git submodule' "${fix_names:-.loomy/logs}")" "$(t 'delete it, then run loomy doctor --fix')"
               elif [[ "$fix_n" == quarantine ]]; then
-                fix_state="$(loomy_xdg_base state)" || fix_state=""
+                fix_state="$(loomy_xdg_base state)" && fix_state="$(_privacy_cpl esc "$fix_state")" || fix_state=""
                 if [[ -n "$fix_state" ]]; then ui_warn "$(t 'Could not move the shipped files out of the project')" "$(t 'check %s is writable and private, then loomy doctor --fix again' "$fix_state")"
                 else ui_warn "$(t 'Could not move the shipped files out of the project')" "$(t 'set HOME or XDG_STATE_HOME, then loomy doctor --fix again')"; fi
               else ui_warn "$(t 'Could not remove them from the Git index')" "$(t 'run git status here, then loomy doctor --fix again')"; fi ;;

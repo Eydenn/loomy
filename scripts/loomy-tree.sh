@@ -1653,7 +1653,7 @@ _ui_term_size
 W=$(( UI_COLS - 7 ))
 # Rendering: diagram (boxes and links) or list. tree_view auto (default): the diagram when the window can hold it,
 # otherwise the list. LOOMY_TREE (set by key v of loomy watch) overrides for one session.
-TREE_MODE="${LOOMY_TREE:-$(sed -n 's/^tree_view=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config" 2>/dev/null | tail -1)}"
+TREE_MODE="${LOOMY_TREE:-$(sed -n 's/^tree_view=//p' "$(loomy_xdg_path config "loomy/config")" 2>/dev/null | tail -1)}"
 TREE_NEED_COLS=124; TREE_NEED_ROWS=57
 [[ -z "${LOOMY_NO_HEADER:-}" ]] || TREE_NEED_ROWS="$UI_ROWS"
 DIAGRAM=0

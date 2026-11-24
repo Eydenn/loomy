@@ -30,19 +30,7 @@ sub unsafe_base {
     return ($s[4]!=$< || !Loomy::PrivateGroup::mode_ok($s[2],$s[5])) ? $base : undef;
 }
 sub _dir {
-    my $create=shift; my $base=_base(); return unless defined $base;
-    my @s=lstat($base);
-    if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($base,0700); umask $o; return unless $m; @s=lstat($base) }
-    @s=stat($base) if -l _; return unless @s && -d _ && $s[4]==$< && Loomy::PrivateGroup::mode_ok($s[2],$s[5]);
-    my $cur=$base;
-    for my $l ("loomy","policies") {
-        my $n="$cur/$l"; @s=lstat($n);
-        if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($n,0700); umask $o; return unless $m; @s=lstat($n) }
-        return unless @s && -d _ && !-l _ && $s[4]==$<;
-        if ($s[2]&022) { chmod(0700,$n) or return; @s=lstat($n); return unless @s && !($s[2]&022) }
-        $cur=$n;
-    }
-    return $cur;
+    my $create=shift; return Loomy::PrivateGroup::store_dir(_base(),["loomy","policies"],$create);
 }
 sub _name {
     my $root=shift; return unless defined $root && !ref $root && length $root; my $r=Cwd::abs_path($root); return unless defined $r;
@@ -68,9 +56,7 @@ sub record {
 # The entry text of $root, or undef.
 sub _entry {
     my ($root,$d)=@_; my $n=_name($root); return unless defined $n; $d//=_dir(0); return unless defined $d;
-    sysopen(my $h,"$d/$n",Fcntl::O_RDONLY()|Fcntl::O_NOFOLLOW()|Fcntl::O_NONBLOCK()) or return;
-    my @s=stat($h); return unless @s && -f $h && $s[4]==$< && $s[3]==1 && !($s[2]&022) && $s[7]<=160;
-    sysread($h,my $raw,161); close $h; return $raw;
+    return Loomy::PrivateGroup::read_file("$d/$n",160);
 }
 # True when the entry of $root names exactly this file (device, inode) and content.
 sub trusted {

@@ -317,7 +317,8 @@ if ($with_git) {
 }
 if ($host) {
     my $r=row('host-repair-reports-cache','host','host-local-unverified','unknown');
-    my $config=$ENV{XDG_CONFIG_HOME}//(($ENV{HOME}//'').'/.config');
+    my $config=$ENV{XDG_CONFIG_HOME};   # the one XDG rule (private-group.pl xdg_base): absolute value, else absolute HOME/.config, else none
+    $config=((defined $ENV{HOME} && $ENV{HOME} =~ m{\A/}) ? "$ENV{HOME}/.config" : '/dev/null/loomy-xdg-unavailable') unless defined $config && $config =~ m{\A/};
     for my $suffix ('loomy/logs','loomy/reports','loomy/cache','loomy/claude-limits','loomy/codex-limits','loomy/projects') {
         my $d=absolute_directory($config); unless ($d) {partial($r,1); next}
         my @base=stat($d); unless ($base[4]==$< && ($base[2]&0500)==0500) {partial($r,1); next}

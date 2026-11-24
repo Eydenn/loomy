@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# One rule for the per-user Loomy folders (config, cache, state). To be sourced. Bash 3.2 compatible.
+# The twin of Loomy::PrivateGroup::xdg_base (scripts/lib/private-group.pl).
+#   loomy_xdg_base <config|cache|state>   the absolute base folder, or status 1 when none exists
+#   loomy_xdg_path <kind> <relative>      "<base>/<relative>"; when no base exists a path under /dev/null, which can
+#                                         be neither read nor created, so nothing is ever read or written relative
+#                                         to the working directory (a cloned project must not feed ./loomy/config)
+# An $XDG_*_HOME value counts only when it is an absolute path; otherwise $HOME/<default> when HOME is absolute;
+# otherwise there is no base (nothing is persisted, loomy doctor names the cause). Trailing slashes are dropped.
+loomy_xdg_base() {
+  local var def v
+  case "${1:-}" in
+    config) var=XDG_CONFIG_HOME def=.config ;;
+    cache) var=XDG_CACHE_HOME def=.cache ;;
+    state) var=XDG_STATE_HOME def=.local/state ;;
+    *) return 1 ;;
+  esac
+  v="${!var:-}"
+  if [[ "$v" != /* ]]; then
+    [[ "${HOME:-}" == /* ]] || return 1
+    v="$HOME/$def"
+  fi
+  while [[ "$v" == */ ]]; do v="${v%/}"; done
+  [[ -n "$v" ]] || return 1
+  printf '%s\n' "$v"
+}
+loomy_xdg_path() {
+  local b
+  if b="$(loomy_xdg_base "$1")"; then printf '%s\n' "$b/$2"; else printf '%s\n' "/dev/null/loomy-xdg-unavailable/$2"; fi
+}

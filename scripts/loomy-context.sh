@@ -79,10 +79,10 @@ if [[ "$fp_hook" == "prompt" ]]; then
   # (cheap look at the saved limits, 50 % as a loose floor: the real threshold is checked by lf_prompt_notice).
   p_try=0
   if [[ -f "$P_ROOT/.loomy/failover" ]]; then p_try=1
-  elif [[ -r "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/claude-limits" ]]; then
+  elif [[ -r "$(loomy_xdg_path config "loomy/claude-limits")" ]]; then
     while IFS= read -r fp_line; do
       case "$fp_line" in *_pct=*) fp_v="${fp_line#*=}"; if [[ "$fp_v" =~ ^[0-9]+$ ]] && (( fp_v >= 50 )); then p_try=1; fi ;; esac
-    done <"${XDG_CONFIG_HOME:-$HOME/.config}/loomy/claude-limits"
+    done <"$(loomy_xdg_path config "loomy/claude-limits")"
   fi
   (( p_unfinished || p_orch || p_try )) || exit 0
   # shellcheck source=lib/i18n.sh

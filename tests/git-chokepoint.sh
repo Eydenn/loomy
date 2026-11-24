@@ -180,7 +180,7 @@ if [[ "$(mode_of "$L")" == 600 ]]; then ok 'a lock file created under umask 000 
 # Group-writable base: refused under a shared group, accepted under a user-private group (stubbed group lookup).
 GW="$WORK/gwbase"; mkdir -p "$GW"; chgrp "$(id -g)" "$GW" 2>/dev/null; chmod 775 "$GW"
 K64="$(printf 'a%.0s' $(seq 64))"
-cpl_stub() { local members="$1"; shift; perl -e 'my $l=shift; my $m=shift; require "$l/private-group.pl"; no warnings "redefine"; *Loomy::PrivateGroup::_members=sub{[split /,/,$m]}; *Loomy::PrivateGroup::_primary_uids=sub{[$<]}; Loomy::PrivateGroup::_reset(); do "$l/companion.pl"; die $@ if $@' "$LIBD" "$members" "$@"; }
+cpl_stub() { local members="$1"; shift; perl -e 'my $l=shift; my $m=shift; require "$l/private-group.pl"; no warnings "redefine"; *Loomy::PrivateGroup::_members=sub{[split /,/,$m]}; *Loomy::PrivateGroup::_primary_uids=sub{[$<]}; *Loomy::PrivateGroup::_group_name=sub{$ENV{CPL_GNAME} // (getpwuid($<))[0]}; Loomy::PrivateGroup::_reset(); do "$l/companion.pl"; die $@ if $@' "$LIBD" "$members" "$@"; }
 cpl_stub "someone-else" vadd "$GW/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
 if (( rc != 0 )) && [[ ! -e "$GW/loomy/companion-verdicts" ]]; then ok 'group-writable base under a shared group: verdict cache write refused'; else ko 'shared-group base accepted for the verdict cache'; fi
 cpl_stub "someone-else" write "$GW/loomy/companions" "$G/.loomy/ai.git" "$K64" - >/dev/null 2>&1; rc=$?
@@ -193,6 +193,56 @@ cpl_stub "" unsafe "$GW" >/dev/null 2>&1; rc=$?
 if (( rc != 0 )); then ok 'group-writable base under a user-private group: not reported unsafe'; else ko 'private-group base reported unsafe'; fi
 chmod 777 "$GW"; cpl_stub "" vadd "$GW/loomy/other" "$K64" >/dev/null 2>&1; rc=$?
 if (( rc != 0 )); then ok 'world-writable base: always refused'; else ko 'world-writable base accepted'; fi
+
+# D5-2: the whole store, not only the base: <base>/loomy, record files, the lock, the doctor display, and non-record readers.
+GB="$WORK/gbase2"; mkdir -p "$GB"; chmod 700 "$GB"
+ln -s "$WORK/gbase2-elsewhere" "$GB/loomy"; mkdir -p "$WORK/gbase2-elsewhere"
+cpl_stub "" vadd "$GB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )) && [[ ! -e "$WORK/gbase2-elsewhere/companion-verdicts" ]]; then ok 'a symlinked <base>/loomy level is refused: nothing written through it'; else ko 'symlinked loomy level accepted'; fi
+cpl_stub "" unsafe "$GB" >"$OUT" 2>&1; if [[ "$(cat "$OUT")" == "$GB/loomy" ]]; then ok 'the unsafe <base>/loomy level is named (doctor)'; else ko 'unsafe loomy level not named'; fi
+rm "$GB/loomy"; mkdir -m 777 "$GB/loomy"; chmod 777 "$GB/loomy"
+cpl_stub "" vadd "$GB/loomy/companion-verdicts" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc == 0 )) && [[ "$(mode_of "$GB/loomy")" == 700 ]]; then ok 'a group/world-writable <base>/loomy level of ours is tightened to 0700'; else mode_of "$GB/loomy" >"$OUT"; ko 'writable loomy level not tightened'; fi
+# Record files: a symlink or a hard link is never read; a regular file is.
+VF="$GB/loomy/companion-verdicts"
+cpl_stub "" vhas "$VF" "$K64" >/dev/null 2>&1 && ok 'verdict cache: a regular private file is read' || ko 'verdict cache not read'
+ln "$VF" "$GB/hardlink-keep"; cpl_stub "" vhas "$VF" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'verdict cache: a hard-linked file is ignored'; else ko 'hard-linked verdict cache read'; fi
+rm "$GB/hardlink-keep"; mv "$VF" "$GB/real-verdicts"; ln -s "$GB/real-verdicts" "$VF"; cpl_stub "" vhas "$VF" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'verdict cache: a symlinked file is ignored'; else ko 'symlinked verdict cache read'; fi
+rm -f "$VF"; chmod 666 "$GB/real-verdicts"; mv "$GB/real-verdicts" "$VF"; cpl_stub "" vhas "$VF" "$K64" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'verdict cache: a group/world-writable file is ignored'; else ko 'writable verdict cache read'; fi
+rm -f "$VF"
+# A FIFO in place of the lock fails fast with a clear message instead of hanging.
+rm -f "$VF.lock"; mkfifo "$VF.lock"; start=$SECONDS
+perl -e 'alarm 20; exec @ARGV' perl -e 'my $l=shift; my $k=shift; require "$l/private-group.pl"; no warnings "redefine"; *Loomy::PrivateGroup::_primary_uids=sub{[$<]}; *Loomy::PrivateGroup::_group_name=sub{(getpwuid($<))[0]}; *Loomy::PrivateGroup::_members=sub{[]}; @ARGV=("vadd",shift,$k); do "$l/companion.pl"; die $@ if $@' "$LIBD" "$K64" "$VF" >"$OUT" 2>&1; rc=$?
+if (( rc != 0 && SECONDS - start < 10 )) && grep -q 'companion lock' "$OUT"; then ok 'a FIFO in place of the lock: refused fast with a clear message'; else ko 'FIFO lock hangs or is silent'; fi
+rm -f "$VF.lock"
+# A hard-linked lock is refused too.
+: >"$GB/lockorig"; ln "$GB/lockorig" "$VF.lock"; cpl_stub "" vadd "$VF" "$K64" >"$OUT" 2>&1; rc=$?
+if (( rc != 0 )) && grep -q 'companion lock refused' "$OUT"; then ok 'a hard-linked lock file is refused'; else ko 'hard-linked lock accepted'; fi
+rm -f "$VF.lock" "$GB/lockorig"
+# User-level bases also require the group to be named like the user.
+chmod 775 "$GB"; chgrp "$(id -g)" "$GB" 2>/dev/null
+CPL_GNAME=somebody-else cpl_stub "" unsafe "$GB" >/dev/null 2>&1; rc=$?
+if (( rc == 0 )); then ok 'group-writable base: a private-looking group not named like the user is refused'; else ko 'group name not required'; fi
+cpl_stub "" unsafe "$GB" >/dev/null 2>&1; rc=$?
+if (( rc != 0 )); then ok 'group-writable base: a private group named like the user is accepted'; else ko 'named private group refused'; fi
+# Doctor: an unsafe base path is displayed escaped (ESC and a newline cannot forge a row).
+EVIL="$WORK/evil"$'\n'"  ✓ forged row"$'\033'"[31mred"; mkdir -p "$EVIL"; chmod 777 "$EVIL"
+( cd "$G" && env XDG_CONFIG_HOME="$EVIL" bash "$REPO/scripts/loomy-doctor.sh" --root "$G" ) >"$OUT" 2>&1 </dev/null
+if grep -qF '\x0a  ✓ forged row\x1b[31mred' "$OUT" && ! grep -q "$(printf '\033')\[31mred" "$OUT" && ! grep -q '^[│ ]*  ✓ forged row' "$OUT"; then ok 'doctor shows an unsafe base escaped: ESC and newline cannot forge a row'; else ko 'doctor path not escaped'; fi
+chmod 700 "$EVIL"
+# Non-record readers: a relative XDG_CONFIG_HOME never reads ./loomy/config from the working directory.
+PL="$WORK/planted"; mkdir -p "$PL/loomy"; printf 'lang=fr\nadvisor=planted\n' >"$PL/loomy/config"
+lang_in() { ( cd "$1" && env -u LOOMY_LANG -u LOOMY_UI_LANG -u LC_ALL -u LC_MESSAGES LANG=C XDG_CONFIG_HOME=. HOME="$2" bash -c 'source "$1/scripts/lib/ui.sh"; source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; printf "%s|%s|%s\n" "$(loomy_config_file)" "$(t "Private history not verified · run loomy privacy adopt")" "$(ai_models_state_file)"' _ "$REPO" 2>&1 ); }
+PL2="$WORK/planted2"; mkdir -p "$PL2/loomy"; printf 'lang=en\n' >"$PL2/loomy/config"; printf 'lang=fr\n' >"$PL/loomy/config"
+a1="$(lang_in "$PL" /nonexistent-home)"; a2="$(lang_in "$PL2" /nonexistent-home)"
+printf '%s\n%s\n' "$a1" "$a2" >"$OUT"
+if [[ "$a1" == "$a2" && "$a1" == "/nonexistent-home/.config/loomy/config|"*"|/nonexistent-home/.config/loomy/models.state" ]]; then ok 'relative XDG_CONFIG_HOME: ./loomy/config is not read (planted lang=fr / lang=en change nothing; absolute HOME default)'; else ko 'relative XDG_CONFIG_HOME reached the working directory'; fi
+a3="$(lang_in "$PL" rel)"
+printf '%s\n' "$a3" >"$OUT"
+if [[ "$a3" == "/dev/null/loomy-xdg-unavailable/loomy/config|"*"|/dev/null/loomy-xdg-unavailable/loomy/models.state" ]]; then ok 'no absolute base: readers get an unusable path, never a relative one'; else ko 'unusable base resolved relative'; fi
 
 # Adopting a clean companion created by an older Loomy (no record) works, and hooks put there afterwards never run.
 rm -f "$WORK/config/loomy/companions"
@@ -292,7 +342,7 @@ rm -f "$G/.loomy/ai.git/loomy-provenance"
 if ! ready_rc; then ok 'missing nonce file: refused'; else ko 'missing nonce trusted'; fi
 pty_adopt y "$G" >/dev/null 2>&1
 # record file: tricky paths, permissions, exact compare
-CPL="$REPO/scripts/lib/companion.pl"; RF="$WORK/recs/config/companions"
+CPL="$REPO/scripts/lib/companion.pl"; RF="$WORK/recs/loomy/companions"
 mkdir -p "$WORK/recs/a" "$WORK/recs/a2" "$WORK/recs/tab"$'\t'"x" "$WORK/recs/nl"$'\n'"x"
 perl "$CPL" write "$RF" "$WORK/recs/a" abc >/dev/null 2>&1; r1=$?
 perl "$CPL" write "$RF" "$WORK/recs/tab"$'\t'"x" abc >/dev/null 2>&1; r2=$?

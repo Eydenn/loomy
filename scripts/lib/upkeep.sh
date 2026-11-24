@@ -8,6 +8,8 @@
 
 # _up_remote_loomy: latest published Loomy version (cache ~/.config/loomy/loomy.remote, refreshed in the background daily).
 # loomy_latest_tag: tag of the latest published release (public GitHub API, or gh), empty when unreachable.
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 loomy_latest_tag() {
   local repo="${LOOMY_REPO:-Eydenn/loomy}" v=""
   v="$(curl -fsSL -m 8 "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
@@ -17,7 +19,7 @@ loomy_latest_tag() {
 
 _up_remote_loomy() {
   local cache today checked remote repo="${LOOMY_REPO:-Eydenn/loomy}"
-  cache="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/loomy.remote"; today="$(date +%Y-%m-%d)"
+  cache="$(loomy_xdg_path config "loomy/loomy.remote")"; today="$(date +%Y-%m-%d)"
   checked="$(sed -n 's/^checked=//p' "$cache" 2>/dev/null | head -1)"; remote="$(sed -n 's/^remote=//p' "$cache" 2>/dev/null | head -1)"
   if [[ "$checked" != "$today" ]]; then
     mkdir -p "$(dirname "$cache")" 2>/dev/null || true
@@ -55,7 +57,7 @@ loomy_upkeep() {
   ui_is_interactive || return 0
   # Announced models (upcoming.* catalog lines): probed in the background once a day; one line when one has just become available.
   ai_upcoming_probe_daily
-  local newf="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/upcoming.new" m
+  local newf m; newf="$(loomy_xdg_path config "loomy/upcoming.new")"
   if [[ -s "$newf" ]]; then
     while IFS= read -r m; do [[ -n "$m" ]] && ui_ok "$(t "%s now answers on your account" "$m")" "$(t "it heads its chain; the previous model stays as fallback")"; done <"$newf"
     rm -f "$newf"

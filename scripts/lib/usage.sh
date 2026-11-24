@@ -9,13 +9,15 @@
 #   Codex   the "rate_limits" events Codex writes into its own session logs (${CODEX_HOME:-~/.codex}/sessions)
 #   Claude  the documented "rate_limits" field Claude Code gives the status line command; Loomy's status line
 #           (scripts/loomy-statusline.sh) saves it to ${XDG_CONFIG_HOME:-~/.config}/loomy/claude-limits
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 if ! declare -F t >/dev/null 2>&1; then source "$(dirname "${BASH_SOURCE[0]}")/i18n.sh"; fi
 if ! declare -F loomy_plan >/dev/null 2>&1; then source "$(dirname "${BASH_SOURCE[0]}")/config.sh"; fi
 
 # loomy_on_plan <claude|codex>: true when that tool is used through a subscription.
 loomy_on_plan() { [[ "$(loomy_plan "$1")" != "api" ]]; }
 
-ai_claude_limits_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/claude-limits"; }
+ai_claude_limits_file() { loomy_xdg_path config "loomy/claude-limits"; }
 
 # ai_quota <claude|codex>: one line per quota window still running: "<window_minutes> <used_percent> <resets_at epoch>",
 # then possibly "reached <reason>" when the tool reports the limit as reached. Nothing when no reading exists yet.
@@ -36,7 +38,7 @@ ai_quota() {
       local dir="${CODEX_HOME:-$HOME/.codex}/sessions" f mt cache line
       [[ -d "$dir" ]] || return 0
       # Discovery has its own 15-second cache, including a negative result.
-      cache="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/codex-limits"
+      cache="$(loomy_xdg_path config "loomy/codex-limits")"
       if [[ "${AI_QUOTA_READ_ONLY:-0}" != 1 ]]; then mkdir -p "${cache%/*}" 2>/dev/null || true; fi
       f="$(perl "${BASH_SOURCE[0]%/*}/quota-source.pl" "$dir" "$cache.source" "$now" "${AI_QUOTA_READ_ONLY:-0}" 2>/dev/null)"
       [[ -n "$f" ]] || return 0
@@ -163,7 +165,7 @@ ai_quota_state() {
 }
 
 # Provider refusals outlive a bridge process; an absent reset means a five-minute estimated recheck.
-ai_provider_state_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/$1-availability"; }
+ai_provider_state_file() { loomy_xdg_path config "loomy/$1-availability"; }
 ai_provider_reset() {
   local now reset f
   now="$(date +%s)"; f="$(ai_provider_state_file "$1")"

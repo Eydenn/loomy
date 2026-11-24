@@ -11,7 +11,7 @@ source "$SCRIPT_DIR/lib/models.sh"
 
 [[ "${LOOMY_CATALOG_CHECK:-1}" == "0" ]] && exit 0
 REPO="${LOOMY_FEEDBACK_REPO:-Eydenn/loomy}"
-CACHE="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/catalog.remote"
+CACHE="$(loomy_xdg_path config "loomy/catalog.remote")"
 today="$(date +%Y-%m-%d)"
 checked="$(sed -n 's/^checked=//p' "$CACHE" 2>/dev/null | head -1)"
 remote="$(sed -n 's/^remote=//p' "$CACHE" 2>/dev/null | head -1)"

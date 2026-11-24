@@ -72,7 +72,7 @@ if [[ -n "$SUB" ]]; then
     --check-fixed)
       # At launch (once a day, in the background): the user's feedback fixed in the installed version, not yet announced.
       command -v gh >/dev/null 2>&1 || exit 0
-      cfg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy"; seen="$(cat "$cfg/feedback-seen" 2>/dev/null || true)"; out=""
+      cfg="$(loomy_xdg_path config "loomy")"; seen="$(cat "$cfg/feedback-seen" 2>/dev/null || true)"; out=""
       rows="$(gh issue list -R "$REPO" --author @me --state all --search "Feedback in:title label:fixed-in" --limit 30 --json number,title,state,labels --jq "$FB_JQ" 2>/dev/null || true)"
       while IFS='|' read -r n _ labels title; do
         [[ -n "$n" ]] || continue

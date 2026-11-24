@@ -74,7 +74,7 @@ span() { local a b; a="$(ai_ts_epoch "$1")"; b="$(ai_ts_epoch "$2")"; [[ -n "$a"
 # ---------------------------------------------------------------- projects
 PROJECTS=()
 if (( ALL )); then
-  reg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/projects"
+  reg="$(loomy_xdg_path config "loomy/projects")"
   while IFS= read -r p; do [[ -n "$p" && -f "$p/.loomy/brief.md" ]] && PROJECTS+=("$p"); done < <(sort -u "$reg" 2>/dev/null)
   (( ${#PROJECTS[@]} )) || { t "No project recorded yet: they are recorded when you use loomy in them." >&2; echo >&2; exit 1; }
 else
@@ -129,7 +129,7 @@ fi
 # A Markdown report, to keep in the repository (docs/reports/ by default) or share as is.
 if (( MD )); then
   if [[ -n "$MD_DIR" ]]; then out_dir="$MD_DIR"
-  elif (( ALL )); then out_dir="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/reports"
+  elif (( ALL )); then out_dir="$(loomy_xdg_path config "loomy/reports")"
   else out_dir="$ROOT/docs/reports"; fi
   [[ "$out_dir" == /* ]] || out_dir="${ROOT:-$PWD}/$out_dir"
   mkdir -p "$out_dir" || { t "Error: cannot create %s" "$out_dir" >&2; echo >&2; exit 1; }

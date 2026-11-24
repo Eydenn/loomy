@@ -8,7 +8,9 @@ set -uo pipefail
 # round <number>: nearest whole number, in plain bash (printf would depend on the user's locale: 12.5 is invalid in French).
 round() { local w="${1%%.*}" f="${1#*.}"; [[ "$1" == *.* ]] || f=0; w="${w:-0}"; [[ "$w" =~ ^[0-9]+$ ]] || { echo 0; return; }; [[ "${f:0:1}" =~ ^[5-9]$ ]] && w=$(( 10#$w + 1 )); echo "$(( 10#$w ))"; }
 
-CFG="${XDG_CONFIG_HOME:-$HOME/.config}/loomy"
+# shellcheck source=lib/xdg.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/xdg.sh" 2>/dev/null || true
+CFG="$(loomy_xdg_path config "loomy")"
 INPUT="$(cat 2>/dev/null || true)"
 flat="$(printf '%s' "$INPUT" | tr -d '\n\r')"
 

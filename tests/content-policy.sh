@@ -720,15 +720,16 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
 }
 {   # LR8-5: group-writable folders are accepted only for a private group (stubbed lookups), never world-writable ones.
     require "$repo/scripts/lib/private-group.pl"; require "$repo/scripts/lib/journal-gate.pl";
-    my $gid=(getpwuid($<))[3]; my $me=(getpwuid($<))[0];
-    my $stub=sub {my ($members,$primary)=@_; no warnings 'redefine'; *Loomy::PrivateGroup::_members=sub {$members}; *Loomy::PrivateGroup::_primary_uids=sub {$primary}; Loomy::PrivateGroup::_reset()};
-    my $real_m=\&Loomy::PrivateGroup::_members; my $real_p=\&Loomy::PrivateGroup::_primary_uids;
+    my $gid=(getpwuid($<))[3]; my $me=(getpwuid($<))[0]; my $gname=$me;
+    my $stub=sub {my ($members,$primary)=@_; no warnings 'redefine'; *Loomy::PrivateGroup::_members=sub {$members}; *Loomy::PrivateGroup::_primary_uids=sub {$primary}; *Loomy::PrivateGroup::_group_name=sub {$gname}; Loomy::PrivateGroup::_reset()};
+    my $real_n=\&Loomy::PrivateGroup::_group_name; my $real_m=\&Loomy::PrivateGroup::_members; my $real_p=\&Loomy::PrivateGroup::_primary_uids;
     $stub->([],[$<]); ok(Loomy::PrivateGroup::mode_ok(0775,$gid),'LR8-5 group writable, private group: accepted'); ok(Loomy::PrivateGroup::mode_ok(0755,$gid),'LR8-5 not group writable: accepted');
     ok(!Loomy::PrivateGroup::mode_ok(0777,$gid) && !Loomy::PrivateGroup::mode_ok(0757,$gid),'LR8-5 world writable: always refused');
     $stub->([$me],[$<]); ok(Loomy::PrivateGroup::mode_ok(0775,$gid),'LR8-5 the user as the only member is fine');
     $stub->(['someone-else'],[$<]); ok(!Loomy::PrivateGroup::mode_ok(0775,$gid),'LR8-5 another listed member: refused');
     $stub->([],[$<,$<+1]); ok(!Loomy::PrivateGroup::mode_ok(0775,$gid),'LR8-5 another user with it as primary group: refused');
     $stub->([],[$<]); ok(!Loomy::PrivateGroup::mode_ok(0775,$gid+1),'LR8-5 not the primary group of the user: refused');
+    { $gname='other-name'; $stub->([],[$<]); ok(!Loomy::PrivateGroup::mode_ok(0775,$gid),'D5-2 a user-level group not named like the user is refused'); $gname=$me; $stub->([],[$<]); ok(Loomy::PrivateGroup::mode_ok(0775,$gid),'D5-2 and accepted when it is'); }
     # The three bases follow the rule.
     my $d="$work/pg-base"; make_path($d,{mode=>0700}); chmod 0775,$d; chown -1,$gid,$d; my $root=project('pg-root');
     local $ENV{XDG_RUNTIME_DIR}='/nonexistent'; local $ENV{TMPDIR}='/nonexistent';
@@ -757,7 +758,7 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
       $stub->([],[$<,$<+1]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: a group shared through another passwd entry is now refused');
       $stub->([],[$<]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,0),'D5 in-project: group write stays refused outside .loomy and memory');
     }
-    no warnings 'redefine'; *Loomy::PrivateGroup::_members=$real_m; *Loomy::PrivateGroup::_primary_uids=$real_p; Loomy::PrivateGroup::_reset();
+    no warnings 'redefine'; *Loomy::PrivateGroup::_members=$real_m; *Loomy::PrivateGroup::_primary_uids=$real_p; *Loomy::PrivateGroup::_group_name=$real_n; Loomy::PrivateGroup::_reset();
 }
 done_testing();
 PERL

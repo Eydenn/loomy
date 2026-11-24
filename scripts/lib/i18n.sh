@@ -10,8 +10,10 @@
 # from the dictionary (scripts/lib/i18n/fr.tsv, compiled into fr.sh by tools/i18n-build.sh). A sentence not yet
 # translated is shown in English rather than breaking the display.
 
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 _i18n_detect() {
-  local l="${LOOMY_LANG:-}" cfg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config"
+  local l="${LOOMY_LANG:-}" cfg; cfg="$(loomy_xdg_path config "loomy/config")"
   [[ -z "$l" && -f "$cfg" ]] && l="$(sed -n 's/^lang=//p' "$cfg" 2>/dev/null | tail -1)"
   [[ "$l" == "auto" ]] && l=""
   if [[ -z "$l" ]]; then

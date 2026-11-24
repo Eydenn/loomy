@@ -7,8 +7,10 @@
 package Loomy::PrivateGroup;
 use strict;
 use warnings;
+use Fcntl ();
 my (%answer,$scanned,%primary);
-# Test seams: the group member list and the passwd scan.
+# Test seams: the group name, the group member list and the passwd scan.
+sub _group_name { my @g=getgrgid($_[0]); return @g ? $g[0] : undef }
 sub _members { my @g=getgrgid($_[0]); return unless @g; return [grep {length} split ' ',$g[3]//''] }
 sub _primary_uids {
     unless ($scanned) { setpwent(); while (my @p=getpwent()) { push @{$primary{$p[3]}},$p[2] } endpwent(); $scanned=1 }
@@ -20,8 +22,10 @@ sub private_group {
     my ($gid,$info)=@_; return 0 unless defined $gid; return $answer{$gid} if !$info && exists $answer{$gid};
     my @me=getpwuid($<); my $r=0;
     if (@me && $gid==$me[3]) {
-        my $m; if ($info) { my @g=$info->($gid); $m=[grep {length} split ' ',$g[1]//''] if @g } else { $m=_members($gid) }
-        $r=1 if $m && !grep({$_ ne $me[0]} @$m) && !grep({$_ != $<} @{_primary_uids($gid)});
+        # The group is also named like the user (user-private groups): getpwent can miss network accounts (sssd, LDAP),
+        # so the passwd scan alone is not proof that nobody else shares the group.
+        my ($m,$name); if ($info) { my @g=$info->($gid); if (@g) { $name=$g[0]; $m=[grep {length} split ' ',$g[1]//''] } } else { $name=_group_name($gid); $m=_members($gid) }
+        $r=1 if defined $name && $name eq $me[0] && $m && !grep({$_ ne $me[0]} @$m) && !grep({$_ != $<} @{_primary_uids($gid)});
     }
     return $info ? $r : ($answer{$gid}=$r);
 }
@@ -38,6 +42,31 @@ sub xdg_base {
     $b=(defined $h && $h =~ m{\A/}) ? "$h/$default" : undef unless defined $b && $b =~ m{\A/};
     return unless defined $b; $b =~ s{/+\z}{};
     return length($b) ? $b : undef;
+}
+# The levels of a user-level record store below $base, a real folder of ours (a symlink to one is fine, for dotfile managers) that
+# passes mode_ok. Each level of @$levels is a real directory of ours (never a symlink), created 0700 when $create, and tightened
+# to 0700 when it is group or world writable (refused when that fails). Returns the innermost path or undef.
+sub store_dir {
+    my ($base,$levels,$create)=@_; return unless defined $base && length $base;
+    my @s=lstat($base);
+    if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($base,0700); umask $o; return unless $m; @s=lstat($base) }
+    @s=stat($base) if -l _; return unless @s && -d _ && $s[4]==$< && mode_ok($s[2],$s[5]);
+    my $cur=$base;
+    for my $l (@$levels) {
+        my $n="$cur/$l"; @s=lstat($n);
+        if (!@s) { return unless $create; my $o=umask 0077; my $m=mkdir($n,0700); umask $o; return unless $m; @s=lstat($n) }
+        return unless @s && -d _ && !-l _ && $s[4]==$<;
+        if ($s[2]&022) { chmod(0700,$n) or return; @s=lstat($n); return unless @s && !($s[2]&022) }
+        $cur=$n;
+    }
+    return $cur;
+}
+# The content of a record file of ours, opened without following a link or blocking on a FIFO: a regular file of ours with one
+# link, not group or world writable, at most $cap bytes. Undef otherwise (also when it does not exist).
+sub read_file {
+    my ($path,$cap)=@_; sysopen(my $h,$path,Fcntl::O_RDONLY()|Fcntl::O_NOFOLLOW()|Fcntl::O_NONBLOCK()) or return;
+    my @s=stat($h); return unless @s && -f $h && $s[4]==$< && $s[3]==1 && !($s[2]&022) && $s[7]<=$cap;
+    my $n=sysread($h,my $raw,$cap+1); close $h; return unless defined $n && $n<=$cap; return $raw;
 }
 sub _reset { %answer=(); }   # tests
 1;

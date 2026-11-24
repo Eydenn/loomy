@@ -11,6 +11,8 @@
 # Numbers in C format (decimal point) whatever the system language: awk and printf read and write
 # costs with a point. The rest of the locale (UTF-8, messages) is kept.
 # Translated strings (t): the language layer is loaded if the script hasn't done it already.
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 if ! declare -F t >/dev/null 2>&1; then
   # shellcheck source=i18n.sh
   source "$(dirname "${BASH_SOURCE[0]}")/i18n.sh"
@@ -69,7 +71,7 @@ _ai_ascii_upper() {
 #   price.<model>=<input> <output> <cache-read>
 #   price_long.<model>=<prompt tokens> <input> <output> <cache-read>   (prices of a request whose prompt is longer)
 #   route.<claude|codex>.<role>=<TOP|MID|FAST> <effort>
-ai_catalog_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/catalog.conf"; }
+ai_catalog_file() { loomy_xdg_path config "loomy/catalog.conf"; }
 _ai_catalog_load() {
   local f="$1" line k v d up_new="" od_new=""
   [[ -f "$f" ]] || return 0
@@ -124,7 +126,7 @@ ai_chain_valid() {
 # Chain set on this machine (loomy models, or loomy config set chain.<family>.<tier> "new, fallback, fallback"):
 # reorders only validated catalog entries for that tier. Up to three model ids.
 _ai_local_chains() {
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config" line k v chain m current
+  local f line k v chain m current; f="$(loomy_xdg_path config "loomy/config")"
   [[ -f "$f" ]] || return 0
   while IFS= read -r line; do
     if [[ "$line" =~ ^chain\.(claude|codex)\.(top|mid|fast)=([A-Za-z0-9][A-Za-z0-9._,\ -]*)$ ]]; then
@@ -150,7 +152,7 @@ _ai_local_chains
 # Announced models are probed for availability; routing promotion requires catalog validation.
 
 # A refusal of a model is temporary; quota and transport failures never poison this cache.
-ai_models_state_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/models.state"; }
+ai_models_state_file() { loomy_xdg_path config "loomy/models.state"; }
 ai_model_error_class() {
   if grep -qiE 'workspace_member_credits_depleted|credits?[_ -]*(depleted|exhausted)|insufficient[_ -]*(credits|quota)|quota.*(exceeded|exhausted|reached)|usage[_ -]*limit|rate[_ -]*limit|plan.*(exhausted|limit)|hit your (session )?limit|5[- ]hour limit reached|weekly limit reached|credit balance is too low|out of.*credits|too many requests' <<<"$1"; then
     echo saturated
@@ -204,7 +206,7 @@ ai_model_next() { return 0; }
 # Model of each tier: AI_MODEL_* environment variable, otherwise the pinned model (loomy config set
 # model.<family>.<tier> <model>), otherwise the first available model of the chain.
 _ai_pin() {
-  local f="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config"
+  local f; f="$(loomy_xdg_path config "loomy/config")"
   [[ -f "$f" ]] || return 0
   sed -n "s/^model\\.$1\\.$2=\\([A-Za-z0-9][A-Za-z0-9._-]*\\)$/\\1/p" "$f" 2>/dev/null | head -1 || true
 }
@@ -562,7 +564,7 @@ ai_advisor_for() {
   local main="$1" profile="$2" a
   [[ "$main" == claude-* ]] || return 0
   [[ "${CLAUDE_CODE_DISABLE_ADVISOR_TOOL:-}" == "1" ]] && return 0
-  a="$(sed -n 's/^advisor=//p' "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config" 2>/dev/null | tail -1)"
+  a="$(sed -n 's/^advisor=//p' "$(loomy_xdg_path config "loomy/config")" 2>/dev/null | tail -1)"
   case "${a:-auto}" in
     off|no|none) return 0 ;;
     opus|sonnet|fable) ;;
@@ -600,7 +602,7 @@ _ai_brief_get() {
 # delegation_format), overridden by loomy config set delegation_format, or LOOMY_DELEGATION_FORMAT for one call.
 # Projects set up before this option keep "free".
 ai_delegation_format() {
-  local v="${LOOMY_DELEGATION_FORMAT:-}" cfg="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config"
+  local v="${LOOMY_DELEGATION_FORMAT:-}" cfg; cfg="$(loomy_xdg_path config "loomy/config")"
   [[ -z "$v" && -f "$cfg" ]] && v="$(sed -n 's/^delegation_format=//p' "$cfg" 2>/dev/null | tail -1)"
   [[ "$v" == "auto" ]] && v=""
   [[ -z "$v" ]] && v="$(_ai_brief_get "${1:-.}/.loomy/brief.md" delegation_format)"
@@ -880,7 +882,7 @@ ai_upcoming_probe_daily() {
   local f today e fam m
   [[ -n "$AI_UPCOMING" ]] || return 0
   declare -F ai_provider_saturated >/dev/null || source "${BASH_SOURCE[0]%/*}/usage.sh"
-  f="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/upcoming.checked"; today="$(date +%Y-%m-%d)"
+  f="$(loomy_xdg_path config "loomy/upcoming.checked")"; today="$(date +%Y-%m-%d)"
   [[ "$(cat "$f" 2>/dev/null)" == "$today" ]] && return 0
   mkdir -p "$(dirname "$f")" 2>/dev/null && echo "$today" >"$f" 2>/dev/null || return 0
   (

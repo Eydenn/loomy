@@ -10,12 +10,14 @@
 #   plan_codex_price   same for the ChatGPT/Codex plan
 
 # Translated strings (t): the language layer is loaded if the script hasn't done it already.
+# shellcheck source=xdg.sh
+declare -F loomy_xdg_path >/dev/null 2>&1 || source "$(dirname "${BASH_SOURCE[0]}")/xdg.sh"
 if ! declare -F t >/dev/null 2>&1; then
   # shellcheck source=i18n.sh
   source "$(dirname "${BASH_SOURCE[0]}")/i18n.sh"
 fi
 
-loomy_config_file() { echo "${XDG_CONFIG_HOME:-$HOME/.config}/loomy/config"; }
+loomy_config_file() { loomy_xdg_path config "loomy/config"; }
 
 # loomy_config_get <key> [default]
 loomy_config_get() {
@@ -86,7 +88,7 @@ loomy_plan_monthly() {
 
 # loomy_project_register <root>: remembers a Loomy project on this machine, for loomy report --all (one path per line).
 loomy_project_register() {
-  local f; f="${XDG_CONFIG_HOME:-$HOME/.config}/loomy/projects"
+  local f; f="$(loomy_xdg_path config "loomy/projects")"
   [[ -n "${1:-}" && -d "$1/.loomy" ]] || return 0
   mkdir -p "$(dirname "$f")" 2>/dev/null || return 0
   grep -qxF "$1" "$f" 2>/dev/null || printf '%s\n' "$1" >>"$f" 2>/dev/null || true

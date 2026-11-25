@@ -2,7 +2,8 @@
 # Loomy project log, readable. Bash 3.2 compatible.
 #   loomy-log.sh [-n N]        the last N events (20 by default), in local time
 #   loomy-log.sh -f            then follows the log continuously
-#   loomy-log.sh --raw         raw JSON lines (.loomy/logs/events.jsonl)
+#   loomy-log.sh --raw         structural JSON lines, including legacy events
+#   loomy-log.sh --raw --legacy-excerpts   bounded excerpts with project or human consent
 #   loomy-log.sh --since YYYY-MM-DD   from that date (monthly archives included)
 #   loomy-log.sh --csv         costs as CSV (delegations and Claude Code work, without the task text)
 #   loomy-log.sh --root <dir>  works on another project folder
@@ -20,22 +21,26 @@ source "$SCRIPT_DIR/lib/phases.sh"
 # shellcheck source=lib/usage.sh
 source "$SCRIPT_DIR/lib/usage.sh"
 
-ROOT=""; N=20; FOLLOW=0; RAW=0; SINCE=""; CSV=0
+ROOT=""; N=20; FOLLOW=0; RAW=0; SINCE=""; CSV=0; LEGACY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --root) ROOT="${2:-}"; shift ;;
     -n) N="${2:-20}"; shift ;;
     -f|--follow) FOLLOW=1 ;;
     --raw) RAW=1 ;;
+    --legacy-excerpts) LEGACY=1 ;;
     --since) SINCE="${2:-}"; shift ;;
     --csv) CSV=1 ;;
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//; s/loomy-log.sh/loomy log/' | i18n_lines; exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//; s/loomy-log.sh/loomy log/' | i18n_lines; exit 0 ;;
     *) t "Unknown argument: %s" "$1" >&2; echo >&2; exit 2 ;;
   esac
   shift
 done
 [[ "$N" =~ ^[0-9]+$ ]] || { t "-n: a number" >&2; echo >&2; exit 2; }
 [[ -z "$SINCE" || "$SINCE" =~ ^[0-9]{4}-[0-9]{2}(-[0-9]{2})?$ ]] || { t "--since: a YYYY-MM-DD date" >&2; echo >&2; exit 2; }
+if (( LEGACY && (! RAW || CSV) )); then
+  t "--legacy-excerpts requires --raw without --csv." >&2; echo >&2; exit 2
+fi
 ROOT="$(cd "${ROOT:-$(ai_project_root)}" && pwd)"
 FILE="$(ai_journal_file "$ROOT")"
 [[ -f "$FILE" ]] || { t "No log in this project (%s)." "${FILE/#$HOME/~}" >&2; echo >&2; exit 1; }
@@ -47,21 +52,36 @@ events() {
 }
 
 if (( CSV )); then
-  echo "date_utc,type,role,agent,family,model,status,duration_s,messages,tokens_in,tokens_cached,tokens_out,cost_usd,cost_source"
-  N=1000000000 events | awk '
-    function field(k,   v) { if (match($0, "\"" k "\":\"[^\"]*\"")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", v); sub("\"$", "", v); gsub(/,/, " ", v); return v } return "" }
-    function num(k,   v) { if (match($0, "\"" k "\":[0-9.]+")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v } return "" }
-    index($0, "\"type\":\"delegation\",") || index($0, "\"type\":\"usage\"") || index($0, "\"type\":\"advisor\"") {
-      ty = field("type"); role = (ty == "usage" ? (field("scope") == "lead" ? "lead" : "subagent") : (ty == "advisor" ? "advisor" : field("role")))
-      printf "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", field("ts"), ty, role, field("agent"), field("family"), field("model"), (ty == "usage" ? "ok" : field("status")), num("duration_s"), num("messages"), num("tokens_in"), num("tokens_cached"), num("tokens_out"), num("cost_usd"), field("cost_source") }'
+  tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
+  tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+  tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+  export LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
+  export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_READ_FAILED
+  perl "$SCRIPT_DIR/lib/content-export.pl" check "$ROOT" structural
+  # Project before canonical accounting; unknown nested data never reaches its readers.
+  if [[ -n "$SINCE" ]]; then
+    perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical | awk -v s="\"ts\":\"$SINCE" 'substr($0, 2, length(s)) >= s'
+  else
+    perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical
+  fi | perl "$SCRIPT_DIR/lib/content-export.pl" csv "$ROOT"
   exit 0
 fi
 
 if (( RAW )); then
-  if (( FOLLOW )); then exec tail -n "$N" -f "$FILE"; fi
-  if [[ -n "$SINCE" ]]; then ai_journal_all "$ROOT" | awk -v s="\"ts\":\"$SINCE" 'substr($0, 2, length(s)) >= s'
-  else ai_journal_all "$ROOT" | tail -n "$N"; fi
-  exit 0
+  tv LOOMY_EXPORT_UNAVAILABLE "Read-only policy unavailable: missing or invalid project identity."
+  tv LOOMY_EXPORT_REFUSED "Export refused: legacy excerpts require an existing grant for this project or direct human confirmation."
+  tv LOOMY_EXPORT_READ_FAILED "Export failed: journal could not be read safely."
+  tv LOOMY_EXPORT_LEGACY_LIMITS "Legacy export: task (200), excerpt (60), why (200), nickname (40), relative cwd (256); no grant is saved."
+  tv LOOMY_EXPORT_CONFIRM "Allow bounded legacy excerpts for this export only? [y/N]"
+  export LOOMY_EXPORT_UNAVAILABLE LOOMY_EXPORT_REFUSED LOOMY_EXPORT_READ_FAILED LOOMY_EXPORT_LEGACY_LIMITS LOOMY_EXPORT_CONFIRM
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (group/world writable)"
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT "Fix: chmod g-w,o-w %s (it must belong to you and not be group or world writable)"
+  tv LOOMY_EXPORT_INPUT_TOO_LARGE "Display refused: input exceeds 1 MiB."
+  export LOOMY_CONTENT_UI_UNSAFE_DIRECTORY LOOMY_CONTENT_UI_UNSAFE_DIRECTORY_HINT LOOMY_EXPORT_INPUT_TOO_LARGE
+  mode=structural; (( ! LEGACY )) || mode="legacy-excerpts"
+  exec perl "$SCRIPT_DIR/lib/content-export.pl" raw "$ROOT" "$mode" "$N" "$SINCE" "$FOLLOW"
 fi
 
 # Local UTC offset in minutes (the log is in UTC; macOS awk has neither mktime nor strftime).

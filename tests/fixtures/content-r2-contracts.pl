@@ -142,7 +142,7 @@ for my $field ('identity','policy') {
         elsif ($attack eq 'hardlink') {link $target,$path or die}
         elsif ($attack eq 'fifo') {mkfifo($path,0600) or die}
         elsif ($attack eq 'directory') {mkdir $path,0700 or die}
-        else {put($path,bytes($target),0644)}
+        else {put($path,bytes($target),0666)}
         my $p=readonly("$field $attack snapshot",$root,sub {Loomy::ContentPolicy::policy_snapshot($root)});
         ok(!$p->{valid},"$field $attack fails closed");
         is($p->{journal_enabled},0,"$field $attack cannot collect");
@@ -150,6 +150,13 @@ for my $field ('identity','policy') {
         is($p->{private_results},'off',"$field $attack cannot authorize results");
         is($p->{journal_content},'structural',"$field $attack cannot authorize excerpts");
     }
+}
+{
+    my $root=project('group-writable-snapshot',1,{private_results=>'on'});
+    chmod 0775,"$root/.loomy","$root/.loomy/logs" or die;
+    chmod 0664,"$root/.loomy/project-id","$root/.loomy/logs/content-policy.conf" or die;
+    my $p=readonly('group-writable snapshot',$root,sub {Loomy::ContentPolicy::policy_snapshot($root)});
+    ok($p->{valid} && $p->{private_results} eq 'on','0664 files and 0775 directories retain valid read-only grants');
 }
 for my $attack (qw(loomy-mode logs-mode logs-symlink loomy-symlink)) {
     my $root=project("directory-$attack",1,{private_results=>'on'});

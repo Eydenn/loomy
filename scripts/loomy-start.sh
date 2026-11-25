@@ -201,7 +201,7 @@ resolve_session() {
     if ! _lf_installed "$selected"; then t "%s not found" "$(tool_name "$selected")" >&2; echo >&2; exit 2; fi
   fi
   if [[ -n "$AI_SESSION_ONLY" ]]; then
-    LF_MASTER="$master"; LF_LEAD="$AI_SESSION_ONLY"; LF_KIND=none; LF_MANUAL=0; LF_REASON=""; LF_RESUME_AT=""; LF_NOTE=""
+    LF_MASTER="$master"; LF_LEAD="$AI_SESSION_ONLY"; LF_KIND=none; LF_MANUAL=0; LF_REASON=""; LF_DISPLAY_REASON=""; LF_RESUME_AT=""; LF_NOTE=""
   else lf_decide "$ROOT" "$master" --dry "$requested" >/dev/null; fi
   AI_LEAD="$LF_LEAD"
   if [[ -n "$LEAD" || "$LF_MANUAL" == 1 || -z "${AI_ROUTE_ENV:-}" ]]; then ai_env_for "$AI_MODE" "$LF_LEAD"; fi
@@ -283,7 +283,7 @@ case "$LF_KIND" in
   handover)
     ui_warn "$(t "%s quota at %s: this session runs on %s" "$(tool_name "$LF_MASTER")" "$(ai_quota_state "$LF_MASTER")" "$tool_label")" "$(t "back to %s once the quota resets · keep it: LOOMY_NO_SWITCH=1 loomy start" "$(tool_name "$LF_MASTER")")" ;;
   continue)
-    ui_warn "$(t "%s leads for now in place of %s (quota %s)" "$tool_label" "$(tool_name "$LF_MASTER")" "$LF_REASON")" "$(t "back to %s once the quota resets · keep it: LOOMY_NO_SWITCH=1 loomy start" "$(tool_name "$LF_MASTER")")" ;;
+    ui_warn "$(t "%s leads for now in place of %s (quota %s)" "$tool_label" "$(tool_name "$LF_MASTER")" "$LF_DISPLAY_REASON")" "$(t "back to %s once the quota resets · keep it: LOOMY_NO_SWITCH=1 loomy start" "$(tool_name "$LF_MASTER")")" ;;
   return)
     if [[ "$LF_MANUAL" == 1 ]]; then ui_ok "$(t "%s takes the lead back" "$tool_label")"
     else ui_ok "$(t "%s takes the lead back" "$tool_label")" "$(t "%s led while its quota was low" "$(tool_name "$LF_ACTING")")"; fi ;;

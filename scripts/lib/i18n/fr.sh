@@ -2649,5 +2649,22 @@ _t_fr() {
     'Cannot lock the records in %s (does this folder support file locking?): %s') _T='Impossible de verrouiller les enregistrements dans %s (ce dossier gère-t-il le verrouillage de fichiers ?) : %s' ;;
     'Cannot write the records in %s: check that it is a folder of yours, then run the command again') _T='Impossible d'\''écrire les enregistrements dans %s : vérifie que c'\''est un dossier à toi, puis relance la commande' ;;
     'unavailable (set HOME or XDG_CONFIG_HOME to an absolute path)') _T='indisponible (définis HOME ou XDG_CONFIG_HOME avec un chemin absolu)' ;;
+    'project setup') _T='configuration du projet' ;;
+    'project %s') _T='projet %s' ;;
+    'task #%s') _T='tâche #%s' ;;
+    'legacy installation') _T='installation historique' ;;
+    'unknown installation reason') _T='raison d'\''installation inconnue' ;;
+    '%s script(s) · network %s · deletes files %s · runs commands %s') _T='%s script(s) · réseau %s · supprime des fichiers %s · exécute des commandes %s' ;;
+    ' · credentials') _T=' · identifiants' ;;
+    'analysis unavailable') _T='analyse indisponible' ;;
+    'Skills not synchronized') _T='Skills non synchronisées' ;;
+    'Skills lock not written') _T='Verrou des skills non écrit' ;;
+    ' · credentials %s') _T=' · identifiants %s' ;;
+    'Invalid skills lock row. Correct or remove invalid rows in .loomy/skills.lock, then retry.') _T='Ligne invalide dans le verrou des skills. Corrigez ou supprimez les lignes invalides dans .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock exceeds 256 KiB. Reduce .loomy/skills.lock, then retry.') _T='Le verrou des skills dépasse 256 Kio. Réduisez .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock has a line longer than 4096 bytes. Shorten that line in .loomy/skills.lock, then retry.') _T='Une ligne du verrou des skills dépasse 4096 octets. Raccourcissez cette ligne dans .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock exceeds 1024 lines. Reduce .loomy/skills.lock, then retry.') _T='Le verrou des skills dépasse 1024 lignes. Réduisez .loomy/skills.lock, puis réessayez.' ;;
+    'Skills lock was replaced, but its directory could not be synchronized.') _T='Le verrou des skills a été remplacé, mais son répertoire n’a pas pu être synchronisé.' ;;
+    'unsafe directory: %s (world writable)') _T='répertoire non sûr : %s (accessible en écriture à tous)' ;;
   esac
 }

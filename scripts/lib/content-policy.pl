@@ -110,10 +110,11 @@ sub _context {
     my $cwd; sysopen $cwd,'.',O_RDONLY or die "content directory unavailable\n";
     chdir $c->{loomy} or die "content directory unavailable\n";
     my ($logs,$ds,$project_id); my $ok=eval {
-        $project_id=_project_id($root,$create);
+        $project_id=_project_id($root,$create,$c->{loomy});
         if (!lstat('logs') && $create) {
             my $mask=umask 0077; my $made=mkdir 'logs',0700; umask $mask;
             die "content directory unavailable\n" unless $made || -d 'logs';
+            $c->{loomy}->sync or die "content write failed\n" if $made;
         }
         ($logs,$ds)=_dir('logs',"$root/.loomy/logs") if lstat('logs');
         @$c{qw(logs ds)}=($logs,$ds); Loomy::RuntimePaths::assert_current($c); 1;
@@ -192,7 +193,7 @@ sub _derived_id {
     return $id;
 }
 sub _project_id {
-    my ($root,$create)=@_; my $name='project-id';
+    my ($root,$create,$parent)=@_; my $name='project-id';
     unless (lstat($name)) {
         my $id=_derived_id($root);
         # Readers derive the identity without storing it. A writer pins it only where it cannot show up as an
@@ -200,7 +201,8 @@ sub _project_id {
         return $id unless $create && _identity_ignorable($root);
         my $mask=umask 0077;
         if (sysopen my $h,$name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600) {
-            my $ok=eval {print {$h} "$id\n" or die; $h->flush && $h->sync or die; close $h or die; 1};
+            my $ok=eval {print {$h} "$id\n" or die; $h->flush && $h->sync or die;
+                close $h or die; $parent->sync or die; 1};
             umask $mask; die "content identity unavailable\n" unless $ok;
         } else {umask $mask; die "content identity unavailable\n" unless $!{EEXIST}}
     }
@@ -238,7 +240,7 @@ sub _assert_context {
 }
 sub _private_stat {
     my ($name)=@_; my @s=lstat($name); return \@s unless @s;
-    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
+    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0002);
     return \@s;
 }
 sub _read {
@@ -254,10 +256,11 @@ sub _read {
     return ($raw,$s);
 }
 sub _atomic {
-    my ($ctx,$name,$bytes,$before)=@_; _assert_context($ctx);
+    my ($ctx,$name,$bytes,$before,$stage)=@_; _assert_context($ctx);
     die "content file changed\n" unless _same_or_absent($before,_private_stat($name));
-    my $tmp=".$name.$$-".unpack('H*',_random(8));
+    my $tmp=$stage//".$name.$$-".unpack('H*',_random(8));
     sysopen my $h,$tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n";
+    my $owned=[stat($h)];
     my $ok=eval {
         print {$h} $bytes or die "content write failed\n";
         $h->flush && $h->sync or die "content write failed\n";
@@ -267,6 +270,7 @@ sub _atomic {
         die "content file changed\n" unless _same($written,_private_stat($tmp));
         die "content file changed\n" unless _same_or_absent($before,_private_stat($name));
         rename $tmp,$name or die "content write failed\n";
+        $ctx->{logs}->sync or die "content write failed\n";
         # The consent record after the rename, keyed on the final file (device:inode) and the sha256 of its content, which
         # includes the random record_nonce line: a byte-identical file landing on a reused inode cannot match. Before the
         # record exists, or if this fails, the policy is absent (consent asked again): fail closed.
@@ -274,7 +278,13 @@ sub _atomic {
             my @f=stat($name); die "content write failed\n" unless @f;
             Loomy::PolicyRecord::record($ctx->{root},Loomy::PolicyRecord::_id(@f),sha256_hex($bytes));
         }
-        1;    }; my $err=$@; close $h if defined(fileno($h)); unlink $tmp unless $ok; die $err unless $ok;
+        1;
+    }; my $err=$@; close $h if defined(fileno($h));
+    unless ($ok) {
+        my @left=lstat($tmp);
+        unlink $tmp if @left && $left[0]==$owned->[0] && $left[1]==$owned->[1];
+        die $err;
+    }
 }
 sub _same_or_absent { return !@{$_[0]} && !@{$_[1]} || _same(@_) }
 sub _random {
@@ -283,13 +293,13 @@ sub _random {
 }
 sub _lock {
     my ($ctx,$name,$retries)=@_; $name//='content-policy.lock'; $retries//=100;
-    _assert_context($ctx); my $s=_private_stat($name); my $h;
+    _assert_context($ctx); my $s=_private_stat($name); my ($h,$created);
     if (@$s) {sysopen $h,$name,O_RDWR|O_NOFOLLOW|O_NONBLOCK or die "content lock unavailable\n"}
     else {
         unless (sysopen $h,$name,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW,0600) {
             $s=_private_stat($name); die "content lock unavailable\n" unless @$s;
             sysopen $h,$name,O_RDWR|O_NOFOLLOW|O_NONBLOCK or die "content lock unavailable\n";
-        }
+        } else {$created=1}
     }
     # Hooks/writers must degrade after at most one second, never wait for a
     # terminal or another process indefinitely. T2 shares this bounded helper.
@@ -299,7 +309,9 @@ sub _lock {
         sleep 0.01;
     }
     die "content lock changed\n" unless _same(_private_stat($name),[stat($h)]);
-    _assert_context($ctx); return $h;
+    _assert_context($ctx);
+    $ctx->{logs}->sync or die "content write failed\n" if $created;
+    return $h;
 }
 sub _stored {
     my ($ctx)=@_; return {policy=>defaults(),source=>'default',valid=>1,stat=>[]} unless $ctx->{logs};
@@ -696,8 +708,8 @@ sub _find_label {
         for my $line (reverse @lines) {
             next if !length($line) || length($line)>4096;
             # Canonical local records allow a cheap exact-string prefilter.
-            # Whitespace in older/manual JSON still goes through the decoder.
-            next if index($line,$match->{needle})<0 && $line !~ /:\s+/;
+            # Whitespace or escaped identities in older/manual JSON still decode.
+            next if index($line,$match->{needle})<0 && $line !~ /:\s+/ && index($line,'\\')<0;
             my $r=eval {$JSON->decode($line)};
             next unless _valid_label($r,$c->{project_id});
             next if grep {($r->{$_}//'') ne $match->{$_}} grep {$_ ne 'needle'} keys %$match;
@@ -720,6 +732,50 @@ sub _label_gate {
     my ($root,$readonly)=@_; return 0 unless defined $root; my $r=abs_path($root); return 1 unless defined $r;   # an unusable root fails later, as before
     require "$LIB/journal-gate.pl"; return Loomy::JournalGate::check("$r/.loomy/logs",$readonly);   # a reader never stores the verdict in the project
 }
+# Compaction is a pressure-only, bounded rewrite of this store, never a scan of
+# journals or archives. Keep the last occurrence of an identical complete
+# record: keeping its first occurrence could change the latest scoped label.
+# Opaque/malformed lines remain byte-for-byte; distinct IDs are never merged.
+sub _compact_label_bytes {
+    my ($raw,$project)=@_; my (@kept,%seen);
+    for my $line (reverse split /(?<=\n)/,$raw) {
+        my $body=$line; $body=~s/\n\z//;
+        my $r=length($body)<=4096 ? eval {$JSON->decode($body)} : undef;
+        if (_valid_label($r,$project)) {
+            my $canonical=$JSON->encode($r);
+            next if $seen{$canonical}++;
+            $line=$canonical.($line=~/\n\z/ ? "\n" : '');
+        }
+        push @kept,$line;
+    }
+    return join '',reverse @kept;
+}
+sub _replace_label_bytes {
+    my ($c,$bytes,$before)=@_;
+    die "content file too large\n" if length($bytes)>1048576;
+    # One fixed, private sibling bounds crash leftovers to one staged store.
+    # The caller holds display-context.lock, so a verified leftover is from an
+    # interrupted replacement, never a concurrent writer or historical backup.
+    my $stage=".$LABELS.compact"; _assert_context($c);
+    my $old=_private_stat($stage);
+    if (@$old) {
+        die "content file too large\n" if $old->[7]>1048576;
+        die "content file changed\n" unless _same($old,_private_stat($stage));
+        unlink $stage or die "content write failed\n";
+    }
+    _atomic($c,$LABELS,$bytes,$before,$stage);
+}
+sub _label_stat_signature {
+    my ($s)=@_;
+    return @$s ? join(' ','v1',@$s[0,1,7,9,10]) : 'v1 absent';
+}
+sub _clear_label_full {
+    my ($c)=@_; my $before=_private_stat($FULL); return unless @$before;
+    _assert_context($c);
+    die "content file changed\n" unless _same($before,_private_stat($FULL));
+    unlink $FULL or die "content write failed\n";
+    $c->{logs}->sync or die "content write failed\n";
+}
 sub _save_label {
     my ($c,$p,$input,$last)=@_; die "invalid label scope\n" unless _scope($input,$c->{project_id});
     die "label not saved: .loomy/logs is tracked by Git or Git cannot say; run loomy doctor --fix\n" unless _label_gate($c->{root});
@@ -733,11 +789,15 @@ sub _save_label {
             && length($text)<=$p->{label_max_graphemes} && length($text)<=$p->{label_max_bytes};
     } else {$text=sanitize_label($text,$p->{label_max_graphemes},$p->{label_max_bytes})}
     $last=latest_label($c,@$input{qw(target_kind target_id attempt_id source)}) if @_<4;
+    if ($last && $last->{text} eq $text
+        && !grep {$last->{$_} ne $input->{$_}} qw(project_id target_kind target_id attempt_id source)) {
+        _clear_label_full($c); return label_ref($last);
+    }
     my $previous=$last ? $last->{label_id} : '';
     my $r={version=>1,project_id=>$c->{project_id},(map {$_=>$input->{$_}} qw(target_kind target_id attempt_id)),
         label_id=>'l'.unpack('H*',_random(16)),text=>$text,source=>$source,
         created_at=>strftime('%Y-%m-%dT%H:%M:%SZ',gmtime),supersedes=>$previous};
-    my $line=$JSON->encode($r)."\n"; my $before=_private_stat($LABELS);
+    my $record=$JSON->encode($r)."\n"; my $line=$record; my $before=_private_stat($LABELS);
     my $size=@$before ? $before->[7] : 0;
     die "content file too large\n" if $size>1048576;
     my $h;
@@ -747,15 +807,46 @@ sub _save_label {
         if ($size) {seek $h,-1,2 or die "content read failed\n"; sysread($h,my $tail,1)==1 or die "content read failed\n"; $line="\n$line" if $tail ne "\n"}
     }
     if ($size+length($line)>$p->{label_store_max_bytes}) {
-        my ($fact,$s)=_read($FULL,128); _atomic($c,$FULL,"display context full; label not saved\n",$s) unless defined $fact;
+        my ($fact,$full_before)=_read($FULL,128); my $signature=_label_stat_signature($before);
+        # A failed pressure pass remembers its exact store and compacted size.
+        # Recheck only when the store changes or a smaller record could fit.
+        if (defined($fact) && $fact =~ /\A\Q$signature\E ([0-9]{1,7})\n\z/
+            && $1<=1048577 && $1+length($record)>$p->{label_store_max_bytes}) {
+            _assert_context($c);
+            die "content file changed\n" unless _same_or_absent($before,_private_stat($LABELS))
+                && (!$h || _same($before,[stat($h)]));
+            die "display context full; label not saved\n";
+        }
+        my ($raw,$read_before)=_read($LABELS,1048576);
+        die "content file changed\n" unless _same_or_absent($before,$read_before);
+        my $compact=_compact_label_bytes($raw//'',$c->{project_id});
+        $compact.="\n" if length($compact) && $compact!~/\n\z/;
+        # The append path may have prefixed a separator for an old partial row.
+        my $next=$compact.$record;
+        if (length($next)<=$p->{label_store_max_bytes}) {
+            close $h or die "content read failed\n" if $h;
+            _replace_label_bytes($c,$next,$before);
+            _clear_label_full($c);
+            return label_ref($r);
+        }
+        my $memo="$signature ".length($compact)."\n";
+        _atomic($c,$FULL,$memo,$full_before) unless defined($fact) && $fact eq $memo;
         die "display context full; label not saved\n";
     }
     _assert_context($c);
-    unless ($h) {sysopen $h,$LABELS,O_WRONLY|O_APPEND|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n"}
+    my $created;
+    unless ($h) {
+        sysopen $h,$LABELS,O_WRONLY|O_APPEND|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die "content write failed\n";
+        $created=1;
+    }
     die "content file changed\n" unless _same(_private_stat($LABELS),[stat($h)]);
     print {$h} $line or die "content write failed\n";
     $h->flush && $h->sync or die "content write failed\n";
-    close $h or die "content write failed\n"; return label_ref($r);
+    _assert_context($c);
+    die "content file changed\n" unless _same([stat($h)],_private_stat($LABELS));
+    close $h or die "content write failed\n";
+    $c->{logs}->sync or die "content write failed\n" if $created;
+    _clear_label_full($c); return label_ref($r);
 }
 sub save_label {
     my ($root,$input)=@_;

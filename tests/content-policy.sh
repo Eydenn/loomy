@@ -2,15 +2,27 @@
 # Hermetic policy/store tests and actual EN/FR terminal transactions. No providers.
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "${1:-}" != --isolated ]]; then
+  exec env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C \
+    /bin/bash "$REPO/tests/content-policy.sh" --isolated
+fi
 # shellcheck source=fixtures/watchdog.sh
 source "$REPO/tests/fixtures/watchdog.sh"
+umask 077
 WORK="$(mktemp -d /tmp/loomy-content.XXXXXX)"
-# shellcheck source=lib/guard.sh
-source "$REPO/tests/lib/guard.sh"
+WORK="$(cd "$WORK" && pwd -P)"
+# This suite waits for its known fixture children and PTYs directly. It needs
+# no process census or tmux server, including during cleanup.
+trap 'rm -rf "$WORK"' EXIT
 trap 'exit 143' TERM HUP
 trap 'exit 130' INT
-export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" CODEX_HOME="$WORK/codex" CLAUDE_CONFIG_DIR="$WORK/claude"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$CODEX_HOME" "$CLAUDE_CONFIG_DIR"
+export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" XDG_STATE_HOME="$WORK/state"
+export XDG_CACHE_HOME="$WORK/cache" XDG_RUNTIME_DIR="$WORK/runtime" TMPDIR="$WORK/tmp" TMUX_TMPDIR="$WORK/tmux"
+export CODEX_HOME="$WORK/codex" CLAUDE_CONFIG_DIR="$WORK/claude" LOOMY_SOCKET_DIR="$WORK/sockets"
+export LOOMY_TEST_GUARD=1 LOOMY_TEST_STUBS="$REPO/tests/stubs" LOOMY_TEST_GUARD_LOG="$WORK/guard-violations.log"
+export PATH="$REPO/tests/stubs:/usr/bin:/bin:/usr/sbin:/sbin"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" \
+  "$TMPDIR" "$TMUX_TMPDIR" "$CODEX_HOME" "$CLAUDE_CONFIG_DIR" "$LOOMY_SOCKET_DIR"
 export LOOMY_HOME="$REPO" LOOMY_LANG=en NO_COLOR=1 LOOMY_CATALOG_CHECK=0 LOOMY_NO_AUTOUPDATE=1
 unset LOOMY_PROJECT_ROOT LOOMY_UI_LANG LOOMY_JOURNAL_CONTENT LOOMY_CONTENT_PROJECT LOOMY_JOURNAL_TASKS
 
@@ -177,7 +189,7 @@ for my $object (qw(symlink hardlink fifo directory public-mode)) {
     elsif ($object eq 'hardlink') {link $outside,$path or die $!}
     elsif ($object eq 'fifo') {require POSIX; POSIX::mkfifo($path,0600) or die $!}
     elsif ($object eq 'directory') {mkdir $path or die $!}
-    else {put($path,conf(journal_content=>'legacy-excerpts')); chmod 0644,$path}
+    else {put($path,conf(journal_content=>'legacy-excerpts')); chmod 0666,$path}
     is(policy($a)->{journal_content},'structural',"P16 $object cannot authorize content");
     deny("P16 $object cannot be replaced by a policy save",sub {Loomy::ContentPolicy::change_policy($a,{private_results=>'off'})});
     is(bytes($outside),$before,"P16 $object leaves outside bytes intact");
@@ -190,14 +202,14 @@ for my $part (qw(logs lock)) {
     ok(!-e "$outside/.loomy/logs/content-policy.conf","no write through $part link");
 }
 for my $part ('.loomy','.loomy/logs') {
-    my @modes=$part eq '.loomy' ? (0777) : (0775,0777);
+    my @modes=(0777);
     for my $mode (@modes) {
         my $a=project("unsafe-dir-$mode-".($part eq '.loomy' ? 'loomy' : 'logs'));
         chmod $mode,"$a/$part" or die $!;
         is(policy($a)->{source},'invalid',"P16 $part mode $mode is refused");
         my $saved=eval {Loomy::ContentPolicy::change_policy($a,{private_results=>'off'}); 1};
         ok(!$saved,'unsafe directory cannot create policy');
-        is($@,"unsafe directory: $a/$part (group/world writable)\n",'unsafe mode names its directory, not the policy file');
+        is($@,"unsafe directory: $a/$part (world writable)\n",'unsafe mode names its directory, not the policy file');
         ok(!-e "$a/.loomy/logs/content-policy.lock",'unsafe directory receives no lock');
         chmod 0700,"$a/$part" or die $!;
     }
@@ -390,7 +402,10 @@ my $raw=''; for (1..$n) {my $add=$padding>95?95:$padding; $padding-=$add;
 is($padding,0,'hard-cap padding fits the bounded record schema');
 put("$hard/.loomy/logs/display-context-v1.jsonl",$raw);
 label($hard,'界'); is(-s "$hard/.loomy/logs/display-context-v1.jsonl",1048576,'1 MiB exactly is accepted');
-deny('1 MiB + next record rejected before append',sub {label($hard,'界')});
+my $equal=label($hard,'界');
+is(Loomy::ContentPolicy::resolve_label($hard,$equal)->{text},'界','equal value still succeeds at the hard cap');
+is(-s "$hard/.loomy/logs/display-context-v1.jsonl",1048576,'equal value at the cap has zero growth');
+deny('1 MiB + distinct next record rejected before append',sub {label($hard,'別')});
 is(-s "$hard/.loomy/logs/display-context-v1.jsonl",1048576,'hard cap preserved after restart/rejection');
 my $con=project('concurrent'); seed($con,label_sources=>'claude-description'); my @pids;
 for my $i (1..8) {my $pid=fork(); die $! unless defined $pid;
@@ -525,7 +540,7 @@ for my $kind (qw(symlink hardlink mode)) {
     put($target,'p'.('a'x64)."\n");
     if ($kind eq 'symlink') {symlink $target,"$a/.loomy/project-id" or die}
     elsif ($kind eq 'hardlink') {link $target,"$a/.loomy/project-id" or die}
-    else {put("$a/.loomy/project-id",bytes($target)); chmod 0644,"$a/.loomy/project-id" or die}
+    else {put("$a/.loomy/project-id",bytes($target)); chmod 0666,"$a/.loomy/project-id" or die}
     ok(!policy($a)->{valid},"unsafe $kind project identity fails closed");
     is(bytes($target),'p'.('a'x64)."\n",'foreign identity bytes untouched');
     is((stat($target))[2]&0777,0600,'foreign identity permissions untouched');
@@ -1062,14 +1077,18 @@ for unsafe_part in .loomy logs; do
   else
     chmod 0755 "$unsafe_root/.loomy"
     mkdir -m 0700 "$unsafe_root/.loomy/logs"
-    chmod 0775 "$unsafe_root/.loomy/logs"
+    chmod 0777 "$unsafe_root/.loomy/logs"
     unsafe_path="$unsafe_root/.loomy/logs"
   fi
   if bash "$WORK/entry.sh" "$REPO" "$unsafe_root" privacy labels recommended >"$WORK/unsafe-$unsafe_part.out" 2>&1; then
     printf 'unsafe directory unexpectedly accepted: %s\n' "$unsafe_path" >&2; exit 1
   fi
-  grep -Fq "unsafe directory: $unsafe_path (group/world writable)" "$WORK/unsafe-$unsafe_part.out"
+  grep -Fq "unsafe directory: $unsafe_path (world writable)" "$WORK/unsafe-$unsafe_part.out"
   if grep -Fq 'Invalid content policy:' "$WORK/unsafe-$unsafe_part.out"; then exit 1; fi
+  if LOOMY_LANG=fr LOOMY_UI_LANG=fr bash "$WORK/entry.sh" "$REPO" "$unsafe_root" privacy labels recommended >"$WORK/unsafe-$unsafe_part-fr.out" 2>&1; then
+    printf 'unsafe directory unexpectedly accepted: %s\n' "$unsafe_path" >&2; exit 1
+  fi
+  grep -Fq "répertoire non sûr : $unsafe_path (accessible en écriture à tous)" "$WORK/unsafe-$unsafe_part-fr.out"
 done
 printf 'ok directory safety errors name the unsafe directory\n'
 
@@ -1194,4 +1213,4 @@ env PATH="$WORK/update-bin:$PATH" CONTENT_TEST_OLD_HOME="$old_install" bash "$ol
 grep -q 'Loomy up to date' "$WORK/update.out"
 [[ ! -e "$old_install/scripts/lib/content-policy.sh" ]]
 printf 'ok update survives a removed old-install content-policy source\n'
-test_guard_gate
+[[ ! -s "$LOOMY_TEST_GUARD_LOG" ]]

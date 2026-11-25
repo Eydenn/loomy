@@ -93,6 +93,8 @@ logs.mkdir(parents=True)
 put(project / '.loomy/brief.md', '---\nname: PRIVATE_BRIEF\ntype: web\nstage: mvp\nai_mode: SOLO\nai_lead: codex\nbudget: equilibre\nai_files: local\n---\nPRIVATE_BODY\n')
 put(project / '.loomy/VERSION', '0.17.6\n')
 put(project / '.loomy/state', 'phase=build\nPRIVATE_STATE\n')
+put(project / '.loomy/failover.0123456789abcdef0123456789abcdef', 'PRIVATE_RELAY_TEMP\n')
+put(project / '.loomy/failover.author-notes', 'PRIVATE_AUTHORED_NEAR_MATCH\n')
 events = [dict(type='delegation', ts='2026-10-27T12:00:00Z', id=f'event-{n:02}',
                role='developer', tool='codex', model='gpt-6.2-sol', outcome='ok',
                task='PRIVATE_TASK', excerpt='PRIVATE_EXCERPT', why='PRIVATE_WHY',
@@ -114,6 +116,8 @@ for options in ((), ('--paths',), ('--git-history',), ('--host',), ('--paths', '
     check(category(report, 'journal-active')['file_count'] == 1 and
           category(report, 'journal-active')['bytes'] == (logs / 'events.jsonl').stat().st_size,
           'inventory counts regular-file metadata')
+    check(category(report, 'work-state-and-prompts')['file_count'] == 2,
+          'inventory counts exact relay temporary names without broadening to near matches')
     check(all(r['content_status'] in ('legacy-possible', 'structural-marked-unverified', 'unknown')
               for r in report['categories']), 'inventory never claims absence of secrets')
     check('PRIVATE_' not in raw and ('--paths' in options or 'private-name' not in raw),
@@ -586,6 +590,7 @@ RUNTIME=[
  '.loomy/logs/events.jsonl','.loomy/logs/archive/old.jsonl',
  '.loomy/logs/display-context-v1.jsonl','.loomy/logs/display-context-full',
  '.loomy/logs/content-policy.conf','.loomy/logs/display-context.lock/owner',
+ '.loomy/failover.0123456789abcdef0123456789abcdef',
  '.loomy/logs/content-policy.lock/owner','.loomy/project-id',
  '.loomy/memory/delegations/legacy.md','.loomy/memory/private-results-v1/result.json',
  '.loomy/memory/receipts-v1/result.json','.loomy/tasks/deep/task.md',

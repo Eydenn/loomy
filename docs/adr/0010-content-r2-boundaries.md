@@ -262,9 +262,33 @@ external matchers, preserving recommendations and literal text without synthetic
 brief files, content-bearing here-strings or `awk -v` text arguments. A later step adopts
 the typed API in setup; it does not need to own the skills library.
 
-Known gap assigned to a later step: `skills.lock` still receives a task title in its
-`reason` field (`skills.sh:274`, `loomy-task.sh:126`). That step replaces the raw title
-with the reason code `task:<id>`; this record neither fixes nor accepts the current write.
+R2 T5 projects new and explicitly rewritten `skills.lock` rows to finite
+installation reasons (including `task:<id>`) and typed analysis facts. Ordinary
+reads preserve legacy bytes; terminal presentation strips controls and validates
+the source, licence and date. Lock reads and rewrites have byte and line limits.
+Relay state similarly retains finite reason/quota facts. Legacy prose remains a
+local display value; launch prompts, arguments, clipboard content and URLs use
+only the typed reason. Owned relay staging leftovers are inventoried, excluded
+from Git and reaped only after ownership, schema, age and nonblocking-lock checks.
+
+The display-label store records a bounded stat signature and compacted size when
+compaction cannot make room. Repeated failed saves against the unchanged store
+skip that work without rewriting it. Successful saves clear the full-store fact;
+distinct labels are not discarded to make room. Store files must be
+owned by the user, regular and single-link; directory permission rules are those
+of the shared runtime-path checks (a group-writable directory is accepted only for
+the user's private group, world-writable is always refused). Newly created
+private stores keep mode 0600 and their directories keep mode 0700.
+
+Accepted storage residual: **lock is cooperative; no CAS; no directory-fsync guarantee beyond the added fsync**.
+Writers check pinned directory/file identities
+and sync the pinned parent after replacement or creation, but this is not a
+compare-and-swap transaction against another same-UID process bypassing the lock,
+nor a broader filesystem or power-loss durability guarantee. Lock-free readers
+may temporarily observe no usable state during a swap. Distinct-label pressure
+can still fill the store until a separate retention decision. Bounded grapheme
+clusters and invisible fillers can still spoof display without crossing the
+structural storage boundary.
 
 Later steps reuse the reserved EN/FR block and add exact `EN<TAB>FR` keys; the
 final step adopts the standalone contract suite in the full runner, wires collector

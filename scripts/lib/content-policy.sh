@@ -32,6 +32,7 @@ _loomy_content_ui() {
   tv LOOMY_CONTENT_UI_AGENT_ANCESTOR "Agent ancestor detected: %s. Run this command from a plain terminal."
   tv LOOMY_CONTENT_UI_CONFIRMATION_ABORTED "Content confirmation declined or aborted; no new grant saved."
   tv LOOMY_CONTENT_UI_OPERATION_FAILED "Content operation failed."
+  tv LOOMY_CONTENT_UI_UNSAFE_DIRECTORY "unsafe directory: %s (world writable)"
   tv LOOMY_CONTENT_UI_KEEP_RESULTS "Also save private tasks/results? [Y/n]"
   tv LOOMY_CONTENT_UI_EXCLUDED "Labels/results are excluded from sync/export; journal stays structural."
   tv LOOMY_CONTENT_UI_EXCLUDED_LEGACY "Labels/results are excluded from sync/export; the existing project excerpt grant is unchanged."

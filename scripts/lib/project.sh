@@ -45,6 +45,7 @@ IFS= read -r -d '' LOOMY_HISTORY_LIST <<'LIST' || true
 .loomy/brief.previous.md
 .loomy/failover
 .loomy/failover.lock
+.loomy/failover.*
 .loomy/relay.notice
 .loomy/ai.git/
 .loomy/restore-backup-*/

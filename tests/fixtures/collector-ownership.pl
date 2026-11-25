@@ -114,6 +114,8 @@ sub run {
     }
     waitpid($pid,0); return {rc=>$?>>8,out=>$o,err=>$e,all=>$o.$e};
 }
+# R2 T4 exports require an existing project identity (they never create one).
+sub export_identity {my $f="$_[0]/.loomy/project-id"; return if -e $f; open my $h,'>',$f or die; print {$h} 'p'.('a'x64)."\n"; close $h; chmod 0600,$f}
 sub status {run(['bash',"$repo/scripts/loomy-status.sh",'--root',shift],@_)}
 sub tree {run(['bash',"$repo/scripts/loomy-tree.sh",'--once','--root',shift],@_)}
 sub doctor {run(['bash',"$repo/scripts/loomy-doctor.sh",'--root',shift],@_)}
@@ -192,8 +194,8 @@ my %E=(
     claude =>{elect=>1,run=>sub {script_run('claude-native.pl',$_[0],$projects)}},
     reducer=>{elect=>1,run=>sub {script_run('live-state.pl',$_[0],$sessions)}},
     migrate=>{elect=>1,run=>sub {script_run('live-state.pl','--migrate',$_[0])},marker=>1},
-    lograw =>{elect=>0,run=>sub {run(['bash',"$repo/scripts/loomy-log.sh",'--root',$_[0],'--raw'])}},
-    logcsv =>{elect=>0,run=>sub {run(['bash',"$repo/scripts/loomy-log.sh",'--root',$_[0],'--csv'])}},
+    lograw =>{elect=>0,run=>sub {export_identity($_[0]); run(['bash',"$repo/scripts/loomy-log.sh",'--root',$_[0],'--raw'])}},
+    logcsv =>{elect=>0,run=>sub {export_identity($_[0]); run(['bash',"$repo/scripts/loomy-log.sh",'--root',$_[0],'--csv'])}},
     context=>{elect=>0,run=>sub {run(['bash',"$repo/scripts/loomy-context.sh",'--root',$_[0]])}},
     status =>{elect=>1,run=>sub {status($_[0])},drain=>qr/Owner is finishing its batch/},
     tree   =>{elect=>1,run=>sub {tree($_[0])},drain=>qr/Owner is finishing its batch/},
@@ -202,6 +204,7 @@ my %E=(
 sub fresh {
     my ($e)=@_; my $p=project(1); codex_source($p); claude_source($p,'claude-'.(++$seq),1);
     status($p);   # one owned command first: identity, checkpoints and marker exist
+    export_identity($p);   # R2 T4 exports need an existing identity (they never create one)
     { my $t=time-3; utime($t,$t,"$p/.git/index"); }   # backdated: the gate key is always computable, so a follower that stores would write gate-v1
     claude_source($p,'claude-late-'.(++$seq),1);   # a source nobody has polled yet: a non-owner that polls would journal it
     unlink "$p/.loomy/logs/checkpoint-v2" if $e->{marker};
@@ -626,9 +629,9 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
         }
         {   # Untracked, so the gate allows: the writer itself never follows a symlink and never truncates in place.
             my $mm=project(1); my $log="$mm/.loomy/logs/skill-install.log"; symlink($sentinel,$log) or die; sleep 2.2;
-            $audit->($mm); is(bytes($sentinel),"SENTINEL\n",'LR8-2 an untracked skill-install.log symlink is not followed'); ok(-f $log && !-l $log && bytes($log) =~ /NPX-OUTPUT/,'LR8-2 and is replaced by the new log');
+            $audit->($mm); is(bytes($sentinel),"SENTINEL\n",'LR8-2 an untracked skill-install.log symlink is not followed'); ok(-l $log && bytes($sentinel) !~ /NPX-OUTPUT/,'LR8-2 R2 T3: the audit installer output is never written to a raw log (the link is left alone)');
             my $m2=project(1); put("$m2/.loomy/logs/skill-install.log","old\n"); my @i0=stat("$m2/.loomy/logs/skill-install.log"); sleep 2.2; $audit->($m2);
-            my @i1=stat("$m2/.loomy/logs/skill-install.log"); isnt($i1[1],$i0[1],'LR8-2 the log is replaced by rename, never opened in place');
+            my @i1=stat("$m2/.loomy/logs/skill-install.log"); is(bytes("$m2/.loomy/logs/skill-install.log"),"old\n",'LR8-2 R2 T3: a historical skill-install.log is not rewritten (receipts go to diagnostics-v1)');
         }
     }
     {   # LR8-2: doctor --fix moves the shipped files into a per-user quarantine (0700 levels, 0600 files); the next session starts clean.

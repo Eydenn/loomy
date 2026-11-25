@@ -240,7 +240,7 @@ sub _assert_context {
 }
 sub _private_stat {
     my ($name)=@_; my @s=lstat($name); return \@s unless @s;
-    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && !($s[2]&0002);
+    die "unsafe content file\n" unless S_ISREG($s[2]) && $s[3]==1 && $s[4]==$< && ($s[2]&0777)==0600;
     return \@s;
 }
 sub _read {

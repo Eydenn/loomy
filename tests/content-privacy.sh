@@ -389,6 +389,11 @@ for name in ('commondir', 'objects/info/alternates', 'objects/pack/fixture.promi
     check(not g['index']['scan_complete'] and not g['history']['scan_complete'], f'Git pointer {name} remains explicitly unknown')
     (git_meta / '.git' / name).unlink()
 
+# Identity is introduced only for feedback, after all uninitialized inventory checks.
+(project / '.loomy').chmod(0o700)
+logs.chmod(0o700)
+put(project / '.loomy/project-id', 'p' + 'a' * 64 + '\n')
+git_before = manifest(project)
 tmp_before = manifest(Path(env['TMPDIR']))
 feedback = run(repo / 'scripts/loomy-feedback.sh', '--root', project, '--print', 'Explicit user message',
                overrides={'TERM_PROGRAM': 'PRIVATE_TERM\n| injected |', 'TERM': 'PRIVATE_TERM\x1b[31m'})
@@ -904,6 +909,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import signal
 import stat
@@ -953,6 +959,11 @@ if [[ $# == 1 && $1 == --version ]]; then
 fi
 # This is a local stub, never the real GitHub authentication command.
 if [[ $name == gh && $# == 2 && $1 == auth && $2 == status ]]; then exit 0; fi
+# Create/copy scenarios only: record exactly what the issue body consumer receives.
+if [[ $name == gh && ${GH_RECORD:-0} == 1 ]]; then
+  if [[ $1 == label && $2 == list ]]; then exit 0; fi
+  if [[ $1 == issue && $2 == create ]]; then cat >"$GH_STDIN"; echo "https://example.invalid/issues/1"; exit 0; fi
+fi
 printf '%s\t%s\n' "$name" "$*" >>"$FORBIDDEN_LOG"
 exit 97
 '''
@@ -963,9 +974,11 @@ printf '%s\t%s\n' "${0##*/}" "$*" >>"$FORBIDDEN_LOG"
 exit 97
 '''
     # These binaries must never be invoked, even for process/session inspection.
-    for name in ("curl", "wget", "ssh", "open", "osascript", "pbcopy", "pbpaste",
+    for name in ("curl", "wget", "ssh", "open", "osascript", "pbpaste",
                  "pgrep", "tmux"):
         put(fixture / "bin" / name, blocked, 0o700)
+    # The clipboard is a recording stub in the copy scenario and forbidden otherwise.
+    put(fixture / "bin/pbcopy", blocked.replace('printf', 'if [[ -n ${PBCOPY_LOG:-} ]]; then cat >"$PBCOPY_LOG"; exit 0; fi\nprintf', 1), 0o700)
 
     excluded = ("LOOMY_", "AI_", "DELEGATE_", "CLAUDE_", "CODEX_", "XDG_", "GIT_", "TMUX")
     env = {key: value for key, value in os.environ.items()
@@ -1005,33 +1018,14 @@ exit 97
     allowed_calls = {"git\t--version", "claude\t--version", "codex\t--version",
                      "gh\t--version", "gh\tauth status"}
 
-    def assert_boundary():
+    def assert_boundary(extra_calls=()):
         assert not violations.exists() or not violations.stat().st_size, "forbidden CLI invocation"
         assert not guard_log.exists() or not guard_log.stat().st_size, "provider guard violation"
-        assert not calls.exists() or set(calls.read_text().splitlines()) <= allowed_calls
+        assert not calls.exists() or set(calls.read_text().splitlines()) <= (allowed_calls | set(extra_calls))
         assert manifest() == initial, "feedback mutated the project fixture"
 
-    def sample_staging():
-        observed_dir = observed_body = False
-        entries = list(scratch.iterdir())
-        assert len(entries) <= 1, "feedback created more than one staging directory"
-        for directory in entries:
-            try:
-                info = directory.lstat()
-                assert stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
-                observed_dir = True
-                children = list(directory.iterdir())
-                assert len(children) <= 1 and all(path.name == "issue.md" for path in children)
-                for body in children:
-                    mode = body.lstat().st_mode
-                    assert stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o600
-                    text = body.read_text()
-                    assert "PRIVATE_" not in text and str(project) not in text
-                    observed_body = True
-            except FileNotFoundError:
-                # Normal cleanup may race this read-only sampler.
-                continue
-        return observed_dir, observed_body
+    def assert_no_staging():
+        assert not list(scratch.iterdir()), "feedback must not stage body/context on disk"
 
     def reap_until(pid, deadline):
         while time.monotonic() < deadline:
@@ -1041,12 +1035,23 @@ exit 97
             time.sleep(0.02)
         raise AssertionError("PTY child did not reap within its cleanup timeout")
 
-    def scenario(label, message=True, interrupt=None, alt=False, staging=False):
+    def assert_no_canary(data, label):
+        text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else data
+        assert "PRIVATE_" not in text, f"{label}: private canary reached the output"
+        assert str(project) not in text and str(fixture) not in text, f"{label}: project path reached the output"
+
+    def scenario(label, message=True, interrupt=None, alt=False, delayed_context=False, choose=None,
+                 text="explicit PTY feedback message"):
         assert not list(scratch.iterdir()), "previous scenario left temporary files"
         child_env = dict(env)
+        calls.unlink(missing_ok=True)  # each scenario is judged on its own calls
+        recorded = fixture / f"recorded-{choose}.txt"
+        if choose:
+            child_env.update(GH_RECORD="1", GH_STDIN=str(recorded), PBCOPY_LOG=str(recorded))
+            recorded.unlink(missing_ok=True)
         if alt:
             child_env.pop("LOOMY_NO_CLEAR", None)
-        if staging:
+        if delayed_context:
             child_env["META_PAUSE"] = "1"
         pid, fd = pty.fork()
         if pid == 0:
@@ -1054,12 +1059,12 @@ exit 97
                 os.chdir(fixture)
                 args = ["/bin/bash", str(script), "--root", str(project)]
                 if message:
-                    args.append("explicit PTY feedback message")
+                    args.append(text)
                 os.execve("/bin/bash", args, child_env)
             except BaseException:
                 os._exit(127)
         captured = bytearray()
-        observed_dir = observed_body = acted = reaped = False
+        acted = reaped = False
         prompt_at = None
         deadline = time.monotonic() + 15
         try:
@@ -1073,18 +1078,19 @@ exit 97
                             raise
                     # Diagnostic capture is bounded; no raw terminal spool file.
                     del captured[:-262144]
-                saw_dir, saw_body = sample_staging()
-                observed_dir |= saw_dir
-                observed_body |= saw_body
+                assert_no_staging()
                 needle = (b"What to do with this feedback?" if message
                           else b"Your feedback, in one or two sentences")
-                ready_to_act = (staging and paused.exists() and saw_body) or (
-                    not staging and needle in captured)
+                ready_to_act = (delayed_context and paused.exists()) or (
+                    not delayed_context and needle in captured)
                 if prompt_at is None and ready_to_act:
                     prompt_at = time.monotonic()
                 if not acted and prompt_at is not None and time.monotonic() - prompt_at > 0.2:
                     acted = True
-                    if interrupt is None:
+                    if choose:
+                        # Enter picks the default (create); two Down keys reach copy.
+                        os.write(fd, (b"\x1b[B\x1b[B" if choose == "copy" else b"") + b"\n")
+                    elif interrupt is None:
                         # The managed sandbox can deny stty TIOCGETD. A newline
                         # delivers q even while the PTY stays in canonical mode.
                         os.write(fd, b"q\n")
@@ -1098,13 +1104,30 @@ exit 97
                     break
             else:
                 raise AssertionError(f"{label}: 15s timeout; terminal tail={bytes(captured[-2000:])!r}")
-            assert acted and observed_dir, f"{label}: expected prompt/staging was not observed"
-            assert not message or observed_body, f"{label}: no issue body was observed"
+            assert acted, f"{label}: expected prompt/context pause was not observed"
             assert not list(scratch.iterdir()), f"{label}: temporary files survived exit"
             code = os.waitstatus_to_exitcode(status)
             assert code == 0 if interrupt is None else code != 0, (label, code)
-            assert_boundary()
-            print(f"PASS P13 PTY {label}: 0700/0600 staging, no copied context, cleanup complete", flush=True)
+            extra = ()
+            if choose:
+                assert recorded.exists(), f"{label}: nothing reached the {choose} consumer"
+                body = recorded.read_bytes()
+                assert b"explicit PTY feedback message" in body, f"{label}: the explicit message is missing"
+                assert_no_canary(body, f"{label} {choose} stdin")
+                if text != "explicit PTY feedback message":
+                    # The posted body is the escaped, previewed text: no raw control or bidi byte.
+                    assert not re.search(rb"[\x00-\x08\x0b-\x1f\x7f]|\xe2\x80\xae|\xe2\x81\xa6", body), f"{label}: raw control/bidi byte posted"
+                    assert b"\\u{202E}" in body and b"\\x1B[31m" in body, f"{label}: visible escapes missing"
+                if choose == "create":
+                    prefix = "gh\tissue create --repo Eydenn/loomy --title Feedback: explicit PTY feedback message"
+                    issued = [l for l in calls.read_text(errors="replace").splitlines()
+                              if l.startswith(prefix) and l.endswith(" --body-file -")]
+                    assert len(issued) == 1, f"{label}: expected one gh issue create"
+                    assert not re.search(r"[\x00-\x08\x0b-\x1f\x7f\u202e]", issued[0]), f"{label}: raw control/bidi in the title"
+                    extra = ("gh\tlabel list -R Eydenn/loomy --limit 100", issued[0])
+            assert_no_canary(captured, f"{label} terminal output")
+            assert_boundary(extra)
+            print(f"PASS P13 PTY {label}: no body/context staging, no canary or path in output, owned cleanup complete", flush=True)
         finally:
             # The PTY child owns its session/process group. Never inspect or
             # signal unrelated processes; terminate any remaining owned children.
@@ -1124,8 +1147,12 @@ exit 97
     scenario("parent-only SIGTERM after preview", interrupt="parent")
     scenario("alternate screen cancel", alt=True)
     scenario("alternate screen parent-only SIGTERM", interrupt="parent", alt=True)
-    scenario("SIGTERM during body staging", interrupt=signal.SIGTERM, staging=True)
-    print("PASS all 7 feedback PTY scenarios", flush=True)
+    scenario("SIGTERM during context preparation", interrupt=signal.SIGTERM, delayed_context=True)
+    scenario("create branch stdin", choose="create")
+    scenario("copy branch clipboard", choose="copy")
+    scenario("create branch with bidi and ESC", choose="create",
+             text="explicit PTY feedback message \u202e\x1b[31m hostile \x1b[0m")
+    print("PASS all 10 feedback PTY scenarios", flush=True)
 
 
 if __name__ == "__main__":

@@ -256,21 +256,28 @@ expect_equal 'assessment --print writes no assessment artifact' '' "$(find "$PRO
 
 # A trusted Git-list function can generate a very large census without creating files/indexes. All remaining
 # history calls intentionally report no HEAD; no provider, repository mutation or raw filename argv is involved.
-git() {
-  case "${1:-} ${2:-}" in
-    'rev-parse --is-inside-work-tree') builtin printf 'true\n' ;;
-    'rev-parse --show-toplevel') builtin printf '%s\n' "$TEST_CENSUS_ROOT" ;;
-    'ls-files '*)
-      case "${TEST_CENSUS_CASE:-large}" in
-        large) perl -e 'print "source-$_\.ts\0" for 1..100000' ;;
-        path-overflow) perl -e 'print "x" x 4097,"\0"' ;;
-        directory-limit) perl -e 'print "dir$_/file.ts\0" for 1..4097' ;;
-        directory-bytes) perl -e 'print "d$_", "x" x 250,"/file.ts\0" for 1..1100' ;;
-      esac ;;
-    *) return 1 ;;
-  esac
-}
-export -f git
+# Loomy's hardened git helper (loomy_git) bypasses shell functions, so the trusted list generator is a PATH executable.
+mkdir -p "$WORK/gitstub"
+cat >"$WORK/gitstub/git" <<'GITSTUB'
+#!/bin/bash
+while [[ "${1:-}" == -c || "${1:-}" == --no-optional-locks || "${1:-}" == --no-pager ]]; do
+  if [[ "$1" == -c ]]; then shift 2; else shift; fi
+done
+case "${1:-} ${2:-}" in
+  'rev-parse --is-inside-work-tree') printf 'true\n' ;;
+  'rev-parse --show-toplevel') printf '%s\n' "$TEST_CENSUS_ROOT" ;;
+  'ls-files '*)
+    case "${TEST_CENSUS_CASE:-large}" in
+      large) perl -e 'print "source-$_\.ts\0" for 1..100000' ;;
+      path-overflow) perl -e 'print "x" x 4097,"\0"' ;;
+      directory-limit) perl -e 'print "dir$_/file.ts\0" for 1..4097' ;;
+      directory-bytes) perl -e 'print "d$_", "x" x 250,"/file.ts\0" for 1..1100' ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+GITSTUB
+chmod 0700 "$WORK/gitstub/git"
+export PATH="$WORK/gitstub:$PATH"
 export TEST_CENSUS_ROOT="$WORK/census-project"
 mkdir -p "$TEST_CENSUS_ROOT"
 OUT="$(bash "$REPO/scripts/loomy-assess.sh" --root "$TEST_CENSUS_ROOT" --print)"
@@ -282,7 +289,7 @@ for TEST_CENSUS_CASE in path-overflow directory-limit directory-bytes; do
   expect_has "census $TEST_CENSUS_CASE explains unavailable result" "$OUT" 'filename census exceeds its in-memory limits'
   expect_lacks "census $TEST_CENSUS_CASE emits no partial recommendations" "$OUT" 'For the lead agent'
 done
-unset -f git
+export PATH="${PATH#$WORK/gitstub:}"
 
 printf '# Bounded history/debt rankings and exact refusal boundaries\n'
 eval "$(sed -n '/^_assess_ranked_names() {$/,/^}/p' "$REPO/scripts/loomy-assess.sh")"
@@ -323,37 +330,45 @@ expect_equal 'debt keeps the full total and exactly the highest five paths' \
 # Exercise the complete assessment history/debt branches without a Git index or commits. Any external sort is
 # now forbidden here, including the old author-name sort; the executable wrapper records only a finite code.
 builtin printf '%s\n' '#!/usr/bin/env bash' 'printf "external-sort\n" >>"$TEST_CENSUS_LOG"; exit 99' >"$WORK/bin/sort"
-git() {
+# Hardened loomy_git bypasses shell functions: the trusted history generator is a PATH executable.
+mkdir -p "$WORK/gitstub2"
+cat >"$WORK/gitstub2/git" <<'GITSTUB'
+#!/bin/bash
+while [[ "${1:-}" == -c || "${1:-}" == --no-optional-locks || "${1:-}" == --no-pager ]]; do
+  if [[ "$1" == -c ]]; then shift 2; else shift; fi
+done
   case "${1:-} ${2:-}" in
-    'rev-parse --is-inside-work-tree') builtin printf 'true\n' ;;
-    'rev-parse --show-toplevel') builtin printf '%s\n' "$TEST_CENSUS_ROOT" ;;
-    'rev-parse HEAD') builtin printf 'fixture-head\n' ;;
-    'ls-files '*) builtin printf 'src/a.ts\000src/b.ts\000src/R2_FILENAME_CANARY.ts\000' ;;
-    'rev-list --count') builtin printf '3\n' ;;
-    'log --reverse'|'log -1') builtin printf '2026-01-01\n' ;;
-    'log -200') builtin printf 'feat: fixture\nfix: fixture\n' ;;
+    'rev-parse --is-inside-work-tree') printf 'true\n' ;;
+    'rev-parse --show-toplevel') printf '%s\n' "$TEST_CENSUS_ROOT" ;;
+    'rev-parse HEAD') printf 'fixture-head\n' ;;
+    'ls-files '*) printf 'src/a.ts\000src/b.ts\000src/R2_FILENAME_CANARY.ts\000' ;;
+    'rev-list --count') printf '3\n' ;;
+    'log --reverse'|'log -1') printf '2026-01-01\n' ;;
+    'log -200') printf 'feat: fixture\nfix: fixture\n' ;;
     'log -z')
       if [[ " $* " == *' --format=%aN '* ]]; then
-        [[ "${TEST_HISTORY_CASE:-normal}" != authors-read-error ]] || return 2
-        builtin printf 'Author A\000Author B\000Author A\000'
+        [[ "${TEST_HISTORY_CASE:-normal}" != authors-read-error ]] || exit 2
+        printf 'Author A\000Author B\000Author A\000'
       else
         case "${TEST_HISTORY_CASE:-normal}" in
-          hot-read-error) builtin printf 'src/a.ts\000'; return 2 ;;
+          hot-read-error) printf 'src/a.ts\000'; exit 2 ;;
           name-overflow) perl -e 'print "x" x 4097,"\0"'; return ;;
         esac
-        builtin printf 'src/a.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/a.ts\000src/R2_FILENAME_CANARY.ts\000space name.ts\000.loomy/ignored.md\000START.md\000'
+        printf 'src/a.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/b.ts\000src/z.ts\000src/a.ts\000src/R2_FILENAME_CANARY.ts\000space name.ts\000.loomy/ignored.md\000START.md\000'
       fi ;;
-    'shortlog -sn') builtin printf '2\tAuthor A\n1\tAuthor B\n' ;;
-    'symbolic-ref --short') builtin printf 'main\n' ;;
-    'branch -a') builtin printf '* main\n' ;;
+    'shortlog -sn') printf '2\tAuthor A\n1\tAuthor B\n' ;;
+    'symbolic-ref --short') printf 'main\n' ;;
+    'branch -a') printf '* main\n' ;;
     'grep -I')
-      case "${TEST_HISTORY_CASE:-normal}" in todo-read-error) return 2 ;; no-todos) return 1 ;; esac
-      builtin printf 'src/a.ts\0002\nsrc/b.ts\0002\ncolon:part.ts\0003\n' ;;
-    'remote -v'|'status --porcelain'|'ls-tree -r') return 0 ;;
-    *) return 1 ;;
+      case "${TEST_HISTORY_CASE:-normal}" in todo-read-error) exit 2 ;; no-todos) exit 1 ;; esac
+      printf 'src/a.ts\0002\nsrc/b.ts\0002\ncolon:part.ts\0003\n' ;;
+    'remote -v'|'status --porcelain'|'ls-tree -r') exit 0 ;;
+    *) exit 1 ;;
   esac
-}
-export -f git
+
+GITSTUB
+chmod 0700 "$WORK/gitstub2/git"
+export PATH="$WORK/gitstub2:$PATH"
 : >"$TEST_CENSUS_LOG"
 OUT="$(PATH="$WORK/bin:$PATH" bash "$REPO/scripts/loomy-assess.sh" --root "$TEST_CENSUS_ROOT" --print)"
 expect_has 'history keeps the exact distinct author count' "$OUT" 'Authors: 2 \(most active: Author A \(2\), Author B \(1\)\)'
@@ -371,6 +386,6 @@ for TEST_HISTORY_CASE in authors-read-error hot-read-error todo-read-error name-
   expect_lacks "history/debt $TEST_HISTORY_CASE emits no partial recommendation" "$OUT" 'For the lead agent'
 done
 unset TEST_HISTORY_CASE
-unset -f git
+export PATH="${PATH#$WORK/gitstub2:}"
 printf '# Shell cases: %s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

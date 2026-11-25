@@ -57,6 +57,7 @@ open_in_app() {
     if [[ -n "$session" && -n "$version" ]] && ai_version_ge "$version" 2.1.285; then
       # shellcheck disable=SC2174 # -m on the final directory only is intended
       mkdir -p -m 0755 "$ROOT/.loomy"
+      declare -F ai_journal_gate >/dev/null 2>&1 || source "${BASH_SOURCE[0]%/*}/lib/journal.sh"
       if ai_journal_gate "$ROOT"; then mkdir -m 0700 "$ROOT/.loomy/logs" 2>/dev/null || true; fi   # tracked runtime state: no directory, no receipt
       started=$SECONDS; desktop_rc=0; error=none
       if (cd "$ROOT" && loomy_cli_spawn claude lead "$MODEL" -- --desktop --resume "$session" </dev/null >/dev/null 2>&1); then

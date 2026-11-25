@@ -2683,5 +2683,22 @@ _t_fr() {
     'Assessment unavailable: filename census could not be read.') _T='Évaluation indisponible : l’inventaire des fichiers n’a pas pu être lu.' ;;
     'Assessment unavailable: project metadata exceeds its in-memory limits.') _T='Évaluation indisponible : les métadonnées du projet dépassent les limites de mémoire.' ;;
     'Assessment unavailable: project metadata could not be read.') _T='Évaluation indisponible : les métadonnées du projet n’ont pas pu être lues.' ;;
+    '--legacy-excerpts requires --raw without --csv.') _T='--legacy-excerpts nécessite --raw sans --csv.' ;;
+    'Export failed: journal could not be read safely.') _T='Échec de l’export : impossible de lire le journal de façon sûre.' ;;
+    'Legacy export: task (200), excerpt (60), why (200), nickname (40), relative cwd (256); no grant is saved.') _T='Export historique : tâche (200), extrait (60), motif (200), surnom (40), répertoire relatif (256) ; aucune autorisation n’est enregistrée.' ;;
+    'Allow bounded legacy excerpts for this export only? [y/N]') _T='Autoriser les extraits historiques limités pour cet export uniquement ? [o/N]' ;;
+    'Markdown report refused: an existing report is not a regular file owned by you.') _T='Rapport Markdown refusé : un rapport existant n’est pas un fichier ordinaire vous appartenant.' ;;
+    'Markdown report refused: the destination directory is unsafe (not yours, or writable by others).') _T='Rapport Markdown refusé : le répertoire de destination n’est pas sûr (il ne vous appartient pas ou d’autres peuvent y écrire).' ;;
+    'Markdown report refused: the destination could not be written.') _T='Rapport Markdown refusé : impossible d’écrire à la destination.' ;;
+    'Report refused: project metadata could not be read safely.') _T='Rapport refusé : impossible de lire les métadonnées du projet de façon sûre.' ;;
+    '  loomy log --raw         structural JSON lines, including legacy events') _T='  loomy log --raw         lignes JSON structurelles, y compris les anciens événements' ;;
+    '  loomy log --raw --legacy-excerpts   bounded excerpts with project or human consent') _T='  loomy log --raw --legacy-excerpts   extraits limités avec l’autorisation du projet ou d’une personne' ;;
+    'The Markdown file holds a derived project ID, task IDs and structural figures, never names or task titles.') _T='Le fichier Markdown contient un identifiant de projet dérivé, les identifiants des tâches et les chiffres structurels, jamais les noms ni les titres des tâches.' ;;
+    'Skipped %s: identity, policy or project files are missing, unsafe or unreadable.') _T='%s ignoré : identité, politique ou fichiers du projet absents, non sûrs ou illisibles.' ;;
+    'No project could be reported.') _T='Aucun projet n’a pu être rapporté.' ;;
+    'Display refused: input exceeds 1 MiB.') _T='Affichage refusé : l’entrée dépasse 1 Mio.' ;;
+    'Feedback refused: the text could not be escaped safely (over 1 MiB).') _T='Retour refusé : le texte n’a pas pu être échappé de façon sûre (plus de 1 Mio).' ;;
+    'Markdown report refused: existing report has unsafe permissions; fix: chmod g-w,o-w %s') _T='Rapport Markdown refusé : le rapport existant a des permissions non sûres ; correction : chmod g-w,o-w %s' ;;
+    'Existing report permissions tightened to 0600.') _T='Permissions du rapport existant restreintes à 0600.' ;;
   esac
 }

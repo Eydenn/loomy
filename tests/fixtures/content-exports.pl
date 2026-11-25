@@ -176,7 +176,7 @@ sub grant {
 }
 sub policy {
   my ($root,%change)=@_; my $p={%{Loomy::ContentPolicy::defaults()},%change};
-  put("$root/.loomy/logs/content-policy.conf",join('',map {"$_=$p->{$_}\n"} sort keys %$p));
+  put("$root/.loomy/logs/content-policy.conf",join('',map {"$_=$p->{$_}\n"} sort keys %$p)); Loomy::PolicyRecord::record_file($root);   # the consent record vouches for this fixture policy (ADR-0012)
 }
 
 # Even an accidental provider/network/census path reaches fixture-owned stubs.

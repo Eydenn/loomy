@@ -257,7 +257,7 @@ for my $n ($cap - 1, $cap, $cap + 1) {
 # This is buffer evidence; real R1 label/receipt parity is a separate gate.
 my $mr = "$dir/memory-repo";
 make_path("$mr/scripts/lib/i18n", "$dir/project/.loomy/memory", {mode => 0700});
-for my $file (qw(scripts/lib/ui.sh scripts/lib/ui-stream.pl scripts/lib/i18n.sh scripts/lib/i18n/fr.sh scripts/loomy-memory.sh VERSION)) {
+for my $file (qw(scripts/lib/ui.sh scripts/lib/ui-stream.pl scripts/lib/i18n.sh scripts/lib/xdg.sh scripts/lib/i18n/fr.sh scripts/loomy-memory.sh VERSION)) {
     copy("$repo/$file", "$mr/$file") or die "copy $file: $!";
 }
 put("$mr/scripts/lib/models.sh", "# trusted synthetic models stub\n");

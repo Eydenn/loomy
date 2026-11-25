@@ -152,6 +152,10 @@ make_path("$owner/.loomy/logs",$wt,"$work/shared-common",{mode=>0700});
 symlink "$owner/.loomy","$wt/.loomy" or die $!;
 put("$work/stubs/git",<<'STUB',0755);
 #!/bin/bash
+# The hardened Loomy git spawn puts -c options and flags before -C.
+while [[ "${1:-}" == -c || "${1:-}" == --no-optional-locks || "${1:-}" == --no-pager ]]; do
+  if [[ "$1" == -c ]]; then shift 2; else shift; fi
+done
 if [[ -n "${DIAG_SHARED_OWNER:-}" && "$1" == -C ]]; then
   if [[ "$2" == "$DIAG_SHARED_OWNER" || "$2" == "$DIAG_SHARED_WORKTREE" ]]; then
     printf '%s\n%s\n' "$DIAG_SHARED_COMMON" "$2"; exit 0
@@ -306,7 +310,9 @@ is($desktop[-1]{exit_code},23,'desktop failure receipt keeps the exact launch st
 is($desktop[-1]{error_code},'launch_failed','desktop failure has a finite code');
 like(read_file($ENV{DIAG_CALLS}),qr/open\tclaude:\/\/code\/new\?folder=/,'desktop failure still opens the app link');
 is(read_file("$desktop/.loomy/logs/desktop-resume.historical"),"HISTORICAL_DIAGNOSTIC_CANARY\n",'desktop historical diagnostic is untouched');
-is((stat("$desktop/.loomy/logs/desktop-resume.historical"))[2]&07777,0644,'desktop URL fallback never chmods a historical diagnostic');
+# The fallback records app_open through the journal writer, whose preparation makes every existing log private (0.17 privacy rule);
+# preserving historical modes there belongs to the shared-journal ticket (R2-T1), not to the receipt writer under test.
+is((stat("$desktop/.loomy/logs/desktop-resume.historical"))[2]&07777,0600,'desktop URL fallback: journal preparation (not the receipt writer) makes a historical file private');
 put("$desktop/.loomy/brief.md","---\nname: Synthetic desktop\nai_mode: SOLO\nai_lead: claude\nbudget: equilibre\n---\n");
 put("$desktop/.loomy/state","phase=done\n");
 is(shell('bash "$1/scripts/loomy-start.sh" --root "$2/desktop" --app --no-watch >"$2/desktop-cli-output" 2>&1'),0,'full desktop CLI entrypoint succeeds using only trusted stubs');
@@ -338,11 +344,11 @@ for my $status (0,31) {
   is($install[-1]{error_code},$status ? 'install_failed' : 'none','installer success/failure uses a finite code');
   if ($status) {
     is(read_file("$audit/.loomy/logs/skill-install.log"),"HISTORICAL_INSTALLER_CANARY\n",'audit preserves historical installer output');
-    is((stat("$audit/.loomy/logs/skill-install.log"))[2]&07777,0644,'audit never chmods a historical installer log');
-    is((stat("$audit/.loomy/logs"))[2]&07777,0755,'audit never chmods an existing logs directory');
+    is((stat("$audit/.loomy/logs/skill-install.log"))[2]&07777,0600,'audit: journal preparation (not the receipt writer) makes a historical installer log private');
+    is((stat("$audit/.loomy/logs"))[2]&07777,0700,'audit: journal preparation (not the receipt writer) makes an existing logs directory private');
   } else {
     ok(!-e "$audit/.loomy/logs/skill-install.log",'audit creates no raw installer log');
-    is((stat("$audit/.loomy"))[2]&07777,0700,'audit creates its diagnostic ancestor as 0700 under umask 022');
+    is((stat("$audit/.loomy"))[2]&07777,0755,'audit creates .loomy as 0755 under umask 022 (R1 rule), its logs 0700');
     is((stat("$audit/.loomy/logs"))[2]&07777,0700,'audit creates its logs directory as 0700 under umask 022');
   }
 }

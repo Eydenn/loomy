@@ -1079,6 +1079,8 @@ live_view_tests() {
   # An explicit Codex override and a native Claude task remain readable in both groupings.
   local demo="$WORK/live-frames" costs="$WORK/live-costs"
   mkdir -p "$demo/.loomy/logs" "$costs/.loomy/logs"
+  chmod 700 "$costs/.loomy" "$costs/.loomy/logs"
+  (umask 077; printf 'p%064d\n' 0 >"$costs/.loomy/project-id")
   cp "$lv/.loomy/brief.md" "$demo/.loomy/brief.md"; cp "$lv/.loomy/state" "$demo/.loomy/state"
   cp "$lv/.loomy/brief.md" "$costs/.loomy/brief.md"
   printf '{"ts":"%s","type":"delegation","id":"old","role":"security","status":"error","outcome":"blocked","task":"Stale failure"}\n' "$nowz" >"$demo/.loomy/logs/events.jsonl"
@@ -1508,6 +1510,8 @@ quota_stats_tests() {
 section "Subscriptions, quotas and stats"
 QD="$WORK/quota"; QC="$WORK/quota-cfg"; QX="$WORK/quota-codex"
 mkdir -p "$QD/.loomy/logs" "$QC/loomy" "$QX/sessions/2026/09/28"
+chmod 700 "$QD/.loomy" "$QD/.loomy/logs"
+(umask 077; printf 'p%064d\n' 0 >"$QD/.loomy/project-id")
 printf -- '---\nname: "Quota"\nai_mode: ORCHESTRATED\nai_lead: claude\nbudget: equilibre\n---\n' >"$QD/.loomy/brief.md"; printf 'phase=build\n' >"$QD/.loomy/state"
 DQ="$(date -u +%Y-%m-%d)"; NQ="$(date +%s)"
 cat >"$QD/.loomy/logs/events.jsonl" <<EOF
@@ -1693,6 +1697,8 @@ w47_tests() {
   section "W47 audit, dictionary, stats and worktrees"
   local ar="$WORK/w47-audit" wt="$WORK/w47-worktrees" st="$WORK/w47-stats" sessions="$WORK/w47-codex/sessions"
   mkdir -p "$ar" "$wt/.loomy/logs" "$st/.loomy/logs" "$sessions/2026/10/13"
+  chmod 700 "$st/.loomy" "$st/.loomy/logs"
+  (umask 077; printf 'p%064d\n' 0 >"$st/.loomy/project-id")
   git -C "$ar" init -q
   for tool in claude codex; do
     rm -f "$ar/.loomy/audit.state"

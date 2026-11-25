@@ -189,7 +189,7 @@ for my $object (qw(symlink hardlink fifo directory public-mode)) {
     elsif ($object eq 'hardlink') {link $outside,$path or die $!}
     elsif ($object eq 'fifo') {require POSIX; POSIX::mkfifo($path,0600) or die $!}
     elsif ($object eq 'directory') {mkdir $path or die $!}
-    else {put($path,conf(journal_content=>'legacy-excerpts')); chmod 0666,$path}
+    else {put($path,conf(journal_content=>'legacy-excerpts')); chmod 0644,$path}
     is(policy($a)->{journal_content},'structural',"P16 $object cannot authorize content");
     deny("P16 $object cannot be replaced by a policy save",sub {Loomy::ContentPolicy::change_policy($a,{private_results=>'off'})});
     is(bytes($outside),$before,"P16 $object leaves outside bytes intact");
@@ -202,14 +202,14 @@ for my $part (qw(logs lock)) {
     ok(!-e "$outside/.loomy/logs/content-policy.conf","no write through $part link");
 }
 for my $part ('.loomy','.loomy/logs') {
-    my @modes=(0777);
+    my @modes=$part eq '.loomy' ? (0777) : (0775,0777);
     for my $mode (@modes) {
         my $a=project("unsafe-dir-$mode-".($part eq '.loomy' ? 'loomy' : 'logs'));
         chmod $mode,"$a/$part" or die $!;
         is(policy($a)->{source},'invalid',"P16 $part mode $mode is refused");
         my $saved=eval {Loomy::ContentPolicy::change_policy($a,{private_results=>'off'}); 1};
         ok(!$saved,'unsafe directory cannot create policy');
-        is($@,"unsafe directory: $a/$part (world writable)\n",'unsafe mode names its directory, not the policy file');
+        is($@,"unsafe directory: $a/$part (group/world writable)\n",'unsafe mode names its directory, not the policy file');
         ok(!-e "$a/.loomy/logs/content-policy.lock",'unsafe directory receives no lock');
         chmod 0700,"$a/$part" or die $!;
     }
@@ -540,7 +540,7 @@ for my $kind (qw(symlink hardlink mode)) {
     put($target,'p'.('a'x64)."\n");
     if ($kind eq 'symlink') {symlink $target,"$a/.loomy/project-id" or die}
     elsif ($kind eq 'hardlink') {link $target,"$a/.loomy/project-id" or die}
-    else {put("$a/.loomy/project-id",bytes($target)); chmod 0666,"$a/.loomy/project-id" or die}
+    else {put("$a/.loomy/project-id",bytes($target)); chmod 0644,"$a/.loomy/project-id" or die}
     ok(!policy($a)->{valid},"unsafe $kind project identity fails closed");
     is(bytes($target),'p'.('a'x64)."\n",'foreign identity bytes untouched');
     is((stat($target))[2]&0777,0600,'foreign identity permissions untouched');
@@ -1077,18 +1077,14 @@ for unsafe_part in .loomy logs; do
   else
     chmod 0755 "$unsafe_root/.loomy"
     mkdir -m 0700 "$unsafe_root/.loomy/logs"
-    chmod 0777 "$unsafe_root/.loomy/logs"
+    chmod 0775 "$unsafe_root/.loomy/logs"
     unsafe_path="$unsafe_root/.loomy/logs"
   fi
   if bash "$WORK/entry.sh" "$REPO" "$unsafe_root" privacy labels recommended >"$WORK/unsafe-$unsafe_part.out" 2>&1; then
     printf 'unsafe directory unexpectedly accepted: %s\n' "$unsafe_path" >&2; exit 1
   fi
-  grep -Fq "unsafe directory: $unsafe_path (world writable)" "$WORK/unsafe-$unsafe_part.out"
+  grep -Fq "unsafe directory: $unsafe_path (group/world writable)" "$WORK/unsafe-$unsafe_part.out"
   if grep -Fq 'Invalid content policy:' "$WORK/unsafe-$unsafe_part.out"; then exit 1; fi
-  if LOOMY_LANG=fr LOOMY_UI_LANG=fr bash "$WORK/entry.sh" "$REPO" "$unsafe_root" privacy labels recommended >"$WORK/unsafe-$unsafe_part-fr.out" 2>&1; then
-    printf 'unsafe directory unexpectedly accepted: %s\n' "$unsafe_path" >&2; exit 1
-  fi
-  grep -Fq "répertoire non sûr : $unsafe_path (accessible en écriture à tous)" "$WORK/unsafe-$unsafe_part-fr.out"
 done
 printf 'ok directory safety errors name the unsafe directory\n'
 

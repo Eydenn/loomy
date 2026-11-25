@@ -625,10 +625,14 @@ def refusal_case(provider, handover, synthetic):
     with tempfile.TemporaryDirectory(prefix='loomy-r2-quota-', dir='/tmp') as name:
         work = Path(name).resolve()
         env, root = isolated_env(work, synthetic)
+        # A handover starts from a depleted-credits refusal (the other provider takes over); the paused/75 case needs a
+        # timed usage-limit refusal, since an untimed out-of-credits refusal with no provider left exits 69, never 75.
         if provider == 'codex':
-            env['STUB_CODEX_CREDITS_DEPLETED'] = '1'
+            if handover: env['STUB_CODEX_CREDITS_DEPLETED'] = '1'
+            else: env['STUB_CODEX_ERROR'] = 'You have hit your usage limit retry_after: 600'
         else:
-            env.update(STUB_CLAUDE_RESULT_ERROR='workspace_member_credits_depleted', STUB_CLAUDE_ERROR_EXIT='75')
+            if handover: env.update(STUB_CLAUDE_RESULT_ERROR='workspace_member_credits_depleted', STUB_CLAUDE_ERROR_EXIT='75')
+            else: env.update(STUB_CLAUDE_RESULT_ERROR='rate_limit_error: usage limit reached retry_after: 600', STUB_CLAUDE_ERROR_EXIT='75')
         if not handover:
             env['LOOMY_FAILOVER_FROM'] = 'claude' if provider == 'codex' else 'codex'
         result = stream_command(bridge_command(provider), env, root)

@@ -17,9 +17,14 @@ RAW_GOLDEN = (
     '{"ts":"2026-01-02T10:00:00Z","type":"delegation","id":"golden-1","bridge":"codex","family":"codex","role":"reviewer","agent":"agent-1","model":"gpt-6-luna","status":"ok","outcome":"done","duration_s":12,"messages":0,"tokens_in":1200,"tokens_cached":200,"tokens_out":300,"cost_usd":0.125,"cost_source":"estimate","content_policy":"structural-v1","task":"RAW_ONLY_TASK"}\n'
     '{"ts":"2026-01-02T10:00:01Z","type":"usage","scope":"lead","family":"claude","model":"claude-sonnet-5-5","messages":2,"tokens_in":5000,"tokens_cached":1000,"tokens_out":500,"cost_usd":0.25,"cost_source":"estimate","content_policy":"structural-v1"}\n'
 ).encode("utf-8")
+# Expected structural export is separate from the unchanged source fixture.
+STRUCTURAL_RAW_GOLDEN = (
+    '{"ts":"2026-01-02T10:00:00Z","type":"delegation","id":"golden-1","bridge":"codex","content_policy":"structural-v1","cost_source":"estimate","cost_usd":0.125,"duration_s":12,"family":"codex","model":"gpt-6-luna","outcome":"done","policy_generation":0,"role":"reviewer","status":"ok","tokens_cached":200,"tokens_in":1200,"tokens_out":300}\n'
+    '{"ts":"2026-01-02T10:00:01Z","type":"usage","content_policy":"structural-v1","cost_source":"estimate","cost_usd":0.25,"family":"claude","messages":2,"model":"claude-sonnet-5-5","policy_generation":0,"scope":"lead","tokens_cached":1000,"tokens_in":5000,"tokens_out":500}\n'
+).encode("utf-8")
 CSV_GOLDEN = (
     "date_utc,type,role,agent,family,model,status,duration_s,messages,tokens_in,tokens_cached,tokens_out,cost_usd,cost_source\n"
-    "2026-01-02T10:00:00Z,delegation,reviewer,agent-1,codex,gpt-6-luna,ok,12,0,1200,200,300,0.125,estimate\n"
+    "2026-01-02T10:00:00Z,delegation,reviewer,,codex,gpt-6-luna,ok,12,,1200,200,300,0.125,estimate\n"
     "2026-01-02T10:00:01Z,usage,lead,,claude,claude-sonnet-5-5,ok,,2,5000,1000,500,0.25,estimate\n"
 ).encode("utf-8")
 LEGACY_GOLDEN = (
@@ -317,7 +322,7 @@ class DisplayChecks:
         self.private_write(self.journal, RAW_GOLDEN)
         raw_before = self.log("--raw", "-n", "20")
         csv_before = self.log("--csv")
-        self.check("P11 raw output matches exact golden bytes", raw_before == RAW_GOLDEN, repr(raw_before))
+        self.check("P11 raw output matches exact golden bytes", raw_before == STRUCTURAL_RAW_GOLDEN, repr(raw_before))
         self.check("P11 CSV output matches exact golden bytes", csv_before == CSV_GOLDEN, repr(csv_before))
         stats_command = ["bash", str(self.repo / "scripts/loomy-stats.sh"), "--root", str(self.root)]
         before = self.run(stats_command, ui=True)
@@ -327,7 +332,7 @@ class DisplayChecks:
         self.session_rows()
         self.enhanced_rows()
         self.log("-n", "20")
-        self.check("P11 raw and CSV bytes survive display reads", self.log("--raw", "-n", "20") == RAW_GOLDEN and self.log("--csv") == CSV_GOLDEN)
+        self.check("P11 raw and CSV bytes survive display reads", self.log("--raw", "-n", "20") == STRUCTURAL_RAW_GOLDEN and self.log("--csv") == CSV_GOLDEN)
         after = self.run(stats_command, ui=True)
         self.check("stats bytes and accounting stay unchanged after display reads", before == after and self.journal.read_bytes() == RAW_GOLDEN)
         self.check("display and stats preserve journal, labels, policy and identity", all(

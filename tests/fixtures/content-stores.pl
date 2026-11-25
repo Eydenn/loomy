@@ -39,7 +39,7 @@ sub bytes {my $path=shift; return '' unless -f $path; open my $f,'<',$path or di
 sub file {"$_[0]/.loomy/logs/$store_name"}
 sub conf {
     my ($root,%v)=@_; my $p={%{Loomy::ContentPolicy::defaults()},%v};
-    put("$root/.loomy/logs/content-policy.conf",join('',map {"$_=$p->{$_}\n"} sort keys %$p));
+    put("$root/.loomy/logs/content-policy.conf",join('',map {"$_=$p->{$_}\n"} sort keys %$p)); Loomy::PolicyRecord::record_file($root);   # the consent record vouches for this fixture policy (ADR-0012)
 }
 sub project {
     my ($name,%v)=@_; my $root="$work/$name";
@@ -149,8 +149,14 @@ for my $name (qw(curl wget gh pgrep tmux claude codex)) {
 }
 put("$deny_bin/git",<<'SH',0700);
 #!/bin/bash
+# The runtime-path helper puts its hardening -c options before -C.
+while [[ "${1:-}" == -c ]]; do shift 2; done
 if [[ $# == 6 && "$1" == -C && "$3" == rev-parse && "$4" == --path-format=absolute && "$5" == --git-common-dir && "$6" == --show-toplevel ]] &&
    [[ "$2" == "${STORE_GIT_OWNER:-}" || "$2" == "${STORE_GIT_WORKTREE:-}" ]]; then
+  exec /usr/bin/git "$@"
+fi
+# The leak barrier reads the index (read-only) of the registered owner.
+if [[ $# == 5 && "$1" == -C && "$3" == ls-files && "$4" == -s && "$5" == -z && "$2" == "${STORE_GIT_OWNER:-}" ]]; then
   exec /usr/bin/git "$@"
 fi
 printf '%s\n' "$0" >>"$STORE_FORBIDDEN_LOG"
@@ -352,16 +358,15 @@ for my $recovery (qw(smaller-record larger-cap)) {
     is(Loomy::ContentPolicy::label_health($root),'ok','ordinary append clears the full fact');
 }
 
-# Existing shared files keep their mode; only world-write is unsafe.
+# Group-writable runtime objects are refused (R1 private-group directory rule, 0600 files); the refusal never chmods them.
 for my $file_mode (0660,0664) {
     my $root=project(sprintf('shared-mode-%o',$file_mode)); my $old_ref=save($root,'Shared title');
     chmod 0775,"$root/.loomy","$root/.loomy/logs" or die;
     my @shared=(file($root),"$root/.loomy/project-id",map {"$root/.loomy/logs/$_"} qw(content-policy.conf content-policy.lock display-context.lock));
     chmod $file_mode,@shared or die;
-    ok(save($root,'Shared append',target_id=>'agent2'),sprintf('owned %04o files and 0775 directories permit saving',$file_mode));
-    ok(resolved($root,$old_ref),sprintf('owned %04o label store preserves earlier resolution',$file_mode));
-    is(Loomy::ContentPolicy::policy_snapshot($root)->{valid},1,'read-only policy snapshot accepts the same shared modes');
-    is_deeply([map {(stat($_))[2]&0777} @shared],[($file_mode)x@shared],'using shared files never chmods historical objects');
+    denied(sprintf('group-writable %04o files and 0775 directories refuse saving',$file_mode),sub {save($root,'Shared append',target_id=>'agent2')});
+    is(Loomy::ContentPolicy::policy_snapshot($root)->{valid},0,'read-only policy snapshot fails closed on the same modes');
+    is_deeply([map {(stat($_))[2]&0777} @shared],[($file_mode)x@shared],'refusing shared files never chmods historical objects');
 }
 for my $part ('.loomy','.loomy/logs') {
     my $root=project($part eq '.loomy' ? 'world-parent' : 'world-logs');

@@ -156,7 +156,7 @@ for my $field ('identity','policy') {
     chmod 0775,"$root/.loomy","$root/.loomy/logs" or die;
     chmod 0664,"$root/.loomy/project-id","$root/.loomy/logs/content-policy.conf" or die;
     my $p=readonly('group-writable snapshot',$root,sub {Loomy::ContentPolicy::policy_snapshot($root)});
-    ok($p->{valid} && $p->{private_results} eq 'on','0664 files and 0775 directories retain valid read-only grants');
+    ok(!$p->{valid} && $p->{private_results} eq 'off','0664 files and 0775 directories fail closed (R1 private-group and 0600 rules win over the R2 T5 group-writable relaxation)');
 }
 for my $attack (qw(loomy-mode logs-mode logs-symlink loomy-symlink)) {
     my $root=project("directory-$attack",1,{private_results=>'on'});

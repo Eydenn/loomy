@@ -46,8 +46,10 @@ FILE="$(ai_journal_file "$ROOT")"
 [[ -f "$FILE" ]] || { t "No log in this project (%s)." "${FILE/#$HOME/~}" >&2; echo >&2; exit 1; }
 
 # Selected events: the whole history (archives included) from --since; the last N without --since.
+# The canonical encoder (strict event schema) does not keep "ts" first: select by the field, not by the line start.
+since_filter() { awk -v s="$SINCE" 'match($0, /"ts":"[0-9TZ:.+-]*"/) { if (substr($0, RSTART + 6, length(s)) >= s) print }'; }
 events() {
-  if [[ -n "$SINCE" ]]; then ai_journal_all "$ROOT" | ai_journal_canonical | awk -v s="\"ts\":\"$SINCE" 'substr($0, 2, length(s)) >= s'
+  if [[ -n "$SINCE" ]]; then ai_journal_all "$ROOT" | ai_journal_canonical | since_filter
   else ai_journal_all "$ROOT" | ai_journal_canonical | tail -n "$N"; fi
 }
 
@@ -62,7 +64,7 @@ if (( CSV )); then
   perl "$SCRIPT_DIR/lib/content-export.pl" check "$ROOT" structural
   # Project before canonical accounting; unknown nested data never reaches its readers.
   if [[ -n "$SINCE" ]]; then
-    perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical | awk -v s="\"ts\":\"$SINCE" 'substr($0, 2, length(s)) >= s'
+    perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical | since_filter
   else
     perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical
   fi | perl "$SCRIPT_DIR/lib/content-export.pl" csv "$ROOT"

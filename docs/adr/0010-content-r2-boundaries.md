@@ -332,3 +332,25 @@ Later steps reuse the reserved EN/FR block and add exact `EN<TAB>FR` keys; the
 final step adopts the standalone contract suite in the full runner, wires collector
 admission and updates release/privacy disclosures. Passing the contract suite is contract evidence, not proof
 that unimplemented checkpoint, provider, collector or scratch writers are safe.
+
+## Export boundary notes (R2 T4)
+
+Exports (`log --raw`, `--csv`, `report`, `stats`, `feedback`) read the project through the noncreating
+policy/identity snapshot and project every row structurally by default, even under an existing legacy grant.
+Reading never creates an identity, a policy or a file; a missing or invalid identity fails closed.
+
+Grant semantics of `log --raw --legacy-excerpts`: the flag consumes an existing same-project grant, or a real,
+guarded human confirmation. That confirmation is held in memory only and is bound to the project identity and
+policy generation; it is never persisted just because a flag was given. Restrictions (`TASKS=0`, denied sources)
+win at every emitted row. Only the five per-type approved bounded excerpt fields are kept, Unicode is
+JSON-escaped.
+
+Accepted limits, recorded rather than fixed:
+
+- `log --raw -n 20000` costs about 6x the pre-R2 path (about 1.18 s): the structural projector and `JSON::PP`
+  bound the throughput. Smaller windows stay within the old budget.
+- `log --follow` detects a rewrite of already-consumed bytes through a transient digest of the consumed prefix;
+  a growing rewrite confined to the middle of a very large file can be missed until the prefix changes. The digest
+  is never persisted or exported.
+- Report and stats keep local, human-readable project names and titles on the terminal; the explicit Markdown
+  report carries only project and task IDs and approved figures.

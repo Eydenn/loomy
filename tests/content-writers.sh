@@ -325,6 +325,7 @@ pid=12345; child=12345; scope=subagent; agent=reviewer; signal=TERM; signal_json
 duration=12; DURATION=12; T_IN=10; T_CACHED=2; T_CWRITE=1; T_OUT=4
 COST=0.01; COST_SRC=reported; CHANGED=2; CHANGED_FILES_JSON='["PRIVATE_PATH"]'
 family=codex; resume=1792972860; RESULT=ok; result=ok; started=1792972788
+BRIDGE_FAMILY=codex; source=estimate; id_unused=1
 tin=10; tcw=1; tcr=2; tout=4; n=1; cost=0.01; tw5=3; tw1=2
 quota_window=5h; used_percent=92; name=fixture-skill; fromlock=1; an=PRIVATE_ANALYSIS; reason=PRIVATE_REASON; reason_code=quota
 ts=2026-10-26T00:00:00Z; launcher=desktop; rc=0; m=claude; a=codex; dur=12
@@ -334,6 +335,7 @@ FORMAT_JSON=',"format":"structured","outcome":"partial","review":"incomplete"'
 LOOMY_PARENT_ID=d179297270012345; LOOMY_PARENT_SESSION=fixture-parent
 LOOMY_PARENT_AGENT=fixture-agent; LOOMY_ATTEMPT=d179297280012345; LOOMY_REQUESTED_MODEL=gpt-6-luna
 body='"id":"d179297280012345","bridge":"codex","family":"codex","role":"reviewer","model":"gpt-6-luna","effort":"max"'
+BODY="$body"; STARTED=1792972788
 set -- "$ROOT" "$id" codex reviewer codex "$model" max read-only PRIVATE_TASK 1 model PRIVATE_WHY
 '''
 chunks, templates = [setup], []
@@ -356,9 +358,9 @@ for path in sorted((repo/'scripts').rglob('*.sh')):
                     chunks += [f'PH_TYPE={phase}; PHASE_ARG={value}; src={source}; fromlock="{fromlock}"\n{extra}\n{expression}\n']
 assert collections.Counter(path for path,line in templates)=={
     'scripts/lib/failover.sh':2,'scripts/lib/journal.sh':3,'scripts/lib/launch.sh':5,
-    'scripts/lib/skills.sh':2,'scripts/lib/usage.sh':4,'scripts/loomy-context.sh':2,
-    'scripts/loomy-delegate-claude.sh':2,'scripts/loomy-delegate-codex.sh':2,
-    'scripts/loomy-start.sh':2,'scripts/loomy-status.sh':1}, 'shell constructor census drift (addition/removal)'
+    'scripts/lib/skills.sh':2,'scripts/lib/usage.sh':5,'scripts/loomy-context.sh':2,
+    'scripts/loomy-delegate-claude.sh':1,'scripts/loomy-delegate-codex.sh':1,
+    'scripts/loomy-local-writer.sh':2,'scripts/loomy-start.sh':2,'scripts/loomy-status.sh':1}, 'shell constructor census drift (addition/removal)'
 chunks.append('loomy_cli_bridge_start "$ROOT" "$id" codex reviewer codex "$model" max read-only PRIVATE_TASK 1 model PRIVATE_WHY')
 capture = work/'templates.jsonl'
 run(['/bin/bash','-c','\n'.join(chunks)], env=dict(os.environ,REPO=str(repo),WORK=str(work),CAPTURE=str(capture)))

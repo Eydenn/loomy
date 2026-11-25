@@ -423,7 +423,7 @@ if bash -c 'source "$1/scripts/lib/privacy.sh"; HOME="$3" XDG_CONFIG_HOME= XDG_C
 for lang in en fr; do
   r="$(LOOMY_LANG=$lang bash -c 'source "$1/scripts/lib/ui.sh"; source "$1/scripts/lib/privacy.sh"; for k in D F "write:companion lock busy: x" "write:companion lock refused: x" "write:companion lock failed: No locks available" "write:companion record file refused: x" nobase; do _privacy_record_why "$k" "/some dir"; printf "%s\n--\n" "$PRIVACY_RECORD_WHY"; done' _ "$REPO" 2>&1)"
   printf '%s\n' "$r" >"$OUT"
-  if [[ "$(grep -c '^--$' <<<"$r")" == 7 && "$r" == *"chmod 700 /some dir"* && "$r" == *"No locks available"* && "$r" != *"companion lock"* ]]; then ok "record refusals are translated and name the folder and the fix ($lang)"; else ko "record refusal reasons ($lang)"; fi
+  if [[ "$(grep -c '^--$' <<<"$r")" == 7 && "$r" == *"chmod 700 '/some dir'"* && "$r" == *"No locks available"* && "$r" != *"companion lock"* ]]; then ok "record refusals are translated and name the folder and the fix ($lang)"; else ko "record refusal reasons ($lang)"; fi
 done
 # loomy_xdg_set: a caller's target may be called v or b.
 r="$(bash -c 'set -u; source "$1/scripts/lib/xdg.sh"; export HOME=/h XDG_CONFIG_HOME= XDG_CACHE_HOME=; loomy_xdg_set v config x/y; loomy_xdg_set b cache z; printf "%s %s" "$v" "$b"' _ "$REPO" 2>&1)"

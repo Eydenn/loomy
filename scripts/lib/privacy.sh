@@ -282,10 +282,10 @@ privacy_companion_record() {
 # _privacy_record_why <kind> [path]: PRIVACY_RECORD_WHY as translated lines that name the folder and the fix. kind: nobase, D (folder
 # not usable), F (a record file refused), or "write:<companion.pl error text>" (lock refused, busy, failed, record file refused).
 _privacy_record_why() {
-  local kind="$1" p="${2:-}" e
+  local kind="$1" p="${2:-}" e sq="'"
   case "$kind" in
     nobase) PRIVACY_RECORD_WHY="$(t 'No absolute folder for %s: records are not saved' XDG_CONFIG_HOME; echo; t 'set HOME to an absolute path, or %s to an absolute path' XDG_CONFIG_HOME)" ;;
-    D) PRIVACY_RECORD_WHY="$(t 'Cannot use %s: it must be a real folder of yours. Run: chmod 700 %s' "$p" "$p")" ;;
+    D) PRIVACY_RECORD_WHY="$(t 'Cannot use %s: it must be a real folder of yours. Run: chmod 700 %s' "$p" "$sq${p//$sq/$sq\\$sq$sq}$sq")" ;;
     F) PRIVACY_RECORD_WHY="$(t 'A record file in %s is linked, not yours, writable or too large: move it aside, then run loomy privacy adopt again' "$p")" ;;
     write:*)
       e="${kind#write:}"

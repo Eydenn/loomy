@@ -20,7 +20,7 @@ if [[ "${1:-}" == --desktop ]]; then
   { printf 'claude'; printf '\t%s' "$@"; printf '\n'; } >>"$STUB_LOG"
   printf '%s\n' 'DESKTOP_STDERR_CANARY' >&2
 fi
-exec "$STUB_RESUME_CLAUDE" "$@"
+exec bash "$STUB_RESUME_CLAUDE" "$@"
 STUB
 chmod +x "$WORK/stubs/"*
 export LOOMY_TEST_ORIGINAL_STUBS="$LOOMY_TEST_STUBS"
@@ -64,7 +64,8 @@ log="$ROOT/.loomy/logs/diagnostics-v1/desktop-resume.jsonl"
 check 'Claude detached resume arguments' grep -qx $'claude\t--desktop\t--resume\t88888888-8888-8888-8888-888888888888' "$STUB_LOG"
 check 'resume receipt is 0600' perl -e 'die unless ((stat($ARGV[0]))[2]&0777)==0600' "$log"
 check 'resume receipt contains only structural diagnostic fields' perl -MJSON::PP -e 'while (<>) {my $r=decode_json($_); die unless join(",",sort keys %$r) eq join(",",sort qw(ts component stage tool version exit_code error_code duration_s retry_count)); die unless $r->{component} eq "desktop-resume" && $r->{exit_code}==0 && $r->{error_code} eq "none"; die if /CANARY|--desktop|--resume|88888888/}' "$log"
-check 'historical diagnostic remains unchanged and unchmodded' perl -e 'my $p=shift; open my $f,"<",$p or die; local $/; die unless <$f> eq "HISTORICAL_DIAGNOSTIC_CANARY\n" && ((stat($p))[2]&0777)==0644' "$ROOT/.loomy/logs/desktop-resume.historical"
+# Bytes are never rewritten; the shared journal preparation (0.17 privacy rule) makes old logs private. Preserving historical modes is the shared-journal ticket (R2-T1).
+check 'historical diagnostic bytes remain unchanged' perl -e 'my $p=shift; open my $f,"<",$p or die; local $/; die unless <$f> eq "HISTORICAL_DIAGNOSTIC_CANARY\n" && ((stat($p))[2]&0777)==0600' "$ROOT/.loomy/logs/desktop-resume.historical"
 check 'Claude resume uses no new-session URL' bash -c '! grep -q "claude://" "$1"' _ "$STUB_LOG"
 export STUB_APP_VERSION=2.1.284
 check 'old Claude CLI fallback' start --app

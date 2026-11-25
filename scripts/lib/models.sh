@@ -657,9 +657,11 @@ ai_result_json_stdin() {
         $field=uc $1; $s=$2; $seen{$field}=1;
       }
       if (length($field)) {
+        # Decoded like the former -CS reader: \x{e9} then matches an uppercase accent, and \s the Unicode spaces.
+        utf8::decode($s);
         $s =~ s/^[ \t]*[-*](?:[ \t]+|$)//;
-        $s =~ s/^[ \t]*(?:(?:none|no[ \t]+findings?|aucun(?:e|[ \t]+d\xc3\xa9faut)?|rien|n\/a)[.!]?|-)?[ \t]*$//i;
-        $s =~ s/(?:\s|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80)+//g;
+        $s =~ s/^[ \t]*(?:(?:none|no[ \t]+findings?|aucun(?:e|[ \t]+d\x{e9}faut)?|rien|n\/a)[.!]?|-)?[ \t]*$//i;
+        $s =~ s/\s+//g;
         $content{$field}=1 if length($s) || $overflow;
       }
       $overflow=0; $scan="";

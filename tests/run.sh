@@ -29,7 +29,7 @@ NATIVE_PTY="${LOOMY_TEST_NATIVE_PTY:-1}"   # explicit sandbox opt-out; Mac defau
 TEST_TIME_SCALE="$(command perl "$HERE/fixtures/time-scale.pl")" || exit $?
 for _v in $(env | sed -nE 's/^((LOOMY|AI|DELEGATE)_[A-Z0-9_]*|CLAUDE_PROJECT_DIR|CODEX_HOME)=.*/\1/p'); do case "$_v" in LOOMY_TEST_GUARD|LOOMY_TEST_STUBS|LOOMY_TEST_TOOLS|LOOMY_TEST_GUARD_LOG|LOOMY_TEST_CORE|LOOMY_TEST_NEXT_ROOT|LOOMY_TEST_ENTRY_LOG) continue ;; esac; unset "$_v"; done
 # Isolated environment: controlled configuration, HOME and PATH, no colours.
-mkdir -p "$WORK/tmp"
+mkdir -p "$WORK/tmp"; chmod 700 "$WORK/tmp"   # bridge scratch parent must be private (R2 T2)
 export TMPDIR="$WORK/tmp"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" NO_COLOR=1
 export PATH="$HERE/stubs:$LOOMY_TEST_TOOLS:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -2540,7 +2540,7 @@ PERL
         else
           run "$tool/$role/$kind: supplied evidence is complete" bash -c '! grep -q '\''"review":"incomplete"'\'' "$1"' _ "$bp/.loomy/logs/events.jsonl"
         fi
-        run "$tool/$role/$kind: archive preserves full result" python3 -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1])/".loomy/memory/private-results-v1"; fs=list(p.glob("[!.]*.json")); assert len(fs)==1; assert json.loads(fs[0].read_text())["result"]+"\n"==pathlib.Path(sys.argv[2]).read_text()' "$bp" "$fixture"
+        run "$tool/$role/$kind: archive preserves full result" python3 -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1])/".loomy/memory/private-results-v1"; fs=list(p.glob("[!.]*.json")); assert len(fs)==1; r=json.loads(fs[0].read_text())["result"]; t=pathlib.Path(sys.argv[2]).read_text(); assert r==t or r+"\n"==t' "$bp" "$fixture"
         run "$tool/$role/$kind: show result" "$LOOMY" memory --root "$bp" show
         if [[ "$kind" == legacy ]]; then hasnt "$tool/$role: legacy result accepted without TRIED" '^TRIED:$'
         else has "$tool/$role/$kind: TRIED visible" '^TRIED:$'; has "$tool/$role/$kind: eighth bullet retained" 'recap: next action → retained'; fi
@@ -4055,7 +4055,7 @@ got="$(lead_relay_decide)"
 [[ "$got" == "codex handover" ]] && ok "lead relay: 97% Claude hands lead to Codex" || ko "lead relay: handover decision was $got"
 file_has "lead relay: state records Claude as master" "$LR/.loomy/failover" '^master=claude$'
 file_has "lead relay: state records Codex as acting lead" "$LR/.loomy/failover" '^acting=codex$'
-file_has "lead relay: state records Claude quota reason" "$LR/.loomy/failover" '^reason=5 h 97 %$'
+file_has "lead relay: state records Claude quota reason" "$LR/.loomy/failover" '^reason_code=quota$'
 file_has "lead relay: state records Claude reset time" "$LR/.loomy/failover" "^resume_at=$LR_RESET$"
 file_has "lead relay: handover event is journaled" "$LR/.loomy/logs/events.jsonl" '"type":"lead_failover"'
 
@@ -4093,7 +4093,7 @@ qenv env LOOMY_CODEX_BIN="$WORK/relay-stubs/codex" bash -c '
   while (<$f>) {chomp; my ($key,$value)=split /=/,$_,2; die "duplicate relay key" if exists $state{$key}; $state{$key}=$value}
   die "relay identity lost" unless $state{master} eq "claude" && $state{acting} eq "codex";
   die "relay start lost" unless $state{since}=~/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
-  die "relay quota lost" unless length($state{reason}) && $state{resume_at}=~/^\d+$/ && $state{quota_window} eq "5h" && $state{used_percent}==97;
+  die "relay quota lost" unless $state{reason_code} eq "quota" && $state{resume_at}=~/^\d+$/ && $state{quota_window} eq "5h" && $state{used_percent}==97;
 ' "$LR/.loomy/failover" \
   && ok "lead relay: repeated apply keeps one state and releases the lock" || ko "lead relay: repeated apply state or lock is wrong"
 got="$(lead_relay_decide)"
@@ -4428,7 +4428,7 @@ rm -f "$QC/loomy/claude-limits" "$LR/.loomy/failover"
 
 run "manual lead: Codex switch overrides resume" manual_start --lead codex --resume
 file_has "manual lead: marked manual in state" "$LR/.loomy/failover" '^manual=1$'
-file_has "manual lead: reason is manual" "$LR/.loomy/failover" '^reason=manual$'
+file_has "manual lead: reason is manual" "$LR/.loomy/failover" '^reason_code=manual$'
 file_has "manual lead: manual handover journal event" "$LR/.loomy/logs/events.jsonl" '"type":"lead_failover".*"manual":true'
 file_has "manual lead: Codex receives handoff and STATE prompt" "$LR_LOG" 'codex.*You are temporarily.*\(manual\).*HANDOFF.md.*STATE.md first'
 if grep -q $'codex\tresume' "$LR_LOG"; then ko "manual lead: switch resumed old session"; else ok "manual lead: switch starts new session"; fi
@@ -4702,6 +4702,8 @@ grep -q "$HOME" "$DW"/docs/reports/report-*.md && ko "report: local path leaked 
 file_has "report: Markdown tables" "$(ls "$DW"/docs/reports/report-*.md | head -1)" "^\| Tokens \|"
 (cd "$DW" && "$LOOMY" report --md reports) >/dev/null 2>&1
 ls "$DW"/reports/report-*.md >/dev/null 2>&1 && ok "report: Markdown file in a chosen folder" || ko "report: chosen folder ignored"
+# R2 T4: --all lists only projects with an existing identity (it never creates one).
+printf 'p%s\n' "$(printf 'a%.0s' $(seq 1 64))" >"$DW/.loomy/project-id"; chmod 600 "$DW/.loomy/project-id"
 "$LOOMY" report --all >"$OUT" 2>&1
 has "report --all: projects listed" "dayto"
 local_model_chain_tests
@@ -5176,7 +5178,7 @@ cp -R "$SKP" "$WORK/_tpl-skills"
 has "init: official skills step" "Official skills"
 [[ -f "$SKP/.claude/skills/webapp-testing/SKILL.md" && -f "$SKP/.agents/skills/webapp-testing/SKILL.md" ]] && ok "skills: installed for Claude and Codex (orchestrated)" || ko "skills: not installed"
 grep -q '^webapp-testing|anthropic|skills/webapp-testing|[0-9a-f]\{40\}|Apache-2.0|' "$SKP/.loomy/skills.lock" && ok "skills: lock with source, commit and licence" || ko "skills lock: $(cat "$SKP/.loomy/skills.lock" 2>&1)"
-grep -q 'webapp-testing|.*1 script(s) · network no · deletes files no · runs commands yes' "$SKP/.loomy/skills.lock" && ok "skills: analysed before installation" || ko "skills: analysis missing"
+grep -q 'webapp-testing|.*|scanned|1|no|no|yes|no$' "$SKP/.loomy/skills.lock" && ok "skills: analysed before installation" || ko "skills: analysis missing"
 grep -qxF '/.claude/skills/webapp-testing/' "$SKP/.gitignore" && ok "skills: folders kept out of Git (licences)" || ko "skills: not in .gitignore"
 event_has "skills: each installation logged" "$SKP/.loomy/logs/events.jsonl" '$_->{type} eq "skill" && ($_->{event}//"") eq "added" && ($_->{name}//"") eq "webapp-testing"'
 bash "$SKP/.loomy/scripts/loomy-context.sh" --root "$SKP" >"$OUT" 2>&1

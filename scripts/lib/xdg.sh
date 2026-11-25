@@ -38,3 +38,20 @@ loomy_mkdir_private() {
   [[ "$parent" == "$d" ]] || loomy_mkdir_private "$parent" || return 1
   mkdir -m 700 "$d" 2>/dev/null || [[ -d "$d" ]]
 }
+# loomy_xdg_set <var> <kind> <relative>: like loomy_xdg_path but assigns to the variable <var> without a subshell (for hot paths
+# such as the prompt hook, where a fork per call is measurable).
+loomy_xdg_set() {
+  local v b
+  case "${2:-}" in
+    config) v="${XDG_CONFIG_HOME:-}"; b=.config ;;
+    cache) v="${XDG_CACHE_HOME:-}"; b=.cache ;;
+    state) v="${XDG_STATE_HOME:-}"; b=.local/state ;;
+    *) printf -v "$1" '%s' "/dev/null/loomy-xdg-unavailable/$3"; return 1 ;;
+  esac
+  if [[ "$v" != /* ]]; then
+    if [[ "${HOME:-}" == /* ]]; then v="$HOME/$b"; else printf -v "$1" '%s' "/dev/null/loomy-xdg-unavailable/$3"; return 1; fi
+  fi
+  while [[ "$v" == */ ]]; do v="${v%/}"; done
+  if [[ -z "$v" ]]; then printf -v "$1" '%s' "/dev/null/loomy-xdg-unavailable/$3"; return 1; fi
+  printf -v "$1" '%s' "$v/$3"
+}

@@ -77,12 +77,14 @@ if [[ "$fp_hook" == "prompt" ]]; then
   [[ "$p_mode" == "ORCHESTRATED" && "${p_acting:-$p_lead}" != "codex" ]] && p_orch=1
   # Lead relay (see lib/failover.sh): only worth the libraries when a relay is active or the Claude quota is high
   # (cheap look at the saved limits, 50 % as a loose floor: the real threshold is checked by lf_prompt_notice).
-  p_try=0
+  p_try=0; fp_lim=""
+  # shellcheck source=lib/xdg.sh
+  source "$SCRIPT_DIR/lib/xdg.sh"   # the prompt path sources no model library: this is the one place it gets the XDG rule
   if [[ -f "$P_ROOT/.loomy/failover" ]]; then p_try=1
-  elif [[ -r "$(loomy_xdg_path config "loomy/claude-limits")" ]]; then
+  elif loomy_xdg_set fp_lim config "loomy/claude-limits"; [[ -r "$fp_lim" ]]; then
     while IFS= read -r fp_line; do
       case "$fp_line" in *_pct=*) fp_v="${fp_line#*=}"; if [[ "$fp_v" =~ ^[0-9]+$ ]] && (( fp_v >= 50 )); then p_try=1; fi ;; esac
-    done <"$(loomy_xdg_path config "loomy/claude-limits")"
+    done <"$fp_lim"
   fi
   (( p_unfinished || p_orch || p_try )) || exit 0
   # shellcheck source=lib/i18n.sh

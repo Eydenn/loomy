@@ -409,6 +409,8 @@ check(cache.read_text() == custom_line, 'installer captures an ordinary custom s
 near_match = fixtures / 'near/scripts/loomy-statusline.sh'
 near_match.parent.mkdir(parents=True, mode=0o700)
 near_match.write_text((repo / 'scripts/loomy-statusline.sh').read_text())
+(near_match.parent / 'lib').mkdir(mode=0o700)
+(near_match.parent / 'lib/xdg.sh').write_text((repo / 'scripts/lib/xdg.sh').read_text())   # an installed status line always has its lib (it fails closed without)
 for risky in (f'bash {near_match}', 'printf CUSTOM; # loomy-statusline.sh is user documentation',
               'bash /old/ai-statusline.sh'):
     put(global_settings, {'statusLine': {'type': 'command', 'command': risky}})

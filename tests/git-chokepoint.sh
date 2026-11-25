@@ -397,6 +397,17 @@ rm -rf "$WORK/mk"; mkdir -p "$WORK/mk"; chmod 775 "$WORK/mk"
 if [[ "$(mode_of "$WORK/mk")" == 775 && "$(mode_of "$WORK/mk/a")" == 700 && "$(mode_of "$WORK/mk/a/loomy")" == 700 && "$(mode_of "$WORK/mk/a/loomy/deep")" == 700 ]]; then ok 'loomy_mkdir_private: new levels 0700 under umask 002, the existing base is left alone'; else ko 'loomy_mkdir_private modes'; fi
 ( umask 002; printf '{"rate_limits":{"five_hour":{"used_percentage":10,"resets_at":4102444800}}}' | env XDG_CONFIG_HOME="$WORK/mk/cfg" HOME="$WORK/home" bash "$REPO/scripts/loomy-statusline.sh" >/dev/null 2>&1 )
 if [[ -d "$WORK/mk/cfg/loomy" && "$(mode_of "$WORK/mk/cfg/loomy")" == 700 ]]; then ok 'statusline creates ~/.config/loomy as 0700 under umask 002'; else mode_of "$WORK/mk/cfg/loomy" >"$OUT" 2>&1; ko 'statusline created the config folder wide'; fi
+# D5-6: every entry script that uses the XDG helpers sources a library that defines them (directly or through ui/models/config/...)
+# before its first use; the fast prompt hook and the status line source xdg.sh itself.
+bad=""
+for f in "$REPO"/scripts/loomy-*.sh "$REPO"/bin/loomy; do
+  [[ "${f##*/}" != loomy-tree.sh ]] || continue   # its one use sits in a function body that runs after the libraries, which are sourced at the end of the file
+  first="$(grep -n 'loomy_xdg_\(path\|base\|set\)\|loomy_mkdir_private' "$f" | grep -v '^[0-9]*:[[:space:]]*#' | head -1 | cut -d: -f1)"; [[ -n "$first" ]] || continue
+  src="$(grep -n '^[[:space:]]*source .*lib/\(xdg\|ui\|models\|config\|i18n\|privacy\|usage\|skills\|repair\|upkeep\)\.sh' "$f" | head -1 | cut -d: -f1)"
+  { [[ -n "$src" ]] && (( src < first )); } || bad="$bad ${f##*/}"
+done
+printf '%s\n' "$bad" >"$OUT"
+if [[ -z "${bad// /}" ]]; then ok 'every entry script sources the XDG helpers before using them'; else ko 'an entry script uses the XDG helpers without sourcing them'; fi
 # record file: tricky paths, permissions, exact compare
 CPL="$REPO/scripts/lib/companion.pl"; RF="$WORK/recs/loomy/companions"
 mkdir -p "$WORK/recs/a" "$WORK/recs/a2" "$WORK/recs/tab"$'\t'"x" "$WORK/recs/nl"$'\n'"x"

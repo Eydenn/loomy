@@ -539,7 +539,8 @@ ask_all() {
           # A repository with that name may already exist: never overwritten, the user chooses.
           local info; info="$(gh repo view "$GH_USER/$REPO_NAME" --json visibility,isEmpty,defaultBranchRef --jq '.visibility + " " + (.isEmpty|tostring) + " " + (.defaultBranchRef.name // "main")' 2>/dev/null || true)"
           [[ -n "$info" ]] || break
-          local ex_vis ex_empty ex_base ex_state; read -r ex_vis ex_empty ex_base <<<"$info"
+          local ex_vis ex_empty ex_base ex_state
+          read -r ex_vis ex_empty ex_base < <(builtin printf '%s\n' "$info")
           if [[ "$ex_empty" == "true" ]]; then ex_state="$(t "empty")"; else ex_state="$(t "already has commits")"; fi
           UI_LABEL="$(t "Existing repository")"
           choose_coded REPO_EXISTING "$(t "The repository %s already exists (%s, %s). What now?" "$GH_USER/$REPO_NAME" "$(printf '%s' "$ex_vis" | tr '[:upper:]' '[:lower:]')" "$ex_state")" "rename" \
@@ -650,15 +651,9 @@ trait_check() {
 
 # plan_skills: SK_PLAN gets the official skills whose condition matches these answers (one per line).
 plan_skills() {
-  local tmpd
   SK_PLAN=""
   [[ "$(skills_policy)" == off ]] && return 0
-  tmpd="$(mktemp -d "${TMPDIR:-/tmp}/loomy-plan.XXXXXX")" || return 0
-  # shellcheck disable=SC2174 # -m on the final directory only is intended
-  mkdir -p -m 0755 "$tmpd/.loomy"
-  printf -- '---\ntype: %s\ntraits: "%s"\ndetail1: "%s"\n---\n' "$TYPE" "$TRAITS" "$DETAIL1" >"$tmpd/.loomy/brief.md"
-  SK_PLAN="$(skills_auto_for "$tmpd")"
-  rm -rf "$tmpd"
+  SK_PLAN="$(skills_auto_for_values "$TYPE" "$TRAITS" "$DETAIL1")"
   return 0
 }
 
@@ -741,7 +736,7 @@ show_recap() {
   plan_skills
   if [[ -n "$SK_PLAN" ]]; then
     ui_rail_group "$(t "Official skills")" "$( [[ "$(skills_policy)" == auto ]] && t "installed during the setup, analysed first" || t "suggested: loomy skills add <name>")"
-    while IFS= read -r c; do [[ -n "$c" ]] && ui_rail_kvw "$c" "$(skills_line "$c" | cut -d'|' -f8)"; done <<<"$SK_PLAN"
+    while IFS= read -r c; do [[ -n "$c" ]] && ui_rail_kvw "$c" "$(skills_line "$c" | cut -d'|' -f8)"; done < <(builtin printf '%s\n' "$SK_PLAN")
     ui_rail ""
   fi
   compute_recos
@@ -1024,7 +1019,7 @@ if [[ -n "$SK_PLAN" && "$(skills_policy)" == auto ]]; then
   while IFS= read -r sk; do
     [[ -n "$sk" ]] || continue
     if skills_install "$TARGET" "$sk" "$(t "project %s: %s" "$TYPE" "$(skills_line "$sk" | cut -d'|' -f8)")"; then sk_ok="${sk_ok:+$sk_ok, }$sk"; else sk_ko="${sk_ko:+$sk_ko, }$sk"; fi
-  done <<<"$SK_PLAN"
+  done < <(builtin printf '%s\n' "$SK_PLAN")
   if [[ -z "$sk_ko" ]]; then ui_step_done $st ok "$(t "Official skills")" "$sk_ok"
   else ui_step_done $st warn "$(t "Official skills")" "$(t "installed: %s · not installed: %s (loomy skills add)" "${sk_ok:-—}" "$sk_ko")"; fi
   st=$(( st + 1 ))

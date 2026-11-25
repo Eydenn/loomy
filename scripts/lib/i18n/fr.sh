@@ -2672,5 +2672,16 @@ _t_fr() {
     'Execution stream failed safely.') _T='Le flux d’exécution a été interrompu de façon sûre.' ;;
     'Hint: TMPDIR, when set, must be a private (0700), local, ACL-free directory outside the project.') _T='Astuce : TMPDIR, s’il est défini, doit être un dossier privé (0700), local, sans ACL et hors du projet.' ;;
     'Provider output could not be parsed; complete output unavailable.') _T='La sortie du fournisseur n’a pas pu être analysée ; sortie complète indisponible.' ;;
+    'Diagnostic receipt could not be saved.') _T='Le reçu de diagnostic n’a pas pu être enregistré.' ;;
+    'Feedback triage unavailable: issues exceed the 1 MiB memory limit.') _T='Tri des retours indisponible : les tickets dépassent la limite de mémoire de 1 Mio.' ;;
+    'Feedback triage unavailable: issues could not be read.') _T='Tri des retours indisponible : les tickets n’ont pas pu être lus.' ;;
+    'Feedback suggestions unavailable: output exceeds the memory limit or could not be captured; using neutral replies.') _T='Suggestions de réponse indisponibles : la sortie dépasse la limite de mémoire ou n’a pas pu être récupérée ; des réponses neutres sont proposées.' ;;
+    'Screen output exceeds the display limit (%s bytes); run the command directly.') _T='La sortie dépasse la limite d’affichage (%s octets) ; lance la commande directement.' ;;
+    'Screen output contains unsupported binary data; run the command directly.') _T='La sortie contient des données binaires non prises en charge ; lance la commande directement.' ;;
+    'Screen output could not be captured safely; run the command directly.') _T='La sortie n’a pas pu être récupérée de façon sûre ; lance la commande directement.' ;;
+    'Assessment unavailable: filename census exceeds its in-memory limits.') _T='Évaluation indisponible : l’inventaire des fichiers dépasse les limites de mémoire.' ;;
+    'Assessment unavailable: filename census could not be read.') _T='Évaluation indisponible : l’inventaire des fichiers n’a pas pu être lu.' ;;
+    'Assessment unavailable: project metadata exceeds its in-memory limits.') _T='Évaluation indisponible : les métadonnées du projet dépassent les limites de mémoire.' ;;
+    'Assessment unavailable: project metadata could not be read.') _T='Évaluation indisponible : les métadonnées du projet n’ont pas pu être lues.' ;;
   esac
 }

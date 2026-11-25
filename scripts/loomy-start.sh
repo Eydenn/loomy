@@ -15,6 +15,8 @@
 # Every provider launch uses the shared guard, policy and lifecycle boundary.
 # shellcheck source=lib/launch.sh
 source "${BASH_SOURCE[0]%/*}/lib/launch.sh"
+# shellcheck source=lib/diagnostics.sh
+source "${BASH_SOURCE[0]%/*}/lib/diagnostics.sh"
 
 # Private watch launcher; deletes itself when started.
 watch_script() {
@@ -25,15 +27,15 @@ watch_script() {
   chmod u+x "$f"; echo "$f"
 }
 
-# url_encode <text>: percent-encoded for a URL query.
+# url_encode: stdin bytes, percent-encoded for a URL query.
 url_encode() {
-  perl -e 'use bytes; my $s=$ARGV[0]; $s =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X",ord($1))/ge; print $s' "$1"
+  perl -e 'use bytes; while (1) {my $n=read(STDIN,my $s,65536); exit 1 unless defined $n; last unless $n; $s =~ s/([^A-Za-z0-9_.~-])/sprintf("%%%02X",ord($1))/ge; print $s or exit 1} close STDOUT or exit 1'
 }
 
 # open_in_app: the desktop app on this project (deep links the apps declare themselves), then live tracking in a
 # Terminal window. The app can't open its own terminal panel on loomy watch: the window stands next to it.
 open_in_app() {
-  local url w session="" resume_rc=0 version log
+  local url w session="" resume_rc=0 version started desktop_rc error
   loomy_cli_check "$TOOL" lead "$MODEL" || return $?
   if [[ "$(uname -s)" != Darwin ]]; then ui_warn "$(t "Desktop apps: macOS only")" "$(t "opening in the terminal")"; return 1; fi
   if [[ "$TOOL" == codex && "${CODEX_THREAD_RESOLVED:-0}" == 1 ]]; then session="$CODEX_THREAD"
@@ -43,8 +45,10 @@ open_in_app() {
     return 3
   fi
   local ep ef
-  ep="$(url_encode "$PROMPT")"; ef="$(url_encode "$ROOT")"
-  [[ -n "$ep" && -n "$ef" ]] || { ui_warn "$(t "The app link could not be built")" "$(t "opening in the terminal")"; return 1; }
+  if ! ep="$(printf '%s' "$PROMPT" | url_encode)" ||
+     ! ef="$(printf '%s' "$ROOT" | url_encode)" || [[ -z "$ep" || -z "$ef" ]]; then
+    ui_warn "$(t "The app link could not be built")" "$(t "opening in the terminal")"; return 1
+  fi
   if [[ "$TOOL" == codex ]]; then
     if [[ -n "$session" ]]; then url="codex://threads/$session"; else url="codex://threads/new?prompt=$ep"; fi
   else
@@ -53,11 +57,13 @@ open_in_app() {
     if [[ -n "$session" && -n "$version" ]] && ai_version_ge "$version" 2.1.285; then
       # shellcheck disable=SC2174 # -m on the final directory only is intended
       mkdir -p -m 0755 "$ROOT/.loomy"
-      if ai_journal_gate "$ROOT"; then mkdir -m 0700 "$ROOT/.loomy/logs" 2>/dev/null || true; log="$(umask 077; mktemp "$ROOT/.loomy/logs/desktop-resume.XXXXXXXX")" || return 1   # tracked runtime state: no file
-      else log=/dev/null; fi
-      if (cd "$ROOT" && loomy_cli_spawn claude lead "$MODEL" -- --desktop --resume "$session" </dev/null >"$log" 2>&1); then
+      if ai_journal_gate "$ROOT"; then mkdir -m 0700 "$ROOT/.loomy/logs" 2>/dev/null || true; fi   # tracked runtime state: no directory, no receipt
+      started=$SECONDS; desktop_rc=0; error=none
+      if (cd "$ROOT" && loomy_cli_spawn claude lead "$MODEL" -- --desktop --resume "$session" </dev/null >/dev/null 2>&1); then
         url=""
-      fi
+      else desktop_rc=$?; error=launch_failed; fi
+      loomy_diagnostic_record "$ROOT/.loomy/logs" desktop-resume resume claude "$version" "$desktop_rc" "$error" "$((SECONDS-started))" 0 || \
+        ui_warn "$(t "Diagnostic receipt could not be saved.")"
     fi
   fi
   if [[ -n "$url" ]] && ! loomy_cli_app "$TOOL" open "$url" >/dev/null 2>&1; then

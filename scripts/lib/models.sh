@@ -153,15 +153,20 @@ _ai_local_chains
 
 # A refusal of a model is temporary; quota and transport failures never poison this cache.
 ai_models_state_file() { loomy_xdg_path config "loomy/models.state"; }
-ai_model_error_class() {
-  if grep -qiE 'workspace_member_credits_depleted|credits?[_ -]*(depleted|exhausted)|insufficient[_ -]*(credits|quota)|quota.*(exceeded|exhausted|reached)|usage[_ -]*limit|rate[_ -]*limit|plan.*(exhausted|limit)|hit your (session )?limit|5[- ]hour limit reached|weekly limit reached|credit balance is too low|out of.*credits|too many requests' <<<"$1"; then
-    echo saturated
-  elif grep -qiE 'unknown model|model_not_found|model.*(not found|does not exist)|model.*may not exist|model.*not have access|not have access.*model|no access.*model|model.*no access|does not support this model|invalid model|not_found_error' <<<"$1"; then
-    echo model
-  else
-    echo other
-  fi
+# Error classification accepts a bounded stdin window; raw text never enters matcher argv.
+ai_model_error_class_stdin() {
+  perl -e '
+    my $text="";
+    while (1) { my $n=sysread(STDIN,my $chunk,65536); die "error input unavailable\n" unless defined $n; last unless $n;
+      $text.=substr($chunk,0,65536-length($text)) if length($text)<65536;
+    }
+    if ($text =~ /workspace_member_credits_depleted|credits?[_ -]*(?:depleted|exhausted)|insufficient[_ -]*(?:credits|quota)|quota.*(?:exceeded|exhausted|reached)|usage[_ -]*limit|rate[_ -]*limit|plan.*(?:exhausted|limit)|hit your (?:session )?limit|5[- ]hour limit reached|weekly limit reached|credit balance is too low|out of.*credits|too many requests/i) { print "saturated\n" }
+    elsif ($text =~ /unknown model|model_not_found|model.*(?:not found|does not exist)|model.*may not exist|model.*not have access|not have access.*model|no access.*model|model.*no access|does not support this model|invalid model|not_found_error/i) { print "model\n" }
+    else { print "other\n" }
+  '
 }
+ai_model_error_class() { printf '%s' "$1" | ai_model_error_class_stdin; }
+
 ai_model_mark() {
   local f tmp value="$2"; f="$(ai_models_state_file)"
   mkdir -p "${f%/*}" 2>/dev/null || return 0
@@ -637,32 +642,60 @@ ai_result_outcome() {
   printf '%s' "$1" | grep -oE 'STATUS:[[:space:]]*(done|partial|blocked)' | head -1 | sed 's/.*[[:space:]:]//'
 }
 
-# ai_result_json <role> <text>: structured metadata; review evidence never changes the reported outcome.
-ai_result_json() {
-  local outcome review_json
-  outcome="$(ai_result_outcome "$2")"
-  printf ',"format":"structured","outcome":"%s"' "${outcome:-unformatted}"
-  [[ -n "$outcome" ]] || return 0
-  case "$1" in reviewer|security) ;; *) return 0 ;; esac
-  review_json="$(printf '%s' "$2" | perl -CS -0777 -ne '
-    my (%fields,$field);
-    for (split /\r?\n/) {
-      s/^[ \t]*\*\*([A-Z]+)(?::\*\*|\*\*:)/$1:/i;
-      if (/^[ \t]*(STATUS|SUMMARY|FINDINGS|TRIED|FILES|CHECKS|RISKS|NEXT):[ \t]*(.*)$/i) {
-        $field=uc $1; $fields{$field}.="$2\n";
-      } elsif (defined $field) { $fields{$field}.="$_\n" }
+# Stream the answer once; metadata keeps at most 4096 normalized bytes per line.
+# Full answer bytes are independent of this bounded structural classifier.
+ai_result_json_stdin() {
+  perl -e '
+    my $role=shift; my ($field,$outcome,$summary,$line,$overflow,$scan)=("","",0,"",0,"");
+    my (%seen,%content);
+    sub finish_line {
+      my $s=$line; $line="";
+      $summary=1 if $s =~ /SUMMARY:/;
+      $outcome=$1 if !length($outcome) && $s =~ /STATUS:[ \t]*(done|partial|blocked)/;
+      $s =~ s/^[ \t]*\*\*([A-Z]+)(?::\*\*|\*\*:)/$1:/i;
+      if ($s =~ /^[ \t]*(STATUS|SUMMARY|FINDINGS|TRIED|FILES|CHECKS|RISKS|NEXT):[ \t]*(.*)$/i) {
+        $field=uc $1; $s=$2; $seen{$field}=1;
+      }
+      if (length($field)) {
+        $s =~ s/^[ \t]*[-*](?:[ \t]+|$)//;
+        $s =~ s/^[ \t]*(?:(?:none|no[ \t]+findings?|aucun(?:e|[ \t]+d\xc3\xa9faut)?|rien|n\/a)[.!]?|-)?[ \t]*$//i;
+        $s =~ s/(?:\s|\xc2[\x85\xa0]|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]|\xe2\x81\x9f|\xe3\x80\x80)+//g;
+        $content{$field}=1 if length($s) || $overflow;
+      }
+      $overflow=0; $scan="";
     }
-    sub content {
-      my $s=shift // "";
-      $s =~ s/^[ \t]*[-*](?:[ \t]+|$)//mg;
-      $s =~ s/^[ \t]*(?:(?:none|no[ \t]+findings?|aucun(?:e|[ \t]+d\x{e9}faut)?|rien|n\/a)[.!]?|-)?[ \t]*$//img;
-      $s =~ s/\s+//g;
-      return length $s;
+    sub append_part {
+      my $part=shift; $part =~ s/[ \t\r]+/ /g;
+      # Outcome markers can occur beyond a long prose line; the small rolling
+      # scanner preserves the existing matcher without retaining that line.
+      my $markers=$scan.$part;
+      $summary=1 if $markers =~ /SUMMARY:/;
+      $outcome=$1 if !length($outcome) && $markers =~ /STATUS:[ \t]*(done|partial|blocked)/;
+      $scan=substr($markers,-64);
+      $part =~ s/^ // if $line =~ / $/;
+      my $left=4096-length($line);
+      $overflow=1 if length($part)>$left && substr($part,$left) =~ /\S/;
+      $line.=substr($part,0,$left) if $left>0;
     }
-    print q{,"review":"incomplete"} if exists $fields{FINDINGS} && !content($fields{FINDINGS}) && !content($fields{TRIED});
-  ')" || review_json=""  # Optional metadata must never interrupt the bridge or leave partial JSON.
-  printf '%s' "$review_json"
+    while (1) {
+      my $n=sysread(STDIN,my $chunk,65536); die "result input unavailable\n" unless defined $n; last unless $n;
+      while (length($chunk)) {
+        my $end=index($chunk,"\n");
+        if ($end<0) { append_part($chunk); last }
+        append_part(substr($chunk,0,$end)); finish_line(); $chunk=substr($chunk,$end+1);
+      }
+    }
+    finish_line() if length($line) || $overflow;
+    $outcome="" unless $summary;
+    print qq{,"format":"structured","outcome":"}.(length($outcome) ? $outcome : "unformatted").qq{"};
+    if (length($outcome) && $role =~ /\A(?:reviewer|security)\z/ && $seen{FINDINGS} && !$content{FINDINGS} && !$content{TRIED}) {
+      print q{,"review":"incomplete"};
+    }
+  ' "$1"
 }
+
+# Keep the native-hook API; bridges pass answer content directly on stdin.
+ai_result_json() { printf '%s' "$2" | ai_result_json_stdin "$1"; }
 
 # ai_env_for <mode> <lead>: works out the environment from the mode, the requested main tool and the installed tools.
 # Sets AI_ENV and AI_ENV_NOTE (explanation of the fallback, possibly empty).
@@ -809,27 +842,41 @@ _ai_probe_run() {
 # Parse only provider error payloads. Agent prose and command output are untrusted evidence.
 ai_delegate_error() {
   local parsed
-  parsed="$(perl -MJSON::PP -e '
-    my ($family,$rc,$file)=@ARGV; open my $f,"<",$file or die "$file: $!";
-    my (@messages,@plain,$terminal,$failed,$final); $terminal="";
-    while (<$f>) {
-      my $e=eval { decode_json($_) }; if (ref($e) ne "HASH") { push @plain,$_ if $rc != 0; next }
-      if ($family eq "claude") {
-        if ($e->{is_error}) { $failed=1; push @messages,$e->{result} if !ref($e->{result}) && defined $e->{result} }
-      } else {
+  parsed="$(perl -MJSON::PP -MEncode=encode,is_utf8 -e '
+    my ($family,$rc)=@ARGV; my ($messages,$plain,$terminal,$failed,$final,$line,$large)=("","","",0,"","",0);
+    sub bounded_add { my ($target,$text)=@_; return unless defined($text) && !ref($text);
+      $text=encode("UTF-8",$text) if is_utf8($text);
+      $$target.=substr($text,0,65536-length($$target)) if length($$target)<65536;
+    }
+    sub event {
+      my ($raw,$oversize)=@_; my $e=$oversize ? undef : eval {decode_json($raw)};
+      if (ref($e) ne "HASH") {
+        bounded_add(\$plain,$raw) if $rc!=0 && $raw !~ /\A\s*[\{\[]/;
+        return;
+      }
+      if ($family eq "claude") {if ($e->{is_error}) {$failed=1; bounded_add(\$messages,$e->{result})}}
+      else {
         my $type=$e->{type}//"";
-        if ($type eq "turn.started") { @messages=(); @plain=(); $terminal=""; $final="" }
-        if ($type eq "error") { push @messages,$e->{message} if !ref($e->{message}) && defined $e->{message} }
+        if ($type eq "turn.started") {($messages,$plain,$terminal,$final)=("","","","")}
+        bounded_add(\$messages,$e->{message}) if $type eq "error";
         if ($type eq "turn.failed" || $type eq "turn.completed") {
           $terminal=$type; $final="";
-          $final=$e->{error}{message} if $type eq "turn.failed" && ref($e->{error}) eq "HASH" && !ref($e->{error}{message}) && defined $e->{error}{message};
+          bounded_add(\$final,$e->{error}{message}) if $type eq "turn.failed" && ref($e->{error}) eq "HASH";
         }
       }
     }
-    $failed=($rc != 0 || ($family eq "codex" ? $terminal eq "turn.failed" : $failed));
-    print (($failed ? "1" : "0"), "\n");
-    print (defined($final) && length($final) ? $final : @messages ? join("\n",@messages) : join("",@plain)) if $failed;
-  ' "$1" "$3" "$2")"
+    while (1) {
+      my $n=sysread(STDIN,my $chunk,65536); die "error input unavailable\n" unless defined $n; last unless $n;
+      while (length($chunk)) {my $end=index($chunk,"\n"); my $part=$end<0 ? $chunk : substr($chunk,0,$end+1);
+        my $left=65536-length($line); $large=1 if length($part)>$left; $line.=substr($part,0,$left) if $left>0;
+        last if $end<0; event($line,$large); ($line,$large)=("",0); $chunk=substr($chunk,$end+1);
+      }
+    }
+    event($line,$large) if length($line) || $large;
+    $failed=($rc!=0 || ($family eq "codex" ? $terminal eq "turn.failed" : $failed));
+    print(($failed ? "1" : "0"),"\n");
+    print(length($final) ? $final : length($messages) ? $messages : $plain) if $failed;
+  ' "$1" "$3" <"$2")"
   AI_ERROR_FAILED="${parsed%%$'\n'*}"
   AI_ERROR_TEXT="${parsed#*$'\n'}"
   [[ "$parsed" == *$'\n'* ]] || AI_ERROR_TEXT=""
@@ -838,20 +885,40 @@ ai_delegate_error() {
 
 # ai_model_probe <claude|codex> <model>: one tiny real call ("OK"), without tools; true when the model answers.
 ai_model_probe() {
-  local tmpf rc=0
+  local rc=0
   AI_PROBE_STATUS=0
   AI_PROBE_OUTPUT=""
   if [[ "$1" == "claude" ]]; then
     AI_PROBE_OUTPUT="$(cd "${TMPDIR:-/tmp}" && _ai_probe_run claude -p "Reply exactly: OK" --output-format json --max-turns 1 --model "$2" --effort low --tools "" --strict-mcp-config 2>&1 </dev/null)" || rc=$?
     AI_PROBE_STATUS=$rc
-    (( rc == 0 )) && grep -q '"is_error":false' <<<"$AI_PROBE_OUTPUT"
+    (( rc == 0 )) || return 1
   else
-    tmpf="$(mktemp)"
-    AI_PROBE_OUTPUT="$(_ai_probe_run codex exec -m "$2" -c model_reasoning_effort=low -s read-only --skip-git-repo-check --ephemeral -o "$tmpf" "Reply exactly: OK" </dev/null 2>&1)" || rc=$?
+    AI_PROBE_OUTPUT="$(_ai_probe_run codex exec --json -m "$2" -c model_reasoning_effort=low -s read-only --skip-git-repo-check --ephemeral "Reply exactly: OK" </dev/null 2>&1)" || rc=$?
     AI_PROBE_STATUS=$rc
-    if (( rc == 0 )) && grep -q OK "$tmpf"; then rc=0; else rc=1; fi
-    rm -f "$tmpf"; return "$rc"
+    (( rc == 0 )) || return 1
   fi
+  # The launcher retains at most 64 KiB. Incomplete or oversized framing fails
+  # closed rather than trusting an incidental OK in progress/error text.
+  printf '%s' "$AI_PROBE_OUTPUT" | perl -MJSON::PP -e '
+    my $family=shift; my ($answer,$completed,$failed)=(0,0,0);
+    while (<STDIN>) {
+      my $e=eval {decode_json($_)}; next unless ref($e) eq "HASH";
+      if ($family eq "claude") {
+        next unless ($e->{type}//"") eq "result";
+        $failed=1 if $e->{is_error};
+        $answer=1 if !$e->{is_error} && defined($e->{result}) && !ref($e->{result}) && $e->{result}=~/\A\s*OK\s*\z/;
+        $completed=1;
+      } else {
+        my $type=$e->{type}//"";
+        $failed=1 if $type eq "turn.failed";
+        $completed=1 if $type eq "turn.completed";
+        my $item=$e->{item};
+        $answer=1 if $type eq "item.completed" && ref($item) eq "HASH"
+          && ($item->{type}//"") eq "agent_message" && defined($item->{text}) && !ref($item->{text}) && $item->{text}=~/\A\s*OK\s*\z/;
+      }
+    }
+    exit($answer && $completed && !$failed ? 0 : 1);
+  ' "$1"
 }
 # Re-probe rejected models on session start / doctor, including entries expired at library load.
 ai_models_reprobe() {

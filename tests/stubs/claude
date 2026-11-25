@@ -6,6 +6,10 @@
 #   STUB_UNKNOWN_MODELS="…"   refuses those model ids (a model not released yet)
 #   STUB_ARGV_LOG=file        records the exact argument array as JSON
 #   STUB_RESULT_FILE=file    returns this verbatim result (also in structured mode)
+#   STUB_STREAM_BYTES=N     streams a synthetic bounded-memory framing fixture
+#   STUB_START_FILE=file    appends the actual provider PID once per call
+#   STUB_ENV_FILE=file      writes the provider's environment (one NAME=value per line)
+#   STUB_HOLD=1             waits until signalled; STUB_STREAM_EXIT=N overrides a successful fixture exit
 set -u
 if [[ -n "${STUB_ARGV_LOG:-}" ]]; then perl -MJSON::PP -e 'print encode_json(\@ARGV)' -- "$@" >"$STUB_ARGV_LOG"; fi
 if [[ -n "${STUB_LOG:-}" ]]; then (IFS=$'\t'; printf 'claude\t%s\n' "$*") >>"$STUB_LOG"; fi
@@ -16,15 +20,29 @@ case "${1:-}" in
   update) echo "Claude Code is up to date."; exit 0 ;;
 esac
 stub_sleep_pid=""
-if [[ -n "${STUB_SLEEP:-}" ]]; then
+if [[ -n "${STUB_SLEEP:-}" || "${STUB_HOLD:-}" == 1 ]]; then
   trap '[[ -z "$stub_sleep_pid" ]] || { kill "$stub_sleep_pid" 2>/dev/null || true; wait "$stub_sleep_pid" 2>/dev/null || true; }; exit 143' TERM
 fi
 [[ -z "${STUB_PID_FILE:-}" ]] || printf '%s\n' "$$" >"$STUB_PID_FILE"
+[[ -z "${STUB_START_FILE:-}" ]] || printf '%s\n' "$$" >>"$STUB_START_FILE"
+[[ -z "${STUB_ENV_FILE:-}" ]] || env >"$STUB_ENV_FILE"
+if [[ "${STUB_HOLD:-}" == 1 ]]; then
+  while :; do sleep 1 & stub_sleep_pid=$!; wait "$stub_sleep_pid"; done
+fi
 if [[ -n "${STUB_SLEEP:-}" ]]; then
   sleep "$STUB_SLEEP" &
   stub_sleep_pid=$!
   wait "$stub_sleep_pid"
 fi
+if [[ -n "${STUB_STREAM_BYTES:-}" ]]; then
+  perl "${BASH_SOURCE[0]%/*}/../fixtures/content-bridge-stream.pl" --produce claude \
+    "$STUB_STREAM_BYTES" "${STUB_STREAM_SCENARIO:-success}"
+  stream_rc=$?
+  (( stream_rc != 0 )) || stream_rc="${STUB_STREAM_EXIT:-0}"
+  exit "$stream_rc"
+fi
+# STUB_CLAUDE_RAW=line   prints this exact line as the whole answer and exits STUB_CLAUDE_RAW_EXIT (default 1)
+if [[ -n "${STUB_CLAUDE_RAW:-}" ]]; then printf '%s\n' "$STUB_CLAUDE_RAW"; exit "${STUB_CLAUDE_RAW_EXIT:-1}"; fi
 if [[ -n "${STUB_CLAUDE_RESULT_ERROR:-}" ]]; then
   printf '%s' "$STUB_CLAUDE_RESULT_ERROR" | perl -MJSON::PP -0777 -ne 'print encode_json({type=>"result",is_error=>JSON::PP::true,result=>$_}),"\n"'
   exit "${STUB_CLAUDE_ERROR_EXIT:-0}"

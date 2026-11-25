@@ -241,6 +241,44 @@ release, the CHANGELOG and privacy status line must disclose this residual using
 the reserved EN/FR text. The current 0.17.8 status continues to report pending repair
 until the later implementation and integration are complete.
 
+### T2 refinements (fix round 2)
+
+- **Provider-group watchdog:** the Loomy helper forks a small watchdog into the
+  provider's process group, holding the read end of a pipe whose only writer is
+  the helper. EOF without the disarm byte (helper SIGKILL, crash, bridge-group
+  SIGKILL) makes it terminate the whole group (TERM, then KILL after 2 s). The
+  helper disarms and reaps it once the provider leader is reaped, before proving
+  the group empty. Residual: workers that outlive the leader are covered by the
+  helper alone in that short window; descendants that leave the group (setsid)
+  are out of scope.
+- **Provider record and proof:** the helper records the provider pid, birth and
+  pgid in a scratch member right after fork. A reaper or `cleanup` marks the
+  scratch quiescent only after proving the group gone (ESRCH on the group, or a
+  leader whose birth differs: a group id cannot be reused while a member exists);
+  cleanup waits up to 6 s for the watchdog to finish.
+- **Quiescence marker:** a fixed-size record rewritten in place, never
+  truncated, so it stays writable on a full disk. On a storage failure the raw
+  members are truncated first, then the status is written, then the marker.
+  Stale cleanup tolerates members already removed once lock, metadata and the
+  dead owner are verified; a lock-only or empty residue of a dead process is
+  recovered only if nobody holds the lock (and an empty directory is a minute old).
+- **Owner identity on macOS:** boot-session UUID (`kern.bootsessionuuid`) and the
+  kernel host UUID (`kern.uuid`) replace the nodename and `kern.boottime`; `ps`
+  runs with `TZ=UTC0`. Hostname, time-zone and clock changes mid-delegation do
+  not invalidate a lease.
+- **Environment:** the provider gets `LOOMY_DELEGATION=1` and the user's original
+  `TMPDIR` (passed as `LOOMY_PROVIDER_TMPDIR`, applied only in the provider
+  child), never the scratch. `LOOMY_BRIDGE_UI_*`, `TMP`, `TEMP`, `TASK` and
+  `PROMPT` never reach it.
+- **Base directory:** an inherited `TMPDIR` must also be on a local filesystem
+  (macOS mount flags, Linux filesystem allowlist) and carry no ACL.
+- **Diagnostics:** provider text is shown only after C0/C1 controls (except
+  newline and tab) are removed. A failed Claude run prints its bounded envelope
+  on stdout as before; `is_error`/`error_*` envelopes without a result are
+  provider failures (subtype and message shown), distinct from "provider output
+  could not be parsed". Signals are blocked around cleanup, and a signal arriving
+  during the final delivery is held until the terminal event is written.
+
 Streaming transport targets are 64 KiB per read/chunk and a separate 64 KiB
 error-classification window. Optional private capture retains at most the
 authorized record limit (no more than 1 MiB) plus one byte as an oversize sentinel;

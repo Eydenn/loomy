@@ -196,6 +196,14 @@ sub display_result {
     return $text;
 }
 my $input_oversize=0;
+# A noncreating snapshot bounds private task/result capture before stdin is read;
+# the writer still rechecks the authoritative policy under its existing lock.
+my $capture_limit=1048576;
+if ($op eq 'save' || $op eq 'save-native') {
+    my $p=Loomy::ContentPolicy::policy_snapshot($root);
+    $capture_limit=$p->{results_max_record_bytes} if ($p->{results_max_record_bytes}//'') =~ /\A[1-9][0-9]*\z/
+        && $p->{results_max_record_bytes}<=1048576;
+}
 sub read_input {
     my (@parts,%large); my $i=0; $parts[0]='';
     while (1) {
@@ -205,13 +213,18 @@ sub read_input {
             my $end=index($buffer,"\0");
             my $chunk=$end<0 ? $buffer : substr($buffer,0,$end);
             if (!$large{$i}) {
-                if (length($parts[$i])+length($chunk)>1048576) {
+                my $limit=(($op eq 'save' && ($i==1 || $i==2)) || ($op eq 'save-native' && ($i==4 || $i==5))) ? $capture_limit : 1048576;
+                if (length($parts[$i])+length($chunk)>$limit) {
                     $large{$i}=1; $input_oversize=1; $parts[$i]='';
                 } else {$parts[$i].=$chunk}
             }
             last if $end<0;
             $buffer=substr($buffer,$end+1); die "invalid memory input\n" if ++$i>20; $parts[$i]='';
         }
+    }
+    if ($op eq 'save' || $op eq 'save-native') {
+        my $fields=$op eq 'save' ? 4 : 7;
+        die "invalid memory input\n" unless $i==$fields && $parts[$i] eq '';
     }
     return map {decode('UTF-8',$_,FB_CROAK)} @parts;
 }

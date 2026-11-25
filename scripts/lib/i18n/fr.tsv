@@ -2670,3 +2670,10 @@ Skills lock has a line longer than 4096 bytes. Shorten that line in .loomy/skill
 Skills lock exceeds 1024 lines. Reduce .loomy/skills.lock, then retry.	Le verrou des skills dépasse 1024 lignes. Réduisez .loomy/skills.lock, puis réessayez.
 Skills lock was replaced, but its directory could not be synchronized.	Le verrou des skills a été remplacé, mais son répertoire n’a pas pu être synchronisé.
 unsafe directory: %s (world writable)	répertoire non sûr : %s (accessible en écriture à tous)
+# R2-T2
+local model token contains an invalid header character	Le jeton du modèle local contient un caractère interdit dans un en-tête.
+Unverifiable execution scratch was left untouched.	Les fichiers temporaires d’exécution non vérifiables ont été laissés intacts.
+Execution scratch cleanup is pending verified worker quiescence.	Le nettoyage des fichiers temporaires d’exécution attend la vérification de l’arrêt des processus de travail.
+Execution stream failed safely.	Le flux d’exécution a été interrompu de façon sûre.
+Hint: TMPDIR, when set, must be a private (0700), local, ACL-free directory outside the project.	Astuce : TMPDIR, s’il est défini, doit être un dossier privé (0700), local, sans ACL et hors du projet.
+Provider output could not be parsed; complete output unavailable.	La sortie du fournisseur n’a pas pu être analysée ; sortie complète indisponible.

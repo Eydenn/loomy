@@ -2,15 +2,32 @@
 # shellcheck disable=SC2016  # Single-quoted programs expand in the child Bash.
 # Provider availability regressions, isolated from real accounts and without network/tokens.
 set -uo pipefail
+TEST_RESTRICTED=0
+[[ "${1:-}" != --restricted ]] || TEST_RESTRICTED=1
+umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 WORK="$(mktemp -d "/tmp/loomy-provider-tests.XXXXXX")"
 # shellcheck source=lib/guard.sh
 source "$REPO/tests/lib/guard.sh"
+if (( TEST_RESTRICTED )); then
+  test_guard_exit() {
+    local status="$1"
+    (( BASH_SUBSHELL == 0 )) || return 0
+    trap - EXIT
+    [[ ! -s "$LOOMY_TEST_GUARD_LOG" ]] || status=1
+    rm -rf "$WORK"
+    printf 'NOT VERIFIED: full bridge suite and shared process/tmux census (restricted venue).\n' >&2
+    (( status != 0 )) || status=77
+    exit "$status"
+  }
+fi
 # shellcheck source=lib/content-grant.sh
 source "$REPO/tests/lib/content-grant.sh"
 for v in $(env | sed -nE 's/^((LOOMY|AI|DELEGATE|STUB)_[A-Z0-9_]*|CLAUDE_PROJECT_DIR|CODEX_HOME)=.*/\1/p'); do case "$v" in LOOMY_TEST_GUARD|LOOMY_TEST_STUBS|LOOMY_TEST_GUARD_LOG) continue ;; esac; unset "$v"; done
-mkdir -p "$WORK/bin" "$WORK/tmp" "$WORK/home" "$WORK/config/loomy" "$WORK/project/.loomy" "$WORK/codex/sessions"
+# All current wall-clock reads share STUB_NOW; monotonic timeout clocks stay real.
+unset LOOMY_NATIVE_NOW
+mkdir -p "$WORK/bin" "$WORK/clock" "$WORK/tmp" "$WORK/home" "$WORK/config/loomy" "$WORK/project/.loomy" "$WORK/codex/sessions"
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" CODEX_HOME="$WORK/codex" TMPDIR="$WORK/tmp"
 export PATH="$WORK/bin:$HERE/stubs:/usr/bin:/bin:/usr/sbin:/sbin" LOOMY_CODEX_BIN="$HERE/stubs/codex"
 export LOOMY_HOME="$REPO" LOOMY_LANG=en NO_COLOR=1 LOOMY_CATALOG_CHECK=0 LOOMY_NO_AUTOUPDATE=1 LOOMY_START_WATCH=0
@@ -18,9 +35,26 @@ export TZ=UTC
 export STUB_LOG="$WORK/calls" STUB_NOW=1791885600
 cat >"$WORK/bin/date" <<'DATE'
 #!/usr/bin/env bash
-if [[ "$*" == '+%s' ]]; then echo "$STUB_NOW"; else exec /bin/date "$@"; fi
+for arg in "$@"; do case "$arg" in -r|-d|-f) exec /bin/date "$@" ;; esac; done
+case "$(/usr/bin/uname -s)" in
+  Darwin) exec /bin/date -r "${STUB_NOW:?}" "$@" ;;
+  *) exec /bin/date -d "@${STUB_NOW:?}" "$@" ;;
+esac
 DATE
 chmod +x "$WORK/bin/date"
+cat >"$WORK/clock/LoomyProviderClock.pm" <<'PERL'
+package LoomyProviderClock;
+BEGIN {
+  no warnings 'redefine';
+  *CORE::GLOBAL::time=sub () {0+$ENV{STUB_NOW}};
+  *CORE::GLOBAL::gmtime=sub (;$) {@_ ? CORE::gmtime($_[0]) : CORE::gmtime($ENV{STUB_NOW})};
+  *CORE::GLOBAL::localtime=sub (;$) {@_ ? CORE::localtime($_[0]) : CORE::localtime($ENV{STUB_NOW})};
+  require Time::HiRes;
+  *Time::HiRes::time=sub () {0+$ENV{STUB_NOW}};
+}
+1;
+PERL
+export PERL5OPT="-I$WORK/clock -MLoomyProviderClock"
 cd "$WORK/project" || exit 1
 PASS=0; FAIL=0; OUT="$WORK/out"
 ok() { PASS=$(( PASS + 1 )); printf '  ✓ %s\n' "$1"; }
@@ -67,6 +101,24 @@ PYRESUME
 }
 bridge() { bash "$REPO/scripts/loomy-delegate-$1.sh" reviewer "bounded review"; }
 journal="$WORK/project/.loomy/logs/events.jsonl"
+
+if (( TEST_RESTRICTED )); then
+  reset_case
+  # These guarded provider doubles exercise the real bounded, scratch-free probe.
+  # Native scratch identity and the full bridge lifecycle are separate gates.
+  for family in claude codex; do
+    model=claude-sonnet-5-5; [[ "$family" != codex ]] || model=gpt-6.2-sol
+    run "$family bounded probe accepts complete OK framing" bash -c 'source "$1/scripts/lib/models.sh"; ai_model_probe "$2" "$3"' _ "$REPO" "$family" "$model"
+    fails "$family unknown model probe fails without model-state writes" 1 env STUB_UNKNOWN_MODELS="$model" bash -c 'source "$1/scripts/lib/models.sh"; ai_model_probe "$2" "$3"' _ "$REPO" "$family" "$model"
+    run "$family large probe stays bounded and fails closed" env STUB_STREAM_BYTES=1048576 bash -c 'source "$1/scripts/lib/models.sh"; ! ai_model_probe "$2" "$3"; (( ${#AI_PROBE_OUTPUT} <= 65536 )); [[ "$AI_PROBE_STATUS" == 125 ]]' _ "$REPO" "$family" "$model"
+    run "$family timeout returns 124 and reaps its known provider" env STUB_SLEEP=3 LOOMY_MODEL_PROBE_TIMEOUT=1 STUB_PID_FILE="$WORK/probe-$family.pid" bash -c 'source "$1/scripts/lib/models.sh"; ! ai_model_probe "$2" "$3"; [[ "$AI_PROBE_STATUS" == 124 ]]; read -r pid <"$4"; ! kill -0 "$pid" 2>/dev/null' _ "$REPO" "$family" "$model" "$WORK/probe-$family.pid"
+  done
+  run 'Codex probe does not request a result-file spool' bash -c '! grep -Eq "(^|[[:space:]])-o([[:space:]]|$)" "$1"' _ "$STUB_LOG"
+  run 'probe calls leave model state and delegation journal absent' bash -c '[[ ! -e "$1/loomy/models.state" && ! -e "$2" ]]' _ "$XDG_CONFIG_HOME" "$journal"
+  printf '\nBounded provider probe assertions: %s passed, %s failed; full bridge suite not run.\n' "$PASS" "$FAIL"
+  (( FAIL == 0 )) || exit 1
+  exit 77
+fi
 
 reset_case
 export STUB_CODEX_CREDITS_DEPLETED=1

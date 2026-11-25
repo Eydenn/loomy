@@ -121,26 +121,87 @@ loomy_cli_link() {
   ai_journal_write "$root" "\"type\":\"bridge_link\",\"schema\":2,\"tool\":$(ai_json_str "$tool"),\"session\":$(ai_json_str "$sid"),\"session_key\":$(ai_json_str "$tool:$sid"),\"parent_delegation\":$(ai_json_str "$parent"),\"attempt_id\":$(ai_json_str "${LOOMY_ATTEMPT:-}"),\"evidence\":\"launch-session-id\""
 }
 # Stream is relayed unchanged to the private bridge output; only structural IDs enter the journal.
-_loomy_cli_stream() {
+_loomy_cli_stream() (
+  local file="$1" parent="$2" attempt="$3"; shift 3
+  exec 3<&0
+  printf '%s\0' "$@" | _loomy_cli_stream_exec "$file" "$parent" "$attempt"
+)
+# Internal callers supply only the NUL argument pipe on stdin; FD3 retains provider stdin.
+_loomy_cli_stream_exec() {
   [[ -n "${AI_LIVE_STATE_LIB:-}" ]] || source "${BASH_SOURCE[0]%/*}/journal.sh"
+  local file="$1" parent="$2" attempt="$3"
   exec perl -MJSON::PP -e '
-    my ($module,$file,$parent,$attempt)=splice @ARGV,0,4; require $module; my ($sid,%seen); $|=1;
+    use POSIX ();
+    my ($module,$file,$parent,$attempt)=@ARGV; require $module; my ($sid,%seen); $|=1;
+    $SIG{PIPE}="IGNORE"; $SIG{XFSZ}="IGNORE";
+    my @command;
+    { local $/="\0"; while (<STDIN>) {s/\0\z// or die "invalid launch transport\n"; push @command,$_} }
+    die "invalid launch transport\n" unless @command && length($command[0]);
     setpgrp(0,0); my $pid=open my $provider,"-|"; defined($pid) or die $!;
-    if (!$pid) {delete @ENV{qw(LOOMY_CLI_MANAGED LOOMY_CLI_BRIDGE_CHECKED LOOMY_CLI_ID LOOMY_CLI_SESSION_ID LOOMY_EVENT_PARENT_ID LOOMY_CLI_DETACHED)}; exec @ARGV or die $!}
+    if (!$pid) {
+      open STDIN,"<&3" or die "launch input unavailable\n"; POSIX::close(3);
+      delete @ENV{qw(LOOMY_CLI_MANAGED LOOMY_CLI_BRIDGE_CHECKED LOOMY_CLI_ID LOOMY_CLI_SESSION_ID LOOMY_EVENT_PARENT_ID LOOMY_CLI_DETACHED LOOMY_CLI_OUTPUT_DIR LOOMY_RESUME_DESCRIPTOR LOOMY_TASK_REF LOOMY_FAILOVER_FROM)};
+      exec @command or die $!;
+    }
+    POSIX::close(3);
     sub emit_link {
       my ($id,$ancestor)=@_; return unless defined($id) && !ref($id) && $id =~ /\A[A-Za-z0-9_.:-]{1,100}\z/;
-      return if $seen{$id}++; return unless length($file);
+      $ancestor="" unless defined($ancestor) && !ref($ancestor) && $ancestor =~ /\A[A-Za-z0-9_.:-]{0,100}\z/;
+      return if $seen{$id} || keys(%seen)>=8192; $seen{$id}=1; return unless length($file);
       eval {Loomy::LiveState::journal_append($file,{type=>"bridge_link",schema=>2,tool=>"codex",session=>$id,session_key=>"codex:$id",parent_delegation=>$parent,attempt_id=>$attempt,parent_session=>$ancestor//"",evidence=>"exec-json"})};
       warn "journal link skipped; relay continues\n" if $@;
     }
-    while (<$provider>) { print; my $e=eval {decode_json($_)}; next unless ref($e) eq "HASH";
-      if (($e->{type}//"") eq "thread.started") { $sid=$e->{thread_id}; emit_link($sid,"") }
-      my $item=$e->{item}; next unless ref($item) eq "HASH" && ($item->{type}//"") eq "collab_tool_call";
-      next unless ($item->{tool}//"") eq "spawn_agent" && ref($item->{receiver_thread_ids}) eq "ARRAY";
+    sub observe {
+      my ($line)=@_; my $e=eval {decode_json($line)}; return unless ref($e) eq "HASH";
+      if (($e->{type}//"") eq "thread.started" && defined($e->{thread_id}) && !ref($e->{thread_id}) && $e->{thread_id}=~/\A[A-Za-z0-9_.:-]{1,100}\z/) { $sid=$e->{thread_id}; emit_link($sid,"") }
+      my $item=$e->{item}; return unless ref($item) eq "HASH" && ($item->{type}//"") eq "collab_tool_call";
+      return unless ($item->{tool}//"") eq "spawn_agent" && ref($item->{receiver_thread_ids}) eq "ARRAY";
       emit_link($_,$item->{sender_thread_id}//$sid) for @{$item->{receiver_thread_ids}};
     }
-    close $provider; exit (($? & 127) ? 128+($? & 127) : $? >> 8);
-  ' "$AI_LIVE_STATE_LIB" "$@"
+    my ($frame,$oversize,$failed)=("",0,0);
+    while (1) {
+      my $n=sysread($provider,my $chunk,65536);
+      if (!defined($n)) {next if $!{EINTR}; $failed=1; last} last unless $n;
+      my $offset=0;
+      while ($offset<$n) {
+        my $written=syswrite(STDOUT,$chunk,$n-$offset,$offset);
+        if (!defined($written)) {next if $!{EINTR}; $failed=1; last}
+        if (!$written) {$failed=1; last} $offset+=$written;
+      }
+      last if $failed;
+      # Link observation is bounded independently of the complete byte relay.
+      $offset=0;
+      while ($offset<$n) {
+        my $end=index($chunk,"\n",$offset); my $length=$end<0 ? $n-$offset : $end-$offset+1;
+        if (!$oversize) {
+          if (length($frame)+$length>1048576) {$frame=""; $oversize=1}
+          else {$frame.=substr($chunk,$offset,$length)}
+        }
+        $offset+=$length;
+        if ($end>=0) {observe($frame) unless $oversize; $frame=""; $oversize=0}
+      }
+    }
+    observe($frame) if !$failed && !$oversize && length($frame);
+    close STDOUT or $failed=1;
+    if ($failed) {
+      $SIG{TERM}="IGNORE"; kill "TERM",-$$;
+      $SIG{ALRM}=sub {kill "KILL",$pid}; alarm 5;
+    }
+    close $provider; my $status=$?; alarm 0;
+    if ($failed) {warn "launch relay failed\n"; exit 1}
+    exit (($status & 127) ? 128+($status & 127) : $status >> 8);
+  ' "$AI_LIVE_STATE_LIB" "$file" "$parent" "$attempt"
+}
+_loomy_cli_exec() {
+  exec perl -e '
+    use POSIX (); my @command;
+    { local $/="\0"; while (<STDIN>) {s/\0\z// or die "invalid launch transport\n"; push @command,$_} }
+    die "invalid launch transport\n" unless @command && length($command[0]);
+    open STDIN,"<&3" or die "launch input unavailable\n"; POSIX::close(3);
+    setpgrp(0,0);
+    delete @ENV{qw(LOOMY_CLI_MANAGED LOOMY_CLI_BRIDGE_CHECKED LOOMY_CLI_ID LOOMY_CLI_SESSION_ID LOOMY_EVENT_PARENT_ID LOOMY_CLI_DETACHED LOOMY_CLI_OUTPUT_DIR LOOMY_RESUME_DESCRIPTOR LOOMY_TASK_REF LOOMY_FAILOVER_FROM)};
+    exec @command or die $!;
+  '
 }
 loomy_cli_run() (
   local tool="$1" role="$2" model="$3" rc=0 root id body started child="" stream_file=""
@@ -182,6 +243,7 @@ loomy_cli_run() (
       kill -KILL -- "-$child" 2>/dev/null || true
       wait "$child" 2>/dev/null || true
     fi
+    exec 3<&- 4>&- 5<&-
     if (( journal_ends )); then
       local result=ok; (( status == 0 )) || result=error
       (( status < 128 )) || result=interrupted
@@ -198,38 +260,40 @@ loomy_cli_run() (
   if [[ "${LOOMY_CLI_PROBE:-0}" == 1 ]]; then
     local seconds="${LOOMY_MODEL_PROBE_TIMEOUT:-10}"
     [[ "$seconds" =~ ^[1-9][0-9]*$ ]] || seconds=10
-    perl -e '
-      my $seconds=shift; my $pid=fork(); defined $pid or die $!;
-      if (!$pid) {setpgrp(0,0); exec @ARGV or die $!}
-      $SIG{ALRM}=sub {kill "KILL",-$pid; kill "KILL",$pid; waitpid($pid,0); exit 124};
-      alarm $seconds; waitpid($pid,0); alarm 0; exit (($? & 127) ? 128+($? & 127) : $? >> 8);
-    ' "$seconds" "$LOOMY_CLI_BIN" "$@" || rc=$?
+    printf '%s\0' "$LOOMY_CLI_BIN" "$@" | perl "${BASH_SOURCE[0]%/*}/bridge-stream.pl" probe "$tool" "$seconds" &
+    child=$!
+    wait "$child" || rc=$?
+    child=""
   else
     # The bridge owns this group too; its signal handler can terminate the whole tree.
     [[ -z "${LOOMY_CLI_SESSION_ID:-}" ]] || loomy_cli_link "$root" "$tool" "$LOOMY_CLI_SESSION_ID"
+    exec 4>&1 5<&0
     if [[ "$tool" == codex && " $* " == *" --json "* ]]; then
       if ai_journal_enabled "$root" && ai_journal_prepare "$root"; then stream_file="$(ai_journal_file "$root")"; fi
-      _loomy_cli_stream "$stream_file" "$LOOMY_PARENT_ID" "$LOOMY_ATTEMPT" "$LOOMY_CLI_BIN" "$@" &
+      printf '%s\0' "$LOOMY_CLI_BIN" "$@" | _loomy_cli_stream_exec "$stream_file" "$LOOMY_PARENT_ID" "$LOOMY_ATTEMPT" 3<&5 5<&- >&4 4>&- &
     elif [[ "$role" == lead && -t 0 && " $* " != *" --desktop "* ]]; then
       # Interactive leads keep the terminal foreground group and project hooks.
       "$LOOMY_CLI_BIN" "$@" || rc=$?
       return "$rc"
     else
-      perl -e 'setpgrp(0,0); delete @ENV{qw(LOOMY_CLI_MANAGED LOOMY_CLI_BRIDGE_CHECKED LOOMY_CLI_ID LOOMY_CLI_SESSION_ID LOOMY_EVENT_PARENT_ID LOOMY_CLI_DETACHED)}; exec @ARGV or die $!' "$LOOMY_CLI_BIN" "$@" <&0 &
+      printf '%s\0' "$LOOMY_CLI_BIN" "$@" | _loomy_cli_exec 3<&5 5<&- >&4 4>&- &
     fi
     child=$!
+    exec 4>&- 5<&-
     # $! is the actual owned child on Bash 3.2 too; $$ identifies the caller of this subshell.
     if (( journal_ends )); then loomy_cli_end "$root" "\"type\":\"delegation_start\",$body,\"pid\":$child"; fi
-    wait "$child" || rc=$?; child=""
+    wait "$child" || rc=$?
+    (( rc != 0 )) || child=""
   fi
   return "$rc"
 )
-# Replace the bridge worker, keeping its PID as the process-group owner.
+# Compatibility entrypoint; bridge scratch transport launches the provider directly.
 loomy_cli_bridge_exec() {
   loomy_cli_check "$1" "$2" "$3" || return $?
   export ROOT EFFORT
-  LOOMY_CLI_BRIDGE_CHECKED=1 exec perl -e 'setpgrp(0,0); exec @ARGV or die $!' \
-    bash -c 'source "$1"; shift; loomy_cli_run "$@"' _ "${BASH_SOURCE[0]}" "$@"
+  printf '%s\0' "$@" | LOOMY_CLI_BRIDGE_CHECKED=1 perl -e 'setpgrp(0,0); exec @ARGV or die $!' \
+    bash -c 'source "$1"; args=(); while IFS= read -r -d "" arg; do args+=("$arg"); done; loomy_cli_run "${args[@]}" </dev/null' \
+    _ "${BASH_SOURCE[0]}"
 }
 # Child runner owns both events; caller receives a PID, never a premature success end.
 loomy_cli_spawn() {

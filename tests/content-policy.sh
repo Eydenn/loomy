@@ -755,7 +755,7 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
       my $user=(getpwuid($<))[0]; no warnings 'redefine';
       local *Loomy::ContentPolicy::_group_info=sub {($user,'')};
       $stub->([],[$<]); ok(!Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: private group accepted');
-      $stub->([],[$<,$<+1]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5 in-project: a group shared through another passwd entry is now refused');
+      $stub->([],[$<,$<+1]); ok(!Loomy::ContentPolicy::_dir_unsafe(0775,$gid,1),'D5-7 in-project: no passwd scan (as in 0.17.10): another account with that primary group does not refuse it');
       $stub->([],[$<]); ok(Loomy::ContentPolicy::_dir_unsafe(0775,$gid,0),'D5 in-project: group write stays refused outside .loomy and memory');
     }
     # D5-3: a dotfile manager links <base>/loomy: the consent record works through a link of ours into a private folder.
@@ -764,6 +764,15 @@ ok(!exists($path->{cwd_relative}),'legacy path cannot escape project');
       ok(eval {Loomy::PolicyRecord::record($r53,'1:2',('d' x 64)); 1},'D5-3 consent record: a symlinked loomy level into a private dotfiles folder is used');
       my @e53=glob("$dt/policies/[0-9a-f]*"); ok(-d "$dt/policies" && @e53>=1,'D5-3 and the entry lands in the dotfiles folder');
       ok(Loomy::PolicyRecord::trusted($r53,'1:2',('d' x 64)),'D5-3 and is trusted through the link'); ok(!defined Loomy::PolicyRecord::unsafe_base(),'D5-3 (not reported unsafe)'); }
+    # D5-7: the in-project rule is the 0.17.10 rule (name, primary gid, members; no passwd scan); the user-level rule stays strict.
+    { my @pw=getpwuid($<); my $user=$pw[0]; my $mine=$pw[3]; my $bad=0; no warnings 'redefine';
+      my $old=sub {my ($gid,$name,$members)=@_; return 0 unless defined($name) && $name eq $user && $gid==$mine; for my $m (split ' ',$members//'') { return 0 unless $m eq $user } return 1};
+      for my $gid ($mine,$mine+1) { for my $name ($user,'staff','other') { for my $members ('',$user,"$user $user","$user other",'other') { for my $uids ([$<],[$<,$<+1]) {
+        local *Loomy::ContentPolicy::_group_info=sub {($name,$members)}; $stub->([],$uids);
+        my $new=Loomy::ContentPolicy::_private_group($gid)?1:0; my $exp=$old->($gid,$name,$members)?1:0; $bad++ if $new!=$exp;
+      } } } }
+      is($bad,0,'D5-7 in-project private-group rule matches the 0.17.10 rule on every name/gid/members/passwd combination');
+      $gname=$me; $stub->([],[$<,$<+1]); ok(!Loomy::PrivateGroup::mode_ok(0775,$gid),'D5-7 user-level rule stays strict: another passwd entry with that primary group refuses the base'); }
     no warnings 'redefine'; *Loomy::PrivateGroup::_members=$real_m; *Loomy::PrivateGroup::_primary_uids=$real_p; *Loomy::PrivateGroup::_group_name=$real_n; Loomy::PrivateGroup::_reset();
 }
 done_testing();

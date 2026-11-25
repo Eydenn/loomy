@@ -216,7 +216,7 @@ sub_help() {
             t "      screen (alt: separate screen; clear: screen and history cleared, for terminals without a separate screen; auto),"; echo
             t "      model.<claude|codex>.<top|mid|fast> (pins a model on this machine; auto: catalog's choice),"; echo
             t "      lang (fr or en: interface language; auto: system language, English by default)."; echo
-            t "File: %s" "$(loomy_config_file)"; echo ;;
+            t "File: %s" "$(loomy_config_file_shown)"; echo ;;
     delegate) t "Usage: loomy delegate <claude|codex> <role> [options] \"task\""; echo
               t "options: --model <id>, --effort <low|medium|high|xhigh|max>, --write | --read-only (sandbox), --why \"reason\"."; echo
               t "Asked options win over the environment and mark the delegation as requested (and off routing when it differs from the routing)."; echo
@@ -360,7 +360,7 @@ case "$cmd" in
     sub="${1:-list}"; [[ $# -gt 0 ]] && shift
     case "$sub" in
       -h|--help) sub_help config; exit 0 ;;
-      list) echo "# $(loomy_config_file)"; loomy_config_list ;;
+      list) loomy_xdg_available config || { loomy_xdg_say_unavailable config; exit 1; }; echo "# $(loomy_config_file)"; loomy_config_list ;;
       get) loomy_config_get "${1:?missing key}" ;;
       set)
         key="${1:?missing key}"; val="${2:?missing value}"
@@ -395,13 +395,14 @@ case "$cmd" in
             [[ "$val" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { t "%s: a model id, or auto (catalog's choice)" "$key" >&2; echo >&2; exit 2; } ;;
           *) t "Unknown key: %s (%s)" "$key" "plan_claude, plan_codex, plan_claude_price, plan_codex_price, quota_switch, lead_failover, quota_room, max_parallel, delegation_format, start_watch, start_in, memory, skills, notify, auto_update, advisor, tree_view, watch_view, watch_group, watch_resize, screen, lang, model.<claude|codex>.<top|mid|fast>, chain.<claude|codex>.<top|mid|fast>, models_mode" >&2; echo >&2; exit 2 ;;
         esac
-        loomy_config_set "$key" "$val"; echo "$key=$val" ;;
+        loomy_config_set "$key" "$val" || exit 1; echo "$key=$val" ;;
       *) t "Usage: loomy config [list | get <key> | set <key> <value>]" >&2; echo >&2; exit 2 ;;
     esac ;;
 
   update|upgrade)
     case "${1:-}" in -h|--help) t "Usage: loomy update [--catalog]"; echo; t "Updates Loomy according to its install method (Homebrew, npm, bun or shell script)."; echo; t "--catalog: only updates the model and price catalog (no new Loomy version)."; echo; exit 0 ;; esac
     if [[ "${1:-}" == "--catalog" ]]; then
+      loomy_xdg_available config || { loomy_xdg_say_unavailable config; exit 1; }
       # Official skills catalog: fetched along, kept when newer than the installed one.
       sk="$(mktemp)"
       if { command -v gh >/dev/null 2>&1 && gh api -H "Accept: application/vnd.github.raw" "repos/$LOOMY_REPO/contents/catalog/skills.conf" >"$sk" 2>/dev/null; } \
@@ -494,7 +495,7 @@ case "$cmd" in
     ui_section "$(t "IN YOUR PROJECTS")"
     ui_rail "$(t "Each project keeps its %s folder: the lead agent uses it to delegate and track phases." "${C_BOLD}.loomy/${C_RESET}")"
     ui_rail "$(t "To remove Loomy from a project:") ${C_BOLD}rm -rf .loomy START.md${C_RESET} ${C_DIM}($(t "and the Loomy block in .gitignore"))${C_RESET}"
-    ui_rail "${C_DIM}$(t "Personal settings: %s" "$(loomy_config_file | sed "s|^$HOME|~|")")${C_RESET}"
+    ui_rail "${C_DIM}$(t "Personal settings: %s" "$(loomy_config_file_shown | sed "s|^$HOME|~|")")${C_RESET}"
     ui_end "$(t "run the command that matches your install")"
     ;;
   *) t "Unknown command: %s" "$cmd" >&2; echo >&2; usage >&2; exit 2 ;;

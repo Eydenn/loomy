@@ -11,13 +11,13 @@ my $WORKTREES = 256;
 
 my $LIB=__FILE__; $LIB =~ s{/[^/]+\z}{}; require "$LIB/private-group.pl";
 sub _group_info { my @g=getgrgid($_[0]); return @g ? ($g[0],$g[3]) : () }
-# The in-project rule (.loomy, memory): the shared strict rule (Loomy::PrivateGroup: primary group, no other member, no other
-# passwd entry with it as primary group) plus the group is named like the user.
+# The in-project rule (.loomy, memory), as in 0.17.10: the user's primary group, named like the user, no other listed member
+# (Loomy::PrivateGroup without the passwd scan, which runs in every hook process).
 sub private_group {
     my ($gid,$group_info)=@_; $group_info//=\&_group_info;
     my @pw=getpwuid($<); my ($name)=$group_info->($gid);
     return 0 unless @pw && defined($name) && $name eq $pw[0];
-    return Loomy::PrivateGroup::private_group($gid,$group_info);
+    return Loomy::PrivateGroup::private_group($gid,$group_info,1);
 }
 sub dir_unsafe {
     my ($mode,$gid,$lenient,$private_group)=@_; $private_group//=\&private_group;

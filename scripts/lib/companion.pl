@@ -41,7 +41,9 @@ sub locked(&$) { my ($code, $file) = @_; my $dir = dirname($file);
   my $lo = umask(077); sysopen(my $lk, "$file.lock", Fcntl::O_WRONLY() | Fcntl::O_APPEND() | Fcntl::O_CREAT() | Fcntl::O_NOFOLLOW() | Fcntl::O_NONBLOCK(), 0600) or die "companion lock unavailable: $!\n"; umask($lo);
   my @ls = stat($lk); die "companion lock refused: not a regular file of ours with a single link\n" unless @ls && -f $lk && $ls[4] == $< && $ls[3] == 1;
   chmod(0600, $lk) or die "companion lock refused: cannot set mode 0600\n";
-  my $got = 0; for my $try (1 .. 50) { if (flock($lk, LOCK_EX | LOCK_NB)) { $got = 1; last } Time::HiRes::sleep(0.1) }
+  my $got = 0; for my $try (1 .. 50) { if (flock($lk, LOCK_EX | LOCK_NB)) { $got = 1; last }
+    die "companion lock failed: $!\n" unless $!{EWOULDBLOCK} || $!{EAGAIN};   # only a held lock is retried; ENOLCK (NFS) and the like fail at once
+    Time::HiRes::sleep(0.1) }
   die "companion lock busy: another loomy process holds it\n" unless $got;
   my $r = $code->(); close $lk; $r }
 # Lines of a record file of ours (see Loomy::PrivateGroup::read_file); none when it is absent or unsafe. $cap bounds its size.
@@ -54,11 +56,12 @@ sub rewrite { my ($file, @lines) = @_; my $tmp = sprintf("%s.tmp.%d.%d", $file, 
   my $old = umask(077); sysopen(my $o, $tmp, Fcntl::O_WRONLY() | Fcntl::O_CREAT() | Fcntl::O_EXCL() | Fcntl::O_NOFOLLOW(), 0600) or die "write: $!"; print $o map { "$_\n" } @lines; close $o or die; umask($old); chmod(0600, $tmp); rename($tmp, $file) or die "rename: $!" }
 sub base_unsafe { my $b = shift; my @s = stat($b); return 0 unless @s && -d _; return ($s[4] != $< || !Loomy::PrivateGroup::mode_ok($s[2], $s[5])) ? 1 : 0 }
 sub store_for { my ($file, $create) = @_; return Loomy::PrivateGroup::store_dir(dirname(dirname($file)), ['loomy'], $create) }
-if ($cmd eq 'unsafe') { my $b = $a[0]; exit 1 unless defined $b && length $b;
+if ($cmd eq 'unsafe') { my ($b, $record) = @a; exit 1 unless defined $b && length $b;   # "record": the caller is about to write, which tightens a writable level of ours to 0700, so that level is not a refusal
   # "D<TAB>folder" when the base or <base>/loomy cannot be used, "F<TAB>file" when a record file there is refused (never rewritten from empty).
   if (base_unsafe($b)) { print "D\t", esc($b), "\n"; exit 0 }
   if (lstat("$b/loomy")) {
-    my $d = Loomy::PrivateGroup::store_dir($b, ['loomy'], 0); if (!defined $d) { print "D\t", esc("$b/loomy"), "\n"; exit 0 }
+    my @ls = lstat("$b/loomy"); my $fixable = $record && @ls && -d _ && !-l _ && $ls[4] == $<;
+    my $d = $fixable ? "$b/loomy" : Loomy::PrivateGroup::store_dir($b, ['loomy'], 0); if (!defined $d) { print "D\t", esc("$b/loomy"), "\n"; exit 0 }
     for my $f (['companions', 4194304], ['companion-verdicts', 65536]) { my $p = "$d/$f->[0]"; if (lstat($p) && !defined Loomy::PrivateGroup::read_file($p, $f->[1])) { print "F\t", esc($p), "\n"; exit 0 } }
   }
   exit 1 }

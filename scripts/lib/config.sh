@@ -31,6 +31,7 @@ loomy_config_get() {
 # loomy_config_set <key> <value>
 loomy_config_set() {
   local file tmp
+  loomy_xdg_available config || { loomy_xdg_say_unavailable config; return 1; }
   file="$(loomy_config_file)"
   loomy_mkdir_private "$(dirname "$file")"
   touch "$file"
@@ -41,6 +42,8 @@ loomy_config_set() {
   mv "$tmp" "$file"
 }
 
+# loomy_config_file_shown: the config file for a header, or a translated note when no absolute base exists.
+loomy_config_file_shown() { if loomy_xdg_available config; then loomy_config_file; else t 'unavailable (set HOME or XDG_CONFIG_HOME to an absolute path)'; fi; }
 loomy_config_list() {
   local file
   file="$(loomy_config_file)"

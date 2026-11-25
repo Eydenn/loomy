@@ -2642,5 +2642,12 @@ _t_fr() {
     'where consent, companion, cache and quarantine records are kept') _T='où sont gardés les consentements, compagnons, caches et quarantaines' ;;
     'Record file not usable (linked, not yours, writable or too large)') _T='Fichier de suivi inutilisable (lien, pas à toi, modifiable ou trop gros)' ;;
     'Fix: move it aside, then run loomy privacy adopt again') _T='Correctif : déplace-le, puis relance loomy privacy adopt' ;;
+    'Cannot use %s: it must be a real folder of yours. Run: chmod 700 %s') _T='Impossible d'\''utiliser %s : ce doit être un vrai dossier à toi. Lance : chmod 700 %s' ;;
+    'A record file in %s is linked, not yours, writable or too large: move it aside, then run loomy privacy adopt again') _T='Un fichier d'\''enregistrement dans %s est un lien, pas à toi, modifiable ou trop gros : déplace-le, puis relance loomy privacy adopt' ;;
+    'Another loomy process holds the record lock: wait a few seconds, then run the command again') _T='Un autre processus loomy tient le verrou des enregistrements : attends quelques secondes, puis relance la commande' ;;
+    'The lock file in %s is not a plain file of yours: remove the *.lock file there, then run the command again') _T='Le fichier de verrou dans %s n'\''est pas un fichier ordinaire à toi : supprime le fichier *.lock qui s'\''y trouve, puis relance la commande' ;;
+    'Cannot lock the records in %s (does this folder support file locking?): %s') _T='Impossible de verrouiller les enregistrements dans %s (ce dossier gère-t-il le verrouillage de fichiers ?) : %s' ;;
+    'Cannot write the records in %s: check that it is a folder of yours, then run the command again') _T='Impossible d'\''écrire les enregistrements dans %s : vérifie que c'\''est un dossier à toi, puis relance la commande' ;;
+    'unavailable (set HOME or XDG_CONFIG_HOME to an absolute path)') _T='indisponible (définis HOME ou XDG_CONFIG_HOME avec un chemin absolu)' ;;
   esac
 }

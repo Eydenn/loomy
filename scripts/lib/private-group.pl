@@ -19,16 +19,18 @@ sub _primary_uids {
 }
 # $info (optional, tests and the in-project callers): a code ref returning (group name, member list) for a gid in place of
 # getgrgid; the answer is then not cached.
+# $noscan (the in-project rule: .loomy and memory, asked in every hook process): skip the passwd scan, which on a directory-service
+# account database can be unbounded; the user-level bases always scan.
 sub private_group {
-    my ($gid,$info)=@_; return 0 unless defined $gid; return $answer{$gid} if !$info && exists $answer{$gid};
+    my ($gid,$info,$noscan)=@_; return 0 unless defined $gid; my $ck=$noscan ? "n$gid" : $gid; return $answer{$ck} if !$info && exists $answer{$ck};
     my @me=getpwuid($<); my $r=0;
     if (@me && $gid==$me[3]) {
         # The group is also named like the user (user-private groups): getpwent can miss network accounts (sssd, LDAP),
         # so the passwd scan alone is not proof that nobody else shares the group.
         my ($m,$name); if ($info) { my @g=$info->($gid); if (@g) { $name=$g[0]; $m=[grep {length} split ' ',$g[1]//''] } } else { $name=_group_name($gid); $m=_members($gid) }
-        $r=1 if defined $name && $name eq $me[0] && $m && !grep({$_ ne $me[0]} @$m) && !grep({$_ != $<} @{_primary_uids($gid)});
+        $r=1 if defined $name && $name eq $me[0] && $m && !grep({$_ ne $me[0]} @$m) && ($noscan || !grep({$_ != $<} @{_primary_uids($gid)}));
     }
-    return $info ? $r : ($answer{$gid}=$r);
+    return $info ? $r : ($answer{$ck}=$r);
 }
 # $mode and $gid of a directory (from stat): true when the mode is acceptable under the rule above. Ownership is the caller's check.
 sub mode_ok {

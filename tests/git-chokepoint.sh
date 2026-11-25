@@ -408,6 +408,37 @@ for f in "$REPO"/scripts/loomy-*.sh "$REPO"/bin/loomy; do
 done
 printf '%s\n' "$bad" >"$OUT"
 if [[ -z "${bad// /}" ]]; then ok 'every entry script sources the XDG helpers before using them'; else ko 'an entry script uses the XDG helpers without sourcing them'; fi
+# D5-7: 0.17.10 created ~/.config/loomy and ~/.cache/loomy 0775 (mkdir -p under umask 002); private and adopt must work and tighten them.
+UH="$WORK/uphome"; rm -rf "$UH"; mkdir -p "$UH/.config" "$UH/.cache"; chmod 755 "$UH" "$UH/.config" "$UH/.cache"; mkdir -m 775 "$UH/.config/loomy" "$UH/.cache/loomy"; chmod 775 "$UH/.config/loomy" "$UH/.cache/loomy"
+U="$WORK/upgrade"; BARE_U="$WORK/upgrade-remote.git"; mkdir -p "$U/.loomy"; git init -q -b main "$U"; git init -q --bare -b main "$BARE_U"
+printf -- '---\nname: up\nai_files: local\n---\n' >"$U/.loomy/brief.md"; echo 0.17.10 >"$U/.loomy/VERSION"; printf 'a\n' >"$U/AGENTS.md"
+( cd "$U" && env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$UH" bash "$REPO/bin/loomy" privacy private --remote "$BARE_U" ) >"$OUT" 2>&1; rc=$?
+if (( rc == 0 )) && [[ "$(mode_of "$UH/.config/loomy")" == 700 ]] && grep -q "$U" "$UH/.config/loomy/companions"; then ok 'upgrade: privacy private works through an existing 0775 ~/.config/loomy and leaves it 0700'; else mode_of "$UH/.config/loomy" >>"$OUT"; ko 'privacy private failed on a 0775 config folder'; fi
+env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$UH" bash -c 'source "$1/scripts/lib/privacy.sh"; privacy_companion_ready "$2"' _ "$REPO" "$U" >/dev/null 2>&1; rc=$?
+if (( rc == 0 )) && [[ "$(mode_of "$UH/.cache/loomy")" == 700 && -s "$UH/.cache/loomy/companion-verdicts" ]]; then ok 'upgrade: the verdict cache tightens an existing 0775 ~/.cache/loomy to 0700 and is written'; else mode_of "$UH/.cache/loomy" >"$OUT"; ko 'verdict cache refused a 0775 cache folder'; fi
+rm -f "$UH/.config/loomy/companions" "$UH/.cache/loomy/companion-verdicts"; chmod 775 "$UH/.config/loomy"
+HOME="$UH" XDG_CONFIG_HOME="" XDG_CACHE_HOME="" pty_adopt y "$U" >"$OUT" 2>&1
+if bash -c 'source "$1/scripts/lib/privacy.sh"; HOME="$3" XDG_CONFIG_HOME= XDG_CACHE_HOME= privacy_companion_ready "$2"' _ "$REPO" "$U" "$UH" >/dev/null 2>&1 && [[ "$(mode_of "$UH/.config/loomy")" == 700 ]]; then ok 'upgrade: privacy adopt works through an existing 0775 ~/.config/loomy and leaves it 0700'; else ko 'adopt failed on a 0775 config folder'; fi
+# A real refusal names the folder and the fix (translated), and a refused file / lock error text maps to an action-first reason.
+for lang in en fr; do
+  r="$(LOOMY_LANG=$lang bash -c 'source "$1/scripts/lib/ui.sh"; source "$1/scripts/lib/privacy.sh"; for k in D F "write:companion lock busy: x" "write:companion lock refused: x" "write:companion lock failed: No locks available" "write:companion record file refused: x" nobase; do _privacy_record_why "$k" "/some dir"; printf "%s\n--\n" "$PRIVACY_RECORD_WHY"; done' _ "$REPO" 2>&1)"
+  printf '%s\n' "$r" >"$OUT"
+  if [[ "$(grep -c '^--$' <<<"$r")" == 7 && "$r" == *"chmod 700 /some dir"* && "$r" == *"No locks available"* && "$r" != *"companion lock"* ]]; then ok "record refusals are translated and name the folder and the fix ($lang)"; else ko "record refusal reasons ($lang)"; fi
+done
+# loomy_xdg_set: a caller's target may be called v or b.
+r="$(bash -c 'set -u; source "$1/scripts/lib/xdg.sh"; export HOME=/h XDG_CONFIG_HOME= XDG_CACHE_HOME=; loomy_xdg_set v config x/y; loomy_xdg_set b cache z; printf "%s %s" "$v" "$b"' _ "$REPO" 2>&1)"
+if [[ "$r" == "/h/.config/x/y /h/.cache/z" ]]; then ok 'loomy_xdg_set works with target variables named v and b'; else printf '%s\n' "$r" >"$OUT"; ko 'loomy_xdg_set clobbers its own locals'; fi
+# No absolute base: config set / config list / update --catalog say why and fail, with no raw errors and no sentinel path.
+for args in "config set lang en" "config list" "update --catalog"; do
+  r="$(cd "$WORK" && env -u XDG_CONFIG_HOME HOME=rel LOOMY_LANG=en NO_COLOR=1 bash "$REPO/bin/loomy" $args 2>&1)"; rc=$?
+  if (( rc != 0 )) && [[ "$r" == *"No absolute folder for XDG_CONFIG_HOME"* && "$r" != *"/dev/null"* && "$r" != *"Not a directory"* ]]; then ok "no absolute base: loomy $args says why and fails"; else printf '%s\n' "$r" >"$OUT"; ko "loomy $args without an absolute base"; fi
+done
+r="$(cd "$WORK" && env -u XDG_CONFIG_HOME HOME=rel LOOMY_LANG=en NO_COLOR=1 bash "$REPO/bin/loomy" config --help 2>&1)"
+if [[ "$r" != *"/dev/null"* ]]; then ok 'no absolute base: the config help shows no sentinel path'; else ko 'config help shows the sentinel path'; fi
+# flock errors other than "held" fail at once with the errno text (no 5 s wait, no "busy").
+FB="$WORK/flockbase"; mkdir -p "$FB/loomy"; chmod 700 "$FB" "$FB/loomy"; start=$SECONDS
+perl -e 'BEGIN { *CORE::GLOBAL::flock = sub { $! = 37; 0 } } my $l=shift; require "$l/private-group.pl"; no warnings "redefine"; *Loomy::PrivateGroup::_primary_uids=sub{[$<]}; @ARGV=("vadd",shift,shift); do "$l/companion.pl"; die $@ if $@' "$LIBD" "$FB/loomy/companion-verdicts" "$K64" >"$OUT" 2>&1; rc=$?
+if (( rc != 0 && SECONDS - start < 4 )) && grep -q 'companion lock failed' "$OUT" && ! grep -q busy "$OUT"; then ok 'flock failing for another reason (ENOLCK) fails at once, not as "busy"'; else ko 'flock errno retried or mislabelled'; fi
 # record file: tricky paths, permissions, exact compare
 CPL="$REPO/scripts/lib/companion.pl"; RF="$WORK/recs/loomy/companions"
 mkdir -p "$WORK/recs/a" "$WORK/recs/a2" "$WORK/recs/tab"$'\t'"x" "$WORK/recs/nl"$'\n'"x"

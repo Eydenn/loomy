@@ -259,7 +259,7 @@ privacy_problems_print() {
 # Created by Loomy: local remotes are allowed. Adopted ("adopt" mode): only an absolute path outside the project. On failure the
 # translated problems are left in PRIVACY_RECORD_WHY.
 privacy_companion_record() {
-  local root d out digest cdir cfile mode="${2:-ready}"
+  local root d out digest cdir cfile u err mode="${2:-ready}"
   PRIVACY_RECORD_WHY=""
   root="$(privacy_companion_worktree "$1")" || return 1
   d="$(privacy_ai_git_dir "$root")"
@@ -268,13 +268,35 @@ privacy_companion_record() {
   if grep -q '^P' <<<"$out"; then PRIVACY_RECORD_WHY="$(privacy_problems_print <<<"$out")"; return 1; fi
   digest="$(awk -F'\t' '$1=="D"{print $2}' <<<"$out")"
   [[ -n "$digest" ]] || return 1
-  cfile="$(privacy_companions_file)" || return 1
+  cfile="$(privacy_companions_file)" || { _privacy_record_why nobase; return 1; }
   cdir="$(dirname "$cfile")"
-  _privacy_cpl unsafe "$(dirname "$cdir")" >/dev/null 2>&1 && return 1
+  # "record": a <base>/loomy level of ours that is only group/world writable is not a refusal (the write below tightens it to 0700).
+  if u="$(_privacy_cpl unsafe "$(dirname "$cdir")" record 2>/dev/null)"; then _privacy_record_why "${u%%$'\t'*}" "${u#*$'\t'}"; return 1; fi
   _privacy_mkdir700 "$cdir"
   # companion.pl applies the whole store rule (a real folder of ours, or a dotfile-manager link to a private one) and tightens it.
-  [[ -d "$cdir" ]] || return 1
-  _privacy_cpl write "$cfile" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
+  [[ -d "$cdir" ]] || { _privacy_record_why D "$(_privacy_cpl esc "$cdir")"; return 1; }
+  err="$(_privacy_cpl write "$cfile" "$d" "$digest" "$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")" 2>&1 >/dev/null)" && return 0
+  _privacy_record_why "write:$err" "$(_privacy_cpl esc "$cdir")"
+  return 1
+}
+# _privacy_record_why <kind> [path]: PRIVACY_RECORD_WHY as translated lines that name the folder and the fix. kind: nobase, D (folder
+# not usable), F (a record file refused), or "write:<companion.pl error text>" (lock refused, busy, failed, record file refused).
+_privacy_record_why() {
+  local kind="$1" p="${2:-}" e
+  case "$kind" in
+    nobase) PRIVACY_RECORD_WHY="$(t 'No absolute folder for %s: records are not saved' XDG_CONFIG_HOME; echo; t 'set HOME to an absolute path, or %s to an absolute path' XDG_CONFIG_HOME)" ;;
+    D) PRIVACY_RECORD_WHY="$(t 'Cannot use %s: it must be a real folder of yours. Run: chmod 700 %s' "$p" "$p")" ;;
+    F) PRIVACY_RECORD_WHY="$(t 'A record file in %s is linked, not yours, writable or too large: move it aside, then run loomy privacy adopt again' "$p")" ;;
+    write:*)
+      e="${kind#write:}"
+      case "$e" in
+        *"lock busy"*) PRIVACY_RECORD_WHY="$(t 'Another loomy process holds the record lock: wait a few seconds, then run the command again')" ;;
+        *"lock refused"*) PRIVACY_RECORD_WHY="$(t 'The lock file in %s is not a plain file of yours: remove the *.lock file there, then run the command again' "$p")" ;;
+        *"record file refused"*) PRIVACY_RECORD_WHY="$(t 'A record file in %s is linked, not yours, writable or too large: move it aside, then run loomy privacy adopt again' "$p")" ;;
+        *"lock failed"*|*"lock unavailable"*) PRIVACY_RECORD_WHY="$(t 'Cannot lock the records in %s (does this folder support file locking?): %s' "$p" "${e##*: }")" ;;
+        *) PRIVACY_RECORD_WHY="$(t 'Cannot write the records in %s: check that it is a folder of yours, then run the command again' "$p")" ;;
+      esac ;;
+  esac
 }
 
 # privacy_companion_why <root>: why the companion is refused (empty when it is trusted). One of
@@ -304,7 +326,7 @@ privacy_companion_why() {
   digest="$(awk -F'\t' '$1=="D"{print $2}' <<<"$out")"
   scanned="$(awk -F'\t' '$1=="R"{print $2}' <<<"$out")"
   if grep -q '^P' <<<"$out" || [[ -z "$digest" || "$digest" != "$rec" || "$scanned" != "$rinfo" ]]; then privacy_companion_forget "$root"; echo changed; return 0; fi
-  if [[ -n "$cache" ]] && ! _privacy_cpl unsafe "$(dirname "$(dirname "$cache")")" >/dev/null 2>&1; then
+  if [[ -n "$cache" ]] && ! _privacy_cpl unsafe "$(dirname "$(dirname "$cache")")" record >/dev/null 2>&1; then
     _privacy_mkdir700 "$(dirname "$cache")"
     _privacy_cpl vadd "$cache" "$key" 2>/dev/null || true
   fi
@@ -346,7 +368,10 @@ privacy_companion_adopt() {
   # y/yes in English, o/oui in French, any case (the prompt shows the key of the current language).
   answer="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
   case "$answer" in y|yes|o|oui) ;; *) return 2 ;; esac
-  privacy_companion_record "$root" adopt || { _privacy_say "cannot write the user config"; return 1; }
+  if ! privacy_companion_record "$root" adopt; then
+    if [[ -n "${PRIVACY_RECORD_WHY:-}" ]]; then printf '%s\n' "$PRIVACY_RECORD_WHY"; else _privacy_say "cannot write the user config"; fi
+    return 1
+  fi
 }
 
 # Inherited repository-location, config and exec variables (from a git hook, an IDE or a wrapper) would redirect the index,

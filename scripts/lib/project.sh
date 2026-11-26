@@ -220,7 +220,7 @@ loomy_project_migrate_checkpoints() {
     if ($e->{role} ne "owner") {
         print(($e->{status} eq "busy" ? "deferred" : $e->{status} eq "unavailable" ? "unavailable" : "unsafe"),"\n"); exit;
     }
-    my $r=eval {Loomy::LiveState::migrate_checkpoints($e->{ctx}{root},{owner=>$e->{guard},context=>$e->{ctx}})};
+    my $r=eval {Loomy::LiveState::migrate_checkpoints($e->{ctx}{root},{owner=>$e->{guard},context=>$e->{ctx},adopt_only=>1})};
     my $error=$@;
     $r=$error =~ /\Aunsupported checkpoint format/ ? "refused" : $error =~ /\Acollector owner / ? "fenced" : "unavailable" if $error || !defined $r;
     eval {Loomy::CollectorOwner::release($e->{guard})};

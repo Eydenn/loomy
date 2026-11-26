@@ -159,14 +159,14 @@ if ($finding eq 'R1') {
 } elsif ($finding eq 'R10') {
     # Reconstruction now repairs malformed checkpoints at startup. Inject during sampling to test diagnostics.
     my $errors="$root/.loomy/logs/watch-errors.log";
-    shell(q{ { sleep 1; rm -f "$2/.loomy/logs/claude-native.idx.bak";
-      printf '{}broken' >"$2/.loomy/logs/claude-native.idx"; sleep 3; printf 'q\n'; } |
+    shell(q{ { sleep 1; mkdir -p -m 700 "$2/.loomy/logs/structural-v1"; rm -f "$2/.loomy/logs/structural-v1/claude-native.idx.bak";
+      printf '{}broken' >"$2/.loomy/logs/structural-v1/claude-native.idx"; chmod 600 "$2/.loomy/logs/structural-v1/claude-native.idx"; sleep 3; printf 'q\n'; } |
       bash "$1/scripts/loomy-status.sh" --root "$2" --watch >"$2/frame" 2>"$2/stderr";
       test "$(grep -c 'watch sampler checkpoint-recovering' "$2/.loomy/logs/watch-errors.log")" = 1;
       ! grep -q 'Native checkpoint invalid' "$2/stderr"; });
     open my $f,'>',$errors or die; print $f 'x'x70000; close $f;
-    shell(q{ { sleep 1; rm -f "$2/.loomy/logs/claude-native.idx.bak";
-      printf '{}broken' >"$2/.loomy/logs/claude-native.idx"; sleep 2; printf 'q\n'; } |
+    shell(q{ { sleep 1; mkdir -p -m 700 "$2/.loomy/logs/structural-v1"; rm -f "$2/.loomy/logs/structural-v1/claude-native.idx.bak";
+      printf '{}broken' >"$2/.loomy/logs/structural-v1/claude-native.idx"; chmod 600 "$2/.loomy/logs/structural-v1/claude-native.idx"; sleep 2; printf 'q\n'; } |
       bash "$1/scripts/loomy-status.sh" --root "$2" --watch >"$2/frame" 2>"$2/stderr";
       grep -q 'watch sampler checkpoint-recovering' "$2/.loomy/logs/watch-errors.log"; });
     die 'watch diagnostics not bounded/private' unless -s $errors<=65536 && ((stat($errors))[2]&0777)==0600;

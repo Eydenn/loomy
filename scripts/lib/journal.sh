@@ -330,13 +330,15 @@ ai_journal_canonical() {
 # to the cost Claude Code reports (claude -p --output-format json) on a session with a subagent.
 # A model with a long-prompt rate (Haiku 5.5 above 100K tokens) has those messages counted apart, at that rate.
 ai_usage_record() {
-  local root="$1" tr="$2" scope="$3" agent="${4:-}" idx done_n total line model tin tcw tcr tout n price cost
+  local root="$1" tr="$2" scope="$3" agent="${4:-}" idx sidx done_n total line model tin tcw tcr tout n price cost
   [[ -f "$tr" ]] || return 0
   ai_journal_enabled "$root" || return 0
   ai_journal_prepare "$root" || return 0
   idx="$root/.loomy/logs/usage.idx"
   done_n=0
-  [[ ! -f "$idx" ]] || done_n="$(awk -F '\t' -v p="$tr" '$1 == p { n = $2 } END { print n + 0 }' "$idx" 2>/dev/null || echo 0)"
+  # New generations live in structural-v1/usage.idx; the historical file is only read (larger offset wins).
+  sidx="$root/.loomy/logs/structural-v1/usage.idx"
+  done_n="$(awk -F '\t' -v p="$tr" '$1 == p && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "$sidx" "$idx" 2>/dev/null || echo 0)"
   total="$(wc -l <"$tr" | tr -d ' ')"
   (( total > done_n )) || return 0
   local usage_events
@@ -392,10 +394,9 @@ ai_usage_record() {
     my $lock=Loomy::LiveState::journal_lock($dir,1) or exit 1;
     my $writer=Loomy::LiveState::content_writer(Loomy::LiveState::content_root($file)); exit 1 unless $writer;
     exit 1 unless Loomy::LiveState::safe_path($idx);
-    my (@index,$current); $current=0;
-    if (-f $idx) {open my $in,"<",$idx or exit 1; while (<$in>) {
-      my ($path,$n)=split /\t/; if ($path eq $tr) {$current=0+$n} else {push @index,$_}
-    }}
+    Loomy::LiveState::_structural_lib();
+    my $logs=$dir; my $current=Loomy::ContentCheckpoint::usage_offset($logs,$tr);
+    my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[$ENV{CLAUDE_CONFIG_DIR}//"$ENV{HOME}/.claude",$ENV{HOME}."/.claude",Loomy::LiveState::content_root($file)],[]);
     exit 0 if $current>=$total; exit 1 unless $current==$before;
     my @lines; my $ts=POSIX::strftime("%Y-%m-%dT%H:%M:%SZ",gmtime);
     while (<STDIN>) {
@@ -411,7 +412,7 @@ ai_usage_record() {
       my $committed=eval {
         while ($written<length($bytes)) {my $n=syswrite($out,$bytes,length($bytes)-$written,$written); die unless $n; $written+=$n}
         $out->sync or die;
-        Loomy::LiveState::atomic_file($idx,join("",@index)."$tr\t$total\n"); 1;
+        Loomy::ContentCheckpoint::usage_commit($logs,$tr,$total,$ctx);
       };
       unless ($committed) {truncate $out,$offset; $out->sync; die}
       1;

@@ -136,9 +136,9 @@ if ($action eq 'seed' || $action eq 'compact-seed') {
     write_json("$root/.loomy/logs/events.jsonl",1,{ts=>ts(),type=>'session_context',bridge=>'codex-native',tool=>'codex',owner_pid=>0+$pid,
         scope=>'lead',session=>'',model=>'gpt-stale-owner',effort=>'low'});
 } elsif ($action eq 'root-corrupt-index') {
-    open my $f,'>',"$root/.loomy/logs/codex-native.idx" or die $!; print $f '{"version":';
+    open my $f,'>',"$root/.loomy/logs/structural-v1/codex-native.idx" or die $!; print $f '{"version":';
 } elsif ($action eq 'root-legacy-freshness-index') {
-    my $index="$root/.loomy/logs/codex-native.idx"; open my $f,'<',$index or die $!;
+    my $index="$root/.loomy/logs/structural-v1/codex-native.idx"; open my $f,'<',$index or die $!;
     my $s=decode_json(do {local $/;<$f>}); close $f;
     for my $snapshot (values %{$s->{root_snapshots}}) { delete $snapshot->{context_freshness}; delete $snapshot->{context_revision} }
     open my $h,'>',$index or die $!; print $h encode_json($s); close $h or die $!;
@@ -223,7 +223,7 @@ if ($action eq 'seed' || $action eq 'compact-seed') {
     }
     write_json($journal,0,$owner);
 } elsif ($action eq 'legacy-index') {
-    my $index="$root/.loomy/logs/codex-native.idx";
+    my $index="$root/.loomy/logs/structural-v1/codex-native.idx";
     open my $f,'<',$index or die $!;
     my $s=decode_json(do {local $/;<$f>}); close $f;
     for my $v (values %{$s->{files}}) { delete $v->{last_observed_ts}; delete $v->{journal_generation} }

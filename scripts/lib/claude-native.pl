@@ -12,7 +12,7 @@ require "$lib/codex-native.pl";
 my (%cache,%inventory,%watch,%diagnosed,%retry,%busy,%roots_of,%scope_seen);
 use POSIX qw(strftime);
 my $json=JSON::PP->new->canonical;
-our $content_writer;
+our $content_writer; our $checkpoint_context;
 # Shared helpers, resolved by package name at every call so test hooks on them still apply.
 sub text { Loomy::CodexNative::scalar_text($_[0]) }
 sub id { Loomy::CodexNative::identity($_[0]) }
@@ -25,7 +25,7 @@ sub slug { my $p=$_[0]; $p =~ s/[^A-Za-z0-9]/-/g; return $p }
 sub input_signature {
     my ($root,$projects)=@_; my $idx="$root/.loomy/logs/claude-native.idx";
     my $s=$cache{$idx}{state}//{}; my $inv=$inventory{$projects}//{}; my $roots=$roots_of{$idx};
-    my %p=map {$_=>1} ($projects,$idx,"$root/.loomy/logs/events.jsonl",(grep {!$roots || Loomy::CodexNative::in_scope($roots,$s->{files}{$_})} keys %{$s->{files}//{}}),keys %{$inv->{dirs}//{}},keys %{$inv->{invalid}//{}});
+    my %p=map {$_=>1} ($projects,$idx,Loomy::LiveState::structural_path($idx),"$root/.loomy/logs/events.jsonl",(grep {!$roots || Loomy::CodexNative::in_scope($roots,$s->{files}{$_})} keys %{$s->{files}//{}}),keys %{$inv->{dirs}//{}},keys %{$inv->{invalid}//{}});
     return join(';',map {$_ . ':' . signature($_)} sort keys %p);
 }
 # Signatures are committed only for bytes/inventory actually inspected during the poll.
@@ -426,7 +426,7 @@ sub poll_locked {
     my $root=$call->{store}; my $roots=$call->{roots}; my $scope_rev=$call->{revision}; my $guard=$call->{guard};
     my $dir="$root/.loomy/logs"; return unless safe($dir) && -d $dir;
     unless (safe($projects)) {warn "Claude project path contains a symlink; tracking unavailable\n" unless $diagnosed{$projects}++; return}
-    my $idx="$dir/claude-native.idx"; my $journal="$dir/events.jsonl"; return unless safe($idx) && safe($journal);
+    my $idx="$dir/claude-native.idx"; my $journal="$dir/events.jsonl"; return unless safe($idx) && safe($journal) && safe(Loomy::LiveState::structural_path($idx));
     # A promoted owner (new guard) reloads everything generation-dependent from storage.
     if (defined $guard && !$call->{transient} && Loomy::CodexNative::guard_changed($idx,$guard)) {delete $cache{$idx}; delete $watch{$idx}; delete $inventory{$projects}}
     $roots_of{$idx}=$roots; local $Loomy::CodexNative::active=$call;
@@ -444,17 +444,19 @@ sub poll_locked {
     return unless safe("$idx.lock");
     sysopen my $lock,"$idx.lock",O_RDWR|O_CREAT|O_NOFOLLOW,0600 or return;
     flock($lock,LOCK_EX|LOCK_NB) or return; chmod 0600,$lock or return;
-    my $sig=signature($idx); my $s=$cache{$idx} && defined $cache{$idx}{sig} && $cache{$idx}{sig} eq $sig ? $cache{$idx}{state} : undef;
-    $s=Loomy::LiveState::checkpoint_load($idx,Loomy::CodexNative::owner_opt($call)) unless $s;
-    my $dirty=($s->{version}//0)!=2; $s->{version}=2;
+    my $sig=Loomy::LiveState::structural_signature($idx); my $s=$cache{$idx} && defined $cache{$idx}{sig} && $cache{$idx}{sig} eq $sig ? $cache{$idx}{state} : undef;
+    $!=0; my $journal_lock=Loomy::LiveState::journal_lock($dir) or do {$busy{$idx}=1 if $!{EWOULDBLOCK} || $!{EAGAIN}; return};
+    local $content_writer=Loomy::LiveState::content_writer($root); return unless $content_writer;
+    local $checkpoint_context=Loomy::LiveState::structural_context($content_writer,[$projects],[@{$roots//[]},$root]);
+    my $origin; if (!$s) {my $lo=Loomy::CodexNative::checkpoint_opt($call,$checkpoint_context); $s=Loomy::LiveState::checkpoint_load($idx,$lo); $origin=$lo->{origin}}
+    my $dirty=($s->{version}//0)!=2 || ($origin//'structural') ne 'structural'; $s->{version}=2;
     if (($ENV{LOOMY_JOURNAL_TASKS}//'1') eq '0') {
         for my $saved (values %{$s->{sent}//{}}) {
+            next unless defined $saved && $saved !~ /\Asha256:[0-9a-f]{64}\z/;
             my $e=eval {decode_json($saved)}; next unless ref($e) eq 'HASH';
             $dirty=1 if ($e->{task}//'') ne ''; $e->{task}='' if exists $e->{task}; $saved=$json->encode($e);
         }
     }
-    $!=0; my $journal_lock=Loomy::LiveState::journal_lock($dir) or do {$busy{$idx}=1 if $!{EWOULDBLOCK} || $!{EAGAIN}; return};
-    local $content_writer=Loomy::LiveState::content_writer($root); return unless $content_writer;
     Loomy::CodexNative::recover($call,$journal,$dir);
     sysopen my $out,$journal,O_RDWR|O_APPEND|O_CREAT|O_NOFOLLOW,0600 or return;
     flock($out,LOCK_EX|LOCK_NB) or return; chmod 0600,$out or return;
@@ -486,7 +488,7 @@ sub poll_locked {
         }
         hook($s,$e);
     }
-    if ($input ne $journal || !$jc->{at_eof}) {prune($s,\$dirty); Loomy::LiveState::checkpoint_save($idx,$s,Loomy::CodexNative::owner_opt($call,(defined fileno($out) ? $out : undef))); return $s}
+    if ($input ne $journal || !$jc->{at_eof}) {prune($s,\$dirty); Loomy::LiveState::checkpoint_save($idx,$s,Loomy::CodexNative::checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))); return $s}
 
     if ($s->{reconstructing}) {delete $s->{reconstructing}; $dirty=1}
     my $discovered=discover($s,$projects,$roots,$scope_rev);
@@ -572,12 +574,12 @@ sub poll_locked {
             }
         }
     }
-    unless (eval {$out->flush && $out->sync or die; 1}) {warn "Claude journal event skipped; append unavailable\n"; return $s}
+    unless (eval {$out->flush && $out->sync or die; 1}) {warn "Claude journal event skipped; append unavailable\n"; delete $cache{$idx}; delete $watch{$idx}; return}
     # Keep the consumed offset: hooks appended during source collection must be replayed next poll.
     if (-s $journal>=8388608) {close $out; eval {Loomy::CodexNative::rotate($call,$journal,$content_writer)} or do {Loomy::CodexNative::rethrow_owner($@); warn "Claude journal rotation unavailable\n"}}
     prune($s,\$dirty);
-    Loomy::LiveState::checkpoint_save($idx,$s,Loomy::CodexNative::owner_opt($call,(defined fileno($out) ? $out : undef))) if $dirty;
-    $cache{$idx}={sig=>signature($idx),state=>$s,pruned_day=>$day,scope_rev=>$scope_rev}; $scope_seen{$idx}=$scope_rev; $cache{$idx}{poll_sig}=input_signature($root,$projects); $watch{$idx}=$cache{$idx}{poll_sig}; return $s;
+    Loomy::LiveState::checkpoint_save($idx,$s,Loomy::CodexNative::checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))) if $dirty;
+    $cache{$idx}={sig=>Loomy::LiveState::structural_signature($idx),state=>$s,pruned_day=>$day,scope_rev=>$scope_rev}; $scope_seen{$idx}=$scope_rev; $cache{$idx}{poll_sig}=input_signature($root,$projects); $watch{$idx}=$cache{$idx}{poll_sig}; return $s;
 }
 unless (caller) {no warnings "once"; $Loomy::CodexNative::bare_election=1; my ($root,$projects)=@ARGV; poll($root,$projects//"$ENV{HOME}/.claude/projects")}
 1;

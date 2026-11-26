@@ -63,6 +63,7 @@ if ($finding eq 'N1') {
     die 'writing child emitted an interruption' if grep {($_->{type}//'') eq 'delegation' && ($_->{status}//'') eq 'interrupted'} map {decode_json($_)} <$history>;
     # An old checkpoint may contain the pre-fix premature terminal event.
     Loomy::ClaudeNative::finish($s->{sessions}{lead},'call',ts(310),'interrupted','unknown');
+    unlink "$root/.loomy/logs/structural-v1/claude-native.idx","$root/.loomy/logs/structural-v1/claude-native.idx.bak";   # intentionally legacy seed, adopted read-only
     open my $idx,'>',"$root/.loomy/logs/claude-native.idx" or die $!; print $idx encode_json($s); close $idx or die $!;
     rows($journal,{type=>'delegation',schema=>2,bridge=>'claude-native',tool=>'claude',family=>'claude',session_key=>'claude:lead',
         session=>'lead',id=>'cl:lead:call',agent_id=>'lead:call',turn_id=>'call',ts=>ts(310),status=>'interrupted'});
@@ -129,7 +130,7 @@ if ($finding eq 'N1') {
             ($child_cpu,@stages{qw(startup load save)})=split /\s+/,$timing;
             $stages{child}=$child_cpu;
             $stages{collect}=$child_cpu-$stages{startup}-$stages{load}-$stages{save};
-            open my $idx,'<',"$root/.loomy/logs/claude-native.idx" or die; $s=decode_json(do {local $/; <$idx>});
+            open my $idx,'<',"$root/.loomy/logs/structural-v1/claude-native.idx" or die; $s=decode_json(do {local $/; <$idx>});
         } else {
             die 'watch stopped before catch-up reached EOF' unless Loomy::ClaudeNative::watch_changed($root,$projects);
             $s=poll();

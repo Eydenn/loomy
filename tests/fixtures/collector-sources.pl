@@ -128,7 +128,7 @@ for my $first (qw(main whole logs)) {
     ok(!$seen->{$src{clone}{id}} && !$seen->{"claude-$first-clone"},"$first-first: an unrelated clone stays excluded");
     is($seen->{$src{'codex-sub'}{id}}{cwd_relative},'sub/dir',"$first-first: project-relative path of a nested cwd");
     is($seen->{$src{"codex-$_"}{id}}{cwd_relative},'.',"$first-first: $_ cwd is its own root") for qw(whole logs);
-    ok(-s "$main/.loomy/logs/claude-native.idx" && -s "$main/.loomy/logs/codex-native.idx",'storage is the canonical owner store');
+    ok(-s "$main/.loomy/logs/structural-v1/claude-native.idx" && -s "$main/.loomy/logs/structural-v1/codex-native.idx",'storage is the canonical owner store');
     ok(!-e "$f->{whole}/.loomy/logs/claude-native.idx.alias-copy",'no stray copy beside the alias');
     is(count_sessions($main,$_),1,"$_ is journaled exactly once (no duplicate collection across repeated polls)") for ("claude-$first-main",$src{'codex-main'}{id});
     if ($first eq 'main') {
@@ -204,7 +204,7 @@ for my $first (qw(main whole logs)) {
     my $before=-s "$r/.loomy/logs/events.jsonl";
     dies_code('a replaced lock inode (batch start)',sub {Loomy::CodexNative::poll($r,$sessions,{owner=>$g,context=>$c})},'FENCED');
     is(-s "$r/.loomy/logs/events.jsonl",$before,'fenced poll appended nothing');
-    ok(!-e "$r/.loomy/logs/codex-native.idx",'fenced poll saved nothing');
+    ok(!-e "$r/.loomy/logs/structural-v1/codex-native.idx",'fenced poll saved nothing');
     my $mid=project('fence-mid',0); codex_source($mid) for 1..4; my ($g2,$c2)=elect($mid); my $n=0;
     {
         no warnings 'redefine'; my $orig=\&Loomy::LiveState::journal_event_line;

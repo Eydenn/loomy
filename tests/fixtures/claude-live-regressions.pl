@@ -75,11 +75,11 @@ open $h,'>>',$path or die; print $h substr($partial,-8),"\n"; close $h;
 ($s,$v)=collect($root,$v); die 'tail fast path lost lifecycle after large content' unless $v->{agents}{'claude:large:bounded-call'};
 for (1..12) {($s,$v)=collect($root,$v)}
 die 'catch-up duplicated child' unless keys(%{$v->{agents}})==1;
-open $h,'<',"$root/.loomy/logs/claude-native.idx" or die; $raw=do {local $/; <$h>}; close $h;
+open $h,'<',"$root/.loomy/logs/structural-v1/claude-native.idx" or die; $raw=do {local $/; <$h>}; close $h;
 die 'checkpoint copied private content' if $raw =~ /PRIVATE_/;
 my $disabled="$work/disabled"; make_path("$disabled/.loomy/logs");
 {local $ENV{LOOMY_JOURNAL}=0; collect($disabled)}
-die 'disabled collector wrote checkpoint' if -e "$disabled/.loomy/logs/claude-native.idx";
+die 'disabled collector wrote checkpoint' if -e "$disabled/.loomy/logs/structural-v1/claude-native.idx";
 print "bounded oversized/partial lines, tail fast path, replay and journal opt-out passed\n";
 
 $root="$work/boundary"; make_path("$root/.loomy/logs","$root/src","$root-other");

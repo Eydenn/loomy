@@ -1,0 +1,202 @@
+# Hermetic R2-T1 checkpoint-generation fixture. Synthetic state only; no provider.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Digest::SHA qw(sha256_hex);
+use File::Path qw(make_path);
+use Fcntl qw(:mode);
+use JSON::PP ();
+use Test::More;
+
+my ($repo,$work)=@ARGV;
+require "$repo/scripts/lib/live-state.pl";
+require "$repo/scripts/lib/content-checkpoint.pl";
+my $json=JSON::PP->new->utf8->canonical;
+my $pid='p'.('b'x64);
+umask 0077;
+my $n=0;
+sub fresh {
+    my $root="$work/p".++$n; make_path("$root/.loomy/logs","$root/src","$root/proj",{mode=>0700});
+    for ($root,"$root/.loomy","$root/.loomy/logs") {chmod 0700,$_}
+    return $root;
+}
+sub ctx {my $r=shift; return Loomy::ContentCheckpoint::context($pid,["$r/src"],["$r/proj"])}
+sub bytes {my $p=shift; return undef unless -f $p; open my $h,'<',$p or die; binmode $h; local $/; return <$h>}
+sub put {my ($p,$s,$m)=@_; open my $h,'>',$p or die; binmode $h; print $h $s; close $h; chmod $m//0600,$p}
+# One stat tuple per file: name, bytes digest, mode, mtime, inode.
+sub manifest {
+    my ($dir)=@_; my %m; opendir my $d,$dir or return \%m;
+    for my $e (sort grep {!/^\.\.?\z/} readdir $d) {
+        my $p="$dir/$e"; my @s=lstat($p); next unless @s && -f _;
+        $m{$e}=join('|',sha256_hex(bytes($p)),sprintf('%04o',$s[2]&07777),$s[9],$s[1]);
+    }
+    return \%m;
+}
+sub state {
+    my ($r,%o)=@_;
+    my %files=("$r/src/a.jsonl"=>{key=>'1:2',offset=>1071,read_sig=>'1:2:1071:1795706632.5',at_eof=>1,activity=>'idle',
+        meta=>{id=>'agent-1',parent=>'lead-1',role=>'default',cwd=>"$r/proj",task=>'CANARY-TASK',nickname=>'CANARY-NICK',metadata_protocol=>2},
+        buffer=>'CANARY-PARTIAL-LINE',read_bytes=>5,read_start=>3});
+    return {version=>2,files=>\%files,seen=>{sha256_hex('k1')=>1700000000},
+        sent=>{'start:cl:s1:c1'=>'1','end:cl:s1:c1'=>'2026-10-27T12:00:00Z:ok',
+            'context:cl:s1:c1'=>$json->encode({state=>'running',task=>'CANARY-SENT-BODY'})},
+        journal=>{key=>'3:4',offset=>7,at_eof=>1},rotation=>2,%o};
+}
+my $legacy=sub {"$_[0]/.loomy/logs/codex-native.idx"};
+my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
+
+# ---- fresh store layout, modes and closed content ------------------------------------------------
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    my ($loaded,$origin)=Loomy::ContentCheckpoint::load($legacy->($r),$c);
+    is($origin,'fresh','P05 no state anywhere starts fresh'); is_deeply($loaded,{},'P05 fresh state is empty');
+    ok(Loomy::ContentCheckpoint::save($legacy->($r),$s,$c),'P05 first save succeeds');
+    my $dir="$r/.loomy/logs/structural-v1";
+    is(sprintf('%04o',(stat $dir)[2]&07777),'0700','P10 new store directory is 0700');
+    is(sprintf('%04o',(stat $structural->($r))[2]&07777),'0600','P10 primary is 0600');
+    ok(!-e $legacy->($r),'P05 the historical name is never created');
+    my $raw=bytes($structural->($r));
+    unlike($raw,qr/CANARY/,'P06 no task, nickname, partial buffer or serialized body in the checkpoint');
+    like($raw,qr/"content_policy":"structural-v1"/,'P05 container carries the policy marker');
+    my $d=$json->decode($raw);
+    is($d->{version},2,'P05 v2 container'); is($d->{files}{"$r/src/a.jsonl"}{offset},1071,'P11 source cursor kept');
+    is($d->{sent}{'context:cl:s1:c1'} =~ /\Asha256:[0-9a-f]{64}\z/ ? 1 : 0,1,'P06 serialized signature body replaced by a digest');
+    is($d->{sent}{'start:cl:s1:c1'},'1','P11 start marker kept'); is($d->{sent}{'end:cl:s1:c1'},'2026-10-27T12:00:00Z:ok','P11 end marker kept');
+    ok(!exists $d->{files}{"$r/src/a.jsonl"}{buffer} && !exists $d->{files}{"$r/src/a.jsonl"}{read_bytes},'P06 raw buffers are never stored');
+    my ($again,$o2)=Loomy::ContentCheckpoint::load($legacy->($r),$c);
+    is($o2,'structural','P05 reload reads the structural generation'); is($again->{journal}{offset},7,'P11 journal cursor survives reload');
+    # unchanged save: no rewrite, no backup
+    my @before=(stat $structural->($r))[1,9];
+    Loomy::ContentCheckpoint::save($legacy->($r),$again,$c);
+    is_deeply([(stat $structural->($r))[1,9]],\@before,'P16 unchanged save rewrites nothing'); ok(!-e $structural->($r).'.bak','P16 and creates no backup');
+    $again->{journal}{offset}=8; Loomy::ContentCheckpoint::save($legacy->($r),$again,$c);
+    ok(-f $structural->($r).'.bak','P16 a changed save keeps the previous good generation as backup');
+    is($json->decode(bytes($structural->($r).'.bak'))->{journal}{offset},7,'P16 the backup is that previous structural generation');
+}
+
+# ---- adoption of valid historical state: read-only, nothing copied ----------------------------------
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    Loomy::LiveState::checkpoint_save($legacy->($r),$s); Loomy::LiveState::checkpoint_save($legacy->($r),{%$s,journal=>{key=>'3:4',offset=>9,at_eof=>1}});
+    utime(1700000000,1700000000,$_) for glob($legacy->($r).'*');
+    my $before=manifest("$r/.loomy/logs");
+    my ($st,$origin)=Loomy::ContentCheckpoint::load($legacy->($r),$c);
+    is($origin,'adopted','P07 a valid legacy primary is adopted'); is($st->{journal}{offset},9,'P11 consumption offsets are adopted, not reset');
+    is($st->{files}{"$r/src/a.jsonl"}{offset},1071,'P11 source cursor adopted'); ok(!exists $st->{files}{"$r/src/a.jsonl"}{meta}{task},'P06 adopted state has no task text');
+    Loomy::ContentCheckpoint::save($legacy->($r),$st,$c);
+    my $after=manifest("$r/.loomy/logs"); my $same=1;
+    for my $k (keys %$before) {$same=0 unless defined $after->{$k} && $after->{$k} eq $before->{$k}}
+    ok($same,'P07 every historical byte, name, mode, mtime and inode is unchanged by adoption and the first new save');
+    unlike(bytes($structural->($r)),qr/CANARY/,'P06 the new generation holds no legacy content');
+    ok(!-e $structural->($r).'.bak','P07 old bytes are never copied to the new backup');
+}
+# backup-only, both corrupt, unsupported, oversize
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    Loomy::LiveState::checkpoint_save($legacy->($r),$s); Loomy::LiveState::checkpoint_save($legacy->($r),{%$s,rotation=>3});
+    put($legacy->($r),'{"version":'); utime(1700000000,1700000000,$legacy->($r),$legacy->($r).'.bak');
+    my $before=manifest("$r/.loomy/logs");
+    my ($st,$origin)=Loomy::ContentCheckpoint::load($legacy->($r),$c);
+    is($origin,'adopted-backup','P07 backup-only history is adopted from the valid backup');
+    is_deeply(manifest("$r/.loomy/logs"),$before,'P07 the corrupt primary and its backup stay byte-identical');
+    put($legacy->($r).'.bak','{"version":');
+    ($st,$origin)=Loomy::ContentCheckpoint::load($legacy->($r),$c);
+    is($origin,'reconstruct','P07 both corrupt: rebuild from the journal'); ok($st->{reconstructing},'P07 reconstruction flag set');
+    ok(!glob($legacy->($r).'*.invalid-*'),'P07 historical evidence is not renamed or quarantined');
+    my $r2=fresh(); put($legacy->($r2),$json->encode({version=>99}));
+    ok(!eval {Loomy::ContentCheckpoint::load($legacy->($r2),ctx($r2)); 1} && $@ =~ /\Aunsupported checkpoint format: unsupported-version\n/,'P07 an unknown-version historical file refuses, unchanged');
+    my $r3=fresh(); put($legacy->($r3),$json->encode({version=>2,source_shards=>['zzz-'.('0'x64)]}));
+    ok(!eval {Loomy::ContentCheckpoint::load($legacy->($r3),ctx($r3)); 1} && $@ =~ /unsupported-extension/,'P07 an unknown shard kind refuses, unchanged');
+    my $r4=fresh(); open my $big,'>',$legacy->($r4) or die; truncate $big,33554433; close $big; chmod 0600,$legacy->($r4);
+    ($st,$origin)=Loomy::ContentCheckpoint::load($legacy->($r4),ctx($r4));
+    is($origin,'reconstruct','P07 an oversize historical file is never read whole'); is(-s $legacy->($r4),33554433,'P07 and stays untouched');
+}
+# historical shards are read, never pruned
+{
+    my $r=fresh(); my $c=ctx($r); my %files; $files{"$r/src/f$_.jsonl"}={key=>"1:$_",offset=>$_,meta=>{id=>"a$_",cwd=>"$r/proj"},pad=>'x'} for 1..3;
+    my $s={version=>2,files=>{map {("$r/src/f$_.jsonl"=>{key=>"1:$_",offset=>$_,meta=>{id=>"a$_"}})} 1..3},seen=>{}};
+    Loomy::LiveState::checkpoint_save($legacy->($r),$s);
+    my $dir="$r/.loomy/logs"; put("$dir/codex-native.idx.files-".('a'x64),'{"x":1}'); put("$dir/codex-native.idx.invalid-1-2",'damaged');
+    my $before=manifest($dir); my ($st)=Loomy::ContentCheckpoint::load($legacy->($r),$c); Loomy::ContentCheckpoint::save($legacy->($r),$st,$c);
+    my $after=manifest($dir); my $same=1; for my $k (keys %$before) {$same=0 unless ($after->{$k}//'') eq $before->{$k}}
+    ok($same,'P07 stray historical shards and invalid files are untouched');
+}
+
+# ---- failure injection: no acknowledgement of an unsaved generation -------------------------------------
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r); Loomy::ContentCheckpoint::save($legacy->($r),$s,$c);
+    my $good=bytes($structural->($r)); my $next=state($r,rotation=>5);
+    for my $fault (qw(write flush sync rename)) {
+        local $Loomy::ContentCheckpoint::FAULT={$fault=>1};
+        ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$next,$c); 1},"P16 $fault failure is reported to the caller");
+        is(bytes($structural->($r)),$good,"P16 $fault failure leaves the durable primary unchanged");
+        is(scalar(grep {/\.tmp\./} do {opendir my $d,"$r/.loomy/logs/structural-v1"; readdir $d}),0,"P16 $fault failure leaves no temporary");
+    }
+    my $fh; { local $Loomy::ContentCheckpoint::FAULT={}; ok(Loomy::ContentCheckpoint::save($legacy->($r),$next,$c),'P16 the next save succeeds'); }
+    is($json->decode(bytes($structural->($r)))->{rotation},5,'P16 and publishes the new generation');
+    # A flush list entry that fails syncs before any checkpoint byte is written.
+    require IO::Handle; open my $j,'>',"$r/.loomy/logs/events.jsonl" or die; close $j; open my $closed,'<',"$r/.loomy/logs/events.jsonl"; close $closed;
+    my $b2=bytes($structural->($r));
+    ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),state($r,rotation=>6),$c,{flush=>[$closed]}); 1},'P16 a failed journal flush stops the checkpoint');
+    is(bytes($structural->($r)),$b2,'P16 and the cursor is not advanced');
+    # hostile structure cannot be saved
+    my $bad=state($r); $bad->{files}{'/etc/outside.jsonl'}={key=>'1:1',offset=>1,meta=>{id=>'x'}};
+    ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$bad,$c); 1},'P06 a locator outside the approved roots is refused');
+    my $bad2=state($r); $bad2->{files}{"$r/src/a.jsonl"}{unknown_text}='CANARY-UNKNOWN';
+    ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$bad2,$c); 1},'P06 an unknown field is refused, not stored');
+    is(bytes($structural->($r)),$b2,'P06 refusals leave the durable generation unchanged');
+    # a cwd outside the approved workspace roots is dropped, not stored
+    my $s3=state($r,rotation=>7); $s3->{files}{"$r/src/a.jsonl"}{meta}{cwd}='/somewhere/else';
+    Loomy::ContentCheckpoint::save($legacy->($r),$s3,$c); unlike(bytes($structural->($r)),qr{/somewhere/else},'P06 an unapproved workspace path is dropped');
+}
+# unsafe stores fail closed
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    symlink("$r/proj","$r/.loomy/logs/structural-v1") or die;
+    ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$s,$c); 1},'P10 a linked store directory is refused'); unlink "$r/.loomy/logs/structural-v1";
+    mkdir "$r/.loomy/logs/structural-v1",0700; put("$r/target",'t'); symlink("$r/target",$structural->($r));
+    ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$s,$c); 1},'P10 a linked primary is refused'); is(bytes("$r/target"),'t','P10 and its target is untouched');
+    unlink $structural->($r); put($structural->($r),'{}',0644);
+    my ($k)=Loomy::LiveState::checkpoint_peek($legacy->($r))->{status}; isnt($k,'valid','P10 a group-readable primary is not a generation');
+}
+# shards and bounds
+{
+    my $r=fresh(); my $c=ctx($r); my %f;
+    for my $i (1..9000) {$f{"$r/src/session-$i-".('x'x120).".jsonl"}={key=>"1:$i",offset=>$i,read_sig=>"1:$i:$i:1795706632.5",at_eof=>1,meta=>{id=>"agent-$i",cwd=>"$r/proj",role=>'default'},
+        last_model=>'gpt-6-luna',last_effort=>'max',source_mtime=>1795706632,last_observed_ts=>'2026-10-13T00:59:40Z'}}
+    my $s={version=>2,files=>\%f,seen=>{}};
+    ok(Loomy::ContentCheckpoint::save($legacy->($r),$s,$c),'P17 a large inventory saves');
+    my $core=$json->decode(bytes($structural->($r))); my @sh=@{$core->{source_shards}//[]};
+    ok(@sh>0 && @sh<=64,'P17 the inventory is sharded within 64 shards'); ok(-s $structural->($r)<=2097152,'P17 core within 2 MiB');
+    my $sp=$structural->($r); my $total=0; for my $name (@sh) {my $z=-s "$sp.$name"; $total+=$z; ok($z<=262144,'P17 shard within 256 KiB') if $name eq $sh[0]}
+    ok($total<=16777216,'P17 shards within 16 MiB');
+    my ($l,$o)=Loomy::ContentCheckpoint::load($legacy->($r),$c); is($o,'structural','P17 sharded load'); is(scalar(keys %{$l->{files}}),9000,'P11 every source cursor reloaded');
+    # stale shards are pruned only from our own store
+    my $s2={version=>2,files=>{map {($_=>$f{$_})} (sort keys %f)[0..9]},seen=>{}}; Loomy::ContentCheckpoint::save($legacy->($r),$s2,$c); Loomy::ContentCheckpoint::save($legacy->($r),{%$s2,rotation=>1},$c);
+    is(scalar(grep {/\.files-/} do {opendir my $d,"$r/.loomy/logs/structural-v1"; readdir $d}),0,'P17 unreferenced shards are pruned from the structural store');
+}
+# follower peek: structural first, historical read-only fallback
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    Loomy::LiveState::checkpoint_save($legacy->($r),$s); my $before=manifest("$r/.loomy/logs");
+    my $p=Loomy::LiveState::checkpoint_peek($legacy->($r)); is($p->{status},'valid','P18 a follower reads historical state read-only');
+    is_deeply(manifest("$r/.loomy/logs"),$before,'P18 and mutates nothing'); ok(!-e "$r/.loomy/logs/structural-v1",'P18 and creates nothing');
+    Loomy::ContentCheckpoint::save($legacy->($r),state($r,rotation=>9),$c); $p=Loomy::LiveState::checkpoint_peek($legacy->($r));
+    is($p->{checkpoint}{rotation},9,'P18 the structural generation wins once it exists'); is($p->{generation},'structural','P18 and is labelled structural');
+    put($structural->($r),$json->encode({version=>99})); $p=Loomy::LiveState::checkpoint_peek($legacy->($r)); is($p->{status},'unsupported','P18 an unknown structural version is unsupported, shown stale');
+}
+# usage cursors
+{
+    my $r=fresh(); my $logs="$r/.loomy/logs"; my $c=Loomy::ContentCheckpoint::context($pid,["$r/src"],[]); my $tr="$r/src/t.jsonl";
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'P11 no usage row starts at zero');
+    put("$logs/usage.idx","$tr\t5\nother\t3\n"); utime(1700000000,1700000000,"$logs/usage.idx"); my $before=manifest($logs);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),5,'P11 the historical usage offset is honoured');
+    Loomy::ContentCheckpoint::usage_commit($logs,$tr,8,$c);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 the new offset advances'); is_deeply(manifest($logs),{%$before,'usage.idx'=>$before->{'usage.idx'}},'P07 the historical usage file is untouched');
+    is(sprintf('%04o',(stat "$logs/structural-v1/usage.idx")[2]&07777),'0600','P10 usage index is 0600');
+    unlike(bytes("$logs/structural-v1/usage.idx"),qr/other/,'P06 historical rows outside the approved root are not copied');
+    ok(!eval {Loomy::ContentCheckpoint::usage_commit($logs,'/etc/passwd',1,$c); 1},'P06 an unapproved transcript locator is refused');
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 a refusal leaves the cursor');
+    put("$logs/usage.idx","$tr\t20\n"); is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),20,'P18 an older Loomy that advanced further wins, so no line is counted twice');
+}
+done_testing();

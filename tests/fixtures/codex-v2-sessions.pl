@@ -89,7 +89,7 @@ if ($action eq 'seed') {
     print $f encode_json(row('world_state',{full=>JSON::PP::false,state=>{fixture_padding=>'x'x300000}},5)),"\n"; close $f;
     append(4,item(4,6));
 } elsif ($action eq 'legacy-index') {
-    my $idx="$root/.loomy/logs/codex-native.idx";
+    my $idx="$root/.loomy/logs/structural-v1/codex-native.idx";
     open my $f,'<',$idx or die $!; my $s=decode_json(do{local $/;<$f>}); close $f;
     for my $cursor (values %{$s->{files}}) {
         delete @{$cursor->{meta}}{qw(v2 metadata_protocol)};

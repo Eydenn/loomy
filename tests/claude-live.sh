@@ -88,10 +88,10 @@ check 'out-of-order stop before async return completes the right agent once' ass
 ROOT="$WORK/privacy"; fixture seed; fixture hooks; LOOMY_JOURNAL_TASKS=0 poll
 check 'new adapter never copies prompts, arguments, file contents or private task labels' perl -0777 -e '
  for (@ARGV) {open my $f,"<",$_ or die; my $s=do{local $/;<$f>}; die unless ((stat($f))[2]&0777)==0600; die if $s=~/PRIVATE_|Implement fixture/}
-' "$ROOT/.loomy/logs/claude-native.idx"
+' "$ROOT/.loomy/logs/structural-v1/claude-native.idx"
 # Raw hook excerpts were authorized earlier; only new normalized events must respect the opt-out.
 check 'opt-out normalized projections have empty tasks' perl -MJSON::PP -e 'for (map {decode_json($_)} <>) {die if ($_->{bridge}//"") eq "claude-native" && ($_->{task}//"") ne ""}' "$ROOT/.loomy/logs/events.jsonl"
-check 'journal and checkpoint remain private and contain no transcript content' perl -0777 -e 'for (@ARGV){open my $f,"<",$_ or die;my $s=do{local $/;<$f>};die unless ((stat($f))[2]&0777)==0600;die if $s=~/PRIVATE_/}' "$ROOT/.loomy/logs/events.jsonl" "$ROOT/.loomy/logs/claude-native.idx"
+check 'journal and checkpoint remain private and contain no transcript content' perl -0777 -e 'for (@ARGV){open my $f,"<",$_ or die;my $s=do{local $/;<$f>};die unless ((stat($f))[2]&0777)==0600;die if $s=~/PRIVATE_/}' "$ROOT/.loomy/logs/events.jsonl" "$ROOT/.loomy/logs/structural-v1/claude-native.idx"
 ROOT="$WORK/multi"; fixture seed; fixture return
 perl "$REPO/tests/fixtures/codex-native.pl" compact-seed "$ROOT" "$CODEX_HOME/sessions" "$$"
 perl "$REPO/tests/fixtures/codex-native.pl" ownerless-cli "$ROOT" "$CODEX_HOME/sessions" "$$"
@@ -116,7 +116,7 @@ done
 check 'zero source/journal reads and no writes on warm idle, bounded signature CPU' perl -MTime::HiRes=clock_gettime,CLOCK_PROCESS_CPUTIME_ID -e '
  my ($module,$root,$projects)=@ARGV;require $module;
  Loomy::ClaudeNative::poll($root,$projects) for 1..3;
- my $idx="$root/.loomy/logs/claude-native.idx";my $journal="$root/.loomy/logs/events.jsonl";
+ my $idx="$root/.loomy/logs/structural-v1/claude-native.idx";my $journal="$root/.loomy/logs/events.jsonl";
  my $sig=Loomy::ClaudeNative::signature($idx);my $size=-s $journal;
  Loomy::ClaudeNative::watch_changed($root,$projects);
  my $t=clock_gettime(CLOCK_PROCESS_CPUTIME_ID);

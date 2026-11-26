@@ -97,7 +97,7 @@ sub guard_changed {
 }
 # A refused (unsupported/future) checkpoint is remembered per index against the primary+backup
 # stat signature: until it changes the same refusal is returned without reading anything.
-sub manifest_sig { my $idx=$_[0]; return join(';',map { my @s=Time::HiRes::stat($_); @s ? join(':',@s[0,1,7,9]) : '-' } $idx,"$idx.bak") }
+sub manifest_sig { my $idx=$_[0]; return join(';',map { my @s=Time::HiRes::stat($_); @s ? join(':',@s[0,1,7,9]) : '-' } $idx,"$idx.bak") . ';' . Loomy::LiveState::structural_signature($idx) }
 sub refused_now {
     my ($idx)=@_; my $r=$refused{$idx} or return 0;
     if ($r->{sig} eq manifest_sig($idx)) { $refusal=$r->{reason}; return 1 }
@@ -112,6 +112,8 @@ sub owned_label { quick($active); return Loomy::LiveState::content_label(@_) }
 sub rotate { my ($call,$journal,$writer)=@_; my @o=owner_opt($call); return @o ? Loomy::LiveState::journal_rotate_owned($journal,$writer,@o) : Loomy::LiveState::journal_rotate($journal,$writer) }
 sub recover { my ($call,$journal,$dir)=@_; return unless -e "$dir/rotation"; my @o=owner_opt($call); return @o ? Loomy::LiveState::recover_rotation_owned($journal,$dir,@o) : Loomy::LiveState::recover_rotation($journal,$dir) }
 sub owner_opt { my ($c,$fh)=@_; return () unless defined $c->{guard}; return {owner=>$c->{guard},context=>$c->{context},flush=>(defined $fh ? [$fh] : [])} }
+# Owner pair (when elected) plus the structural context: the options of every checkpoint load/save.
+sub checkpoint_opt { my ($c,$ctx,$fh)=@_; my ($o)=owner_opt($c,$fh); $o//={flush=>(defined $fh ? [$fh] : [])}; $o->{structural}=$ctx; return $o }
 sub quick {
     my $c=$_[0]; return 1 unless ref($c) eq 'HASH' && defined $c->{guard};
     return Loomy::LiveState->can('owner_check') ? Loomy::LiveState::owner_check({owner=>$c->{guard},context=>$c->{context}},'event') : Loomy::CollectorOwner::assert_owner_quick($c->{guard});
@@ -125,6 +127,8 @@ sub rethrow_owner { my $e=$_[0]; die $e if defined $e && $e =~ /\Acollector owne
 sub reset_caches { %cached=(); %inventory=(); %watch=(); %scope_seen=(); %guard_of=(); %roots_of=(); %refused=() }
 sub unsettled { my ($roots,$s)=@_; return grep { !($_->{at_eof}//0) && (!$roots || in_scope($roots,$_)) } values %{$s->{files}//{}} }
 
+# A terminal state replayed from the journal is not an activity: the closed checkpoint domain has no such value.
+sub activity_value { my $v=scalar_text($_[0]); return $v =~ /\A(?:start|running|busy|idle|waiting|tool|thinking|output)\z/ ? $v : 'unknown' }
 sub scalar_text { defined $_[0] && !ref($_[0]) ? "$_[0]" : '' }
 sub identity { my $v=defined $_[0] && !ref($_[0]) ? "$_[0]" : ''; return $v =~ /\A[A-Za-z0-9_.:-]{1,100}\z/ ? $v : '' }
 sub label { my $s=scalar_text($_[0]); $s =~ s/[^A-Za-z0-9 _.-]/ /g; return substr($s,0,40) }
@@ -161,7 +165,7 @@ sub input_signature {
     my $idx="$root/.loomy/logs/codex-native.idx";
     my $s=$cached{$idx} ? $cached{$idx}{state} : {};
     my $roots=$roots_of{$idx};
-    my %paths=map { $_=>1 } ($idx,"$root/.loomy/logs/events.jsonl",(grep { !$roots || in_scope($roots,$s->{files}{$_}) } keys %{$s->{files}//{}}),
+    my %paths=map { $_=>1 } ($idx,Loomy::LiveState::structural_path($idx),"$root/.loomy/logs/events.jsonl",(grep { !$roots || in_scope($roots,$s->{files}{$_}) } keys %{$s->{files}//{}}),
         keys %{$inventory{$sessions}{dirs}//{}},keys %{$inventory{$sessions}{invalid}//{}});
     my $day=strftime('%Y/%m/%d',gmtime($now));
     $paths{$sessions}=1;
@@ -701,7 +705,7 @@ sub poll {
     my $result=eval { poll_locked($call,$sessions) }; my $error=$@;
     end_call($call);
     if (my $why=refusal_reason($error)) { %cached=(); $refusal=$why; remember_refusal("$call->{store}/.loomy/logs/codex-native.idx",$why); return }
-    if ($error) { %cached=() if $error =~ /\Acollector owner /; die $error }
+    if ($error) { %cached=(); die $error }
     return $result;
 }
 sub poll_locked {
@@ -715,7 +719,7 @@ sub poll_locked {
     }
     return unless -d $sessions;
     my $idx="$dir/codex-native.idx"; my $journal="$dir/events.jsonl";
-    return unless safe_path($idx) && safe_path($journal);
+    return unless safe_path($idx) && safe_path($journal) && safe_path(Loomy::LiveState::structural_path($idx));
     # A promoted owner (new guard) reloads everything generation-dependent from storage.
     if (defined $guard && !$call->{transient} && guard_changed($idx,$guard)) { delete $cached{$idx}; delete $watch{$idx}; delete $inventory{$sessions} }
     $roots_of{$idx}=$roots; local $active=$call;
@@ -730,17 +734,18 @@ sub poll_locked {
     sysopen my $lock,"$idx.lock",O_RDWR|O_CREAT|O_NOFOLLOW,0600 or return;
     flock($lock,LOCK_EX|LOCK_NB) or return;
     chmod 0600,$lock or return;
-    my $isig=Loomy::LiveState::file_signature($idx);
+    my $isig=Loomy::LiveState::structural_signature($idx);
     my $s=$cached{$idx} && $cached{$idx}{sig} eq $isig ? $cached{$idx}{state} : undef;
     my $now=$ENV{LOOMY_NATIVE_NOW}//time; my $day=int($now/86400);
     if ($s && ($cached{$idx}{pruned_day}//-1)==$day && ($cached{$idx}{poll_sig}//'') eq input_signature($root,$sessions,$now)
         && ($cached{$idx}{scope_rev}//'') eq $scope_rev
         && !unsettled($roots,$s)
         && !@{$inventory{$sessions}{queue}//[]} && ($s->{journal}{at_eof}//0) && !pending_input($root,$sessions,$s,$roots)) {return $s}
-    $s=Loomy::LiveState::checkpoint_load($idx,owner_opt($call)) unless $s;
-    my $dirty=prune_checkpoint($s,$now);
     my $journal_lock=Loomy::LiveState::journal_lock($dir) or return;
     my $content_writer=Loomy::LiveState::content_writer($root); return unless $content_writer;
+    my $checkpoint_context=Loomy::LiveState::structural_context($content_writer,[$sessions],[@{$roots//[]},$root]);
+    my $origin; if (!$s) {my $lo=checkpoint_opt($call,$checkpoint_context); $s=Loomy::LiveState::checkpoint_load($idx,$lo); $origin=$lo->{origin}}
+    my $dirty=prune_checkpoint($s,$now); $dirty=1 if ($origin//'structural') ne 'structural';
     recover($call,$journal,$dir);
     sysopen my $out,$journal,O_RDWR|O_APPEND|O_CREAT|O_NOFOLLOW,0600 or return;
     chmod 0600,$out or return;
@@ -768,7 +773,7 @@ sub poll_locked {
     for my $record (lines($input,$jc,2097152)) {
         my $line=$record->[0];
         my $d=eval { Loomy::LiveState::decode_fast($line) }; next unless Loomy::LiveState::valid_event($d);
-        $s->{seen}{identity($d->{native_key})}=epoch($d->{ts}) || $now if identity($d->{native_key});
+        $s->{seen}{identity($d->{native_key})}=epoch($d->{ts}) || $now if identity($d->{native_key}) =~ /\A[0-9a-f]{64}\z/;   # only the producer digests; a foreign key cannot poison the structural map
         if ($s->{reconstructing} && ($d->{bridge}//'') eq 'codex-native' && identity($d->{agent_id})
             && scalar_text($d->{source_offset}) =~ /^\d+$/) {
             my $aid=identity($d->{agent_id}); my $prior=$s->{recovery_sources}{$aid};
@@ -783,7 +788,7 @@ sub poll_locked {
             $f->{id}=identity($d->{id}); $f->{turn}=identity($d->{turn_id});
             $f->{started}=stamp($d->{ts}) if ($d->{type}//'') eq 'delegation_start';
             $f->{finished}=($d->{type}//'') eq 'delegation' ? 1 : 0;
-            $f->{activity}=scalar_text($d->{activity}//$d->{state}) || 'unknown';
+            $f->{activity}=activity_value($d->{activity}//$d->{state});
             $f->{model}=identity($d->{model}); $f->{effort}=identity($d->{effort});
             $f->{last_observed_ts}=stamp($d->{ts});
         }
@@ -835,7 +840,7 @@ sub poll_locked {
             delete $s->{owners}{$key};
         } else { $live_owner{$group}=$key }
     }
-    if ($input ne $journal || !$jc->{at_eof}) { prune_checkpoint($s,$now); save($idx,$s,owner_opt($call,(defined fileno($out) ? $out : undef))); return $s }
+    if ($input ne $journal || !$jc->{at_eof}) { prune_checkpoint($s,$now); Loomy::LiveState::checkpoint_save($idx,$s,checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))); return $s }
     $dirty=1 if ($jc->{read_bytes}//0);
     my $discovery_bytes=discover($s,$sessions,$roots,$now,$scope_rev)//0; $dirty=1 if $discovery_bytes;
     # One-time repair: v2 turns ended "unknown" by older builds are re-resolved from their rollout (a later real end wins).
@@ -863,7 +868,7 @@ sub poll_locked {
             $f->{started}=($d->{type}//'') eq 'delegation_start' ? stamp($d->{ts})
                 : strftime('%Y-%m-%dT%H:%M:%SZ',gmtime($ts-($duration =~ /^\d+(?:\.\d+)?$/ ? $duration : 0)));
             $f->{last_observed_ts}=stamp($d->{ts}); $f->{finished}=($d->{type}//'') eq 'delegation' ? 1 : 0;
-            $f->{activity}=scalar_text($d->{activity}//$d->{state})||'unknown';
+            $f->{activity}=activity_value($d->{activity}//$d->{state});
             $f->{model}=identity($d->{model}); $f->{effort}=identity($d->{effort});
             $f->{journal_generation}=$generation; delete $f->{read_sig};
         } else {$f->{replay_fence}=epoch($d->{ts})}
@@ -971,7 +976,7 @@ sub poll_locked {
             $owner=owner_at(\@owners,$m->{id},$f->{last_evidence_ts}//$m->{ts},$m->{ts});
             my $snapshot=$s->{root_snapshots}{$m->{id}};
             if (!$f->{context} && !$f->{context_invalidated} && $f->{at_eof} && $snapshot && $snapshot->{known}
-                && $snapshot->{owner_pid} eq "$owner->{pid}" && epoch($snapshot->{ts})>=epoch($owner->{ts})-10) {
+                && ($snapshot->{owner_pid}//'') eq "$owner->{pid}" && epoch($snapshot->{ts})>=epoch($owner->{ts})-10) {
                 ++$f->{context_revision}; $f->{context_invalidated}=1;
             }
             if (my $c=$f->{context}) {
@@ -1041,8 +1046,11 @@ sub poll_locked {
                 task=>(($ENV{LOOMY_JOURNAL_TASKS}//'1') eq '0' ? '' : ($m->{task}||'Codex agent '.($m->{nickname}||$m->{id}))),nickname=>$m->{nickname},cost_in=>'unknown'};
             if ($m->{v2}) {
                 $base->{multi_agent_version}='v2';
-                $base->{task}=join(' ',grep {$_ ne ''} ($m->{nickname},$m->{role},$m->{task})) if ($ENV{LOOMY_JOURNAL_TASKS}//'1') ne '0';
+                $base->{task}=join(' ',grep {defined && $_ ne ''} ($m->{nickname},$m->{role},$m->{task})) if ($ENV{LOOMY_JOURNAL_TASKS}//'1') ne '0';
             }
+            # Structural checkpoints keep no title text: after a reload the source text is unknown, and an event must
+            # not overwrite an earlier title with a placeholder or an empty value.
+            delete @$base{qw(task nickname)} if !defined($m->{task}) && !defined($m->{nickname});
             delete @$base{qw(owner_pid pid_role)} if $owner->{unbound};
             $base->{label_ref}=$native_label_ref if $native_label_ref;
             $base->{label_refs}={%native_label_refs} if keys %native_label_refs;
@@ -1226,13 +1234,13 @@ sub poll_locked {
         }
     }
     # The append and checkpoint share one lock; crash recovery replays only unseen native keys.
-    unless (eval {$out->flush && $out->sync or die; 1}) {warn "Codex journal event skipped; append unavailable\n"; return $s}
+    unless (eval {$out->flush && $out->sync or die; 1}) {warn "Codex journal event skipped; append unavailable\n"; delete $cached{$idx}; delete $watch{$idx}; return}
     # Do not skip external owner/hooks appended between the read and our writes.
     my @end=stat($out);
     if ($end[7]>=8388608) {close $out; eval {rotate($call,$journal,$content_writer)} or do { rethrow_owner($@); warn "Codex journal rotation unavailable\n" }}
     prune_checkpoint($s,$now) if $dirty;
-    save($idx,$s,owner_opt($call,(defined fileno($out) ? $out : undef))) if $dirty;
-    $cached{$idx}={sig=>Loomy::LiveState::file_signature($idx),state=>$s,pruned_day=>$day,scope_rev=>$scope_rev};
+    Loomy::LiveState::checkpoint_save($idx,$s,checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))) if $dirty;
+    $cached{$idx}={sig=>Loomy::LiveState::structural_signature($idx),state=>$s,pruned_day=>$day,scope_rev=>$scope_rev};
     $cached{$idx}{poll_sig}=input_signature($root,$sessions,$now); $scope_seen{$idx}=$scope_rev;
     return $s;
 }

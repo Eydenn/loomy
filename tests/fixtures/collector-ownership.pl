@@ -297,7 +297,7 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
 {
     # S1: a clone-shipped checkpoint (tracked in the index) is refused before any preparation; mode is not a criterion.
     my $p=project(1); codex_source($p); claude_source($p,'claude-s1',1); status($p);
-    my $idx="$p/.loomy/logs/codex-native.idx"; chmod 0644,$idx or die;
+    my $idx="$p/.loomy/logs/codex-native.idx"; put($idx,"{}\n") unless -e $idx; chmod 0644,$idx or die;   # the adapters now write structural-v1/: seed the historical name
     git($p,'add','-f','.loomy/logs/codex-native.idx'); commit_all($p);
     my $gl="$work/git-calls"; unlink $gl; make_path("$work/fakegit");
     put("$work/fakegit/git","#!/bin/sh\necho \"\$*\" >> '$gl'\nexec /usr/bin/git \"\$@\"\n"); chmod 0755,"$work/fakegit/git";
@@ -313,7 +313,7 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
     # The remedy works: removing it from the index clears the refusal.
     git($p,'rm','--cached','--quiet','.loomy/logs/codex-native.idx'); commit_all($p); $r=status($p); unlike($r->{all},qr/is tracked by Git/,'S1 git rm --cached clears the refusal');
     # An untracked 0644 index still upgrades (the plain-mode refusal was rejected).
-    my $q=project(1); codex_source($q); status($q); my $qi="$q/.loomy/logs/codex-native.idx"; chmod 0644,$qi or die;
+    my $q=project(1); codex_source($q); status($q); my $qi="$q/.loomy/logs/codex-native.idx"; put($qi,"{}\n") unless -e $qi; chmod 0644,$qi or die;
     $r=status($q); is($r->{rc},0,'S1 an untracked 0644 checkpoint is still accepted'); is(((stat $qi)[2] & 07777),0600,'S1 and upgraded to 0600 by the preparation'); unlike($r->{all},qr/is tracked by Git/,'S1 with no refusal note');
     # Every shape the gate must catch, index-only (independent of the filesystem's case rules and of the repository size).
     my $shard='codex-native.idx.files-'.('a' x 64);
@@ -340,7 +340,7 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
     }
     {   # A project in a subdirectory of the repository.
         my $g=project(1); my $sub="$g/sub"; make_path("$sub/.loomy/logs",{mode=>0700}); chmod 0700,"$sub/.loomy"; codex_source($sub); status($sub);
-        git($g,'add','-f','sub/.loomy/logs/codex-native.idx'); commit_all($g);
+        put("$sub/.loomy/logs/codex-native.idx","{}\n") unless -e "$sub/.loomy/logs/codex-native.idx"; git($g,'add','-f','sub/.loomy/logs/codex-native.idx'); commit_all($g);
         my $o=status($sub); like($o->{all},qr/is tracked by Git/,'S1 a tracked checkpoint of a subdirectory project is refused');
     }
     {   # The index read is bounded: a git that hangs yields a clear refusal, not a hung command.
@@ -791,7 +791,7 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
         local $ENV{PATH}="$work/fakegit:$ENV{PATH}"; $E{codex}{run}->($fp); $ctr=-e $g ? 1 : 0 }
     is($ctr,0,'S1 the direct adapter command line never runs git (cached barrier verdict)');
     {   # live-state.pl --migrate applies the same gate before it reads anything.
-        my $x=project(1); codex_source($x); status($x); unlink "$x/.loomy/logs/checkpoint-v2"; git($x,'add','-f','.loomy/logs/codex-native.idx'); commit_all($x);
+        my $x=project(1); codex_source($x); status($x); unlink "$x/.loomy/logs/checkpoint-v2"; put("$x/.loomy/logs/codex-native.idx","{}\n") unless -e "$x/.loomy/logs/codex-native.idx"; git($x,'add','-f','.loomy/logs/codex-native.idx'); commit_all($x);
         my $o=$E{migrate}{run}->($x); is($o->{rc},0,'S1 --migrate over a tracked index exits 0'); ok(!-e "$x/.loomy/logs/checkpoint-v2",'S1 and migrates nothing');
     }
 }
@@ -800,6 +800,7 @@ sub commit_all {my ($root)=@_; git($root,'-c','user.name=F','-c','user.email=f@e
     my $p=project(1); status($p); my $idx="$p/.loomy/logs/codex-native.idx";
     put($idx,'{"version":2,"files":{'.join(',',map {"\"/s/$_\":{\"o\":1,\"pad\":\"".('x' x 200)."\"}"} 1..30000).'}}'); chmod 0600,$idx;
     my $size=-s $idx; cmp_ok($size,'>',4*1024*1024,"S2 the crafted manifest is $size bytes");
+    unlink glob("$p/.loomy/logs/structural-v1/*");   # R2: followers prefer a valid structural generation; this probes the historical name
     unlink "$p/.loomy/logs/checkpoint-v2";   # a follower stays capped even in an unmigrated store (only the owner's upgrade reads legacy sizes)
     my $r=run(['perl','-e',q{
         require "$ARGV[0]/scripts/lib/live-state.pl"; my $t=Time::HiRes::time();

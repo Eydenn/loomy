@@ -157,6 +157,7 @@ sub _owner_lib {
 # Returns the validated guard, or undef for a legacy/hook-origin call without options.
 sub _owner_of {
     my ($opts,$legacy_ok)=@_;
+    $opts=undef if ref($opts) eq 'HASH' && $opts->{structural} && !defined $opts->{owner};   # bare (guardless) structural call
     unless (defined $opts) {die "collector owner INVALID_GUARD\n" if $REQUIRE_OWNER && !$legacy_ok; return}
     die "collector owner INVALID_GUARD\n" unless ref($opts) eq 'HASH' && blessed($opts->{owner});
     _owner_lib();
@@ -320,6 +321,23 @@ sub _backup_refusal {
 # manifest is untouched; a supported backup may still be shown as stale), unavailable.
 sub checkpoint_peek {
     my ($path,$last)=@_;
+    my $r=eval {structural_peek($path,$last)};
+    return $r // {status=>'unavailable',checkpoint=>undef,reason=>'io-error'};
+}
+# New structural generation first; historical files only through the read-only legacy peek below.
+sub _structural_lib {
+    my $lib=abs_path(__FILE__); $lib =~ s{/[^/]+$}{/content-checkpoint.pl};
+    require $lib unless defined &Loomy::ContentCheckpoint::peek; return 1;
+}
+# Collector-origin load/save of the structural generation (adopting historical state read-only).
+sub structural_load {my ($path,$ctx,$opts)=@_; ref($opts) eq 'HASH' && $opts->{full} ? _fence($opts,$path,0) : _fence_load($opts,$path); _structural_lib(); return Loomy::ContentCheckpoint::load($path,$ctx,$opts)}
+sub structural_save {my ($path,$s,$ctx,$opts)=@_; _structural_lib(); return Loomy::ContentCheckpoint::save($path,$s,$ctx,$opts)}
+sub structural_context {my ($writer,$sources,$roots)=@_; _structural_lib(); return Loomy::ContentCheckpoint::context($writer->{policy}{project_id},$sources,$roots)}
+sub structural_path {_structural_lib(); return Loomy::ContentCheckpoint::store_path($_[0])}
+sub structural_signature {_structural_lib(); return Loomy::ContentCheckpoint::signature($_[0])}
+sub structural_peek {my ($path,$last)=@_; _structural_lib(); return Loomy::ContentCheckpoint::peek($path,$last)}
+sub legacy_peek {
+    my ($path,$last)=@_;
     my $r=eval {_checkpoint_peek($path,$last)};
     return $r // {status=>'unavailable',checkpoint=>undef,reason=>'io-error'};
 }
@@ -389,6 +407,9 @@ sub follower_read {
 # A supported-format failure is corruption; an unknown or future format is refused unchanged.
 sub checkpoint_load {
     my ($path,$opts)=@_; my $exists=0;
+    if (ref($opts) eq 'HASH' && $opts->{structural}) {   # R2: new generation, historical files only read
+        my ($s,$origin)=structural_load($path,$opts->{structural},$opts); $opts->{origin}=$origin; return $s;
+    }
     ref($opts) eq q(HASH) && $opts->{full} ? _fence($opts,$path,0) : _fence_load($opts,$path);
     my $lim=_read_limit($opts,$path);
     my ($pk,$p)=_checkpoint_read($path,0,$lim); ($pk,$p)=_checkpoint_read($path,0,$lim) if $pk eq 'changed';
@@ -470,6 +491,7 @@ sub atomic_file {
 }
 sub checkpoint_save {
     my ($path,$s,$opts)=@_;
+    return structural_save($path,$s,$opts->{structural},$opts) if ref($opts) eq 'HASH' && $opts->{structural};
     # Fence first: nothing is flushed, written, backed up or pruned without live ownership.
     _fence_save($opts,$path);
     die "collector owner INVALID_GUARD\n" if defined($opts) && ref($opts->{flush}) ne 'ARRAY';
@@ -702,14 +724,18 @@ sub migrate_checkpoints {
     my ($root,$opts)=@_; return 'unavailable' if ($ENV{LOOMY_JOURNAL}//'1') eq '0';
     my $dir="$root/.loomy/logs"; return 'unavailable' unless safe_path($dir) && -d $dir;
     return 'done' if -f "$dir/checkpoint-v2";
+    # R2: startup passes adopt_only. Historical v1/v2 indexes are then never rewritten and no marker is written:
+    # only the refusal pass runs, and the owning collector adopts valid old state by a bounded read.
+    my $adopt_only=ref($opts) eq 'HASH' && $opts->{adopt_only};
     _fence($opts,"$dir/checkpoint-v2",0);
     # Pure refusal pass over every tool, primary and backup, before any lock, load or save.
     for my $tool (qw(codex claude)) {
         my $idx="$dir/$tool-native.idx";
-        for my $candidate ($idx,"$idx.bak") {
+        for my $candidate ($idx,"$idx.bak","$dir/structural-v1/$tool-native.idx","$dir/structural-v1/$tool-native.idx.bak") {
             my ($k)=_checkpoint_read($candidate,0,$LEGACY_READ_LIMIT); return 'refused' if $k =~ /^unsupported-/;
         }
     }
+    return 'done' if $adopt_only;
     my $full=defined $opts ? {%$opts,full=>1,legacy=>1,flush=>(ref($opts->{flush}) eq 'ARRAY' ? $opts->{flush} : [])} : undef; # migration keeps the full fence everywhere
     my $lib=abs_path(__FILE__); $lib =~ s{/[^/]+$}{};
     require "$lib/codex-native.pl"; require "$lib/claude-native.pl";

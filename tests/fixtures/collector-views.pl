@@ -414,7 +414,7 @@ my $main=project(1); my $cx=codex_source($main); my $cl=claude_source($main,'cla
         my $d=pty_watch($u,'q',4,rows=>$size->[0],cols=>$size->[1]);
         like($d->{out},qr/Tracking unavailable \x{b7} run loomy doctor/,"L04 unsafe-lock footer at $size->[1]x$size->[0] shows the whole action");
     }
-    my $f=project(1); codex_source($f); claude_source($f,'claude-nar',1); status($f); my $fi="$f/.loomy/logs/claude-native.idx"; put($fi,$json->encode({version=>99})); chmod 0600,$fi;
+    my $f=project(1); codex_source($f); claude_source($f,'claude-nar',1); status($f); my $fi="$f/.loomy/logs/structural-v1/claude-native.idx"; put($fi,$json->encode({version=>99})); chmod 0600,$fi;
     my $d=pty_watch($f,'q',4,rows=>24,cols=>80); like($d->{out},qr/Newer checkpoints \x{b7} showing stored data \x{b7} update Loomy/,'L07 refusal footer at 80x24 is whole');
     # Every note is at most 70 characters (EN), action first.
     my $r=run(['bash','-c','source "$1/scripts/lib/ui.sh"; source "$1/scripts/lib/journal.sh"; for c in "owner owned owned - - FENCED -" "follower busy locked - draining - -" "follower busy locked - collecting - -" "follower unsafe unsafe-lock logs/collector.lock - - -" "follower incompatible invalid-record logs/collector-owner-v1.json - - -" "follower incompatible unsupported-protocol - - - -" "follower unsafe io-error - - - -" "owner owned owned - - - unsupported-version"; do set -- $c; ai_owner_note "$1" "$2" "$3" "${4#-}" "${5#-}" "${6#FENCED}" "${7#-}"; printf "%s\n" "$AI_OWNER_NOTE"; done','x',$repo]);
@@ -443,7 +443,7 @@ my $main=project(1); my $cx=codex_source($main); my $cl=claude_source($main,'cla
 # ---------------------------------------------------------------- L07: unsupported checkpoint formats are preserved, shown once
 {
     my $p=project(1); codex_source($p); claude_source($p,'claude-l07',1); status($p);
-    my $logs="$p/.loomy/logs"; my $idx="$logs/claude-native.idx"; my $good=bytes($idx); ok(length $good,'L07 a valid v2 primary exists');
+    my $logs="$p/.loomy/logs"; my $idx="$logs/structural-v1/claude-native.idx"; my $good=bytes($idx); ok(length $good,'L07 a valid v2 primary exists');
     put("$idx.bak",$good); chmod 0600,"$idx.bak"; put($idx,$json->encode({version=>99,sessions=>{}})); chmod 0600,$idx;
     my $claude=sub {[grep {m{/claude-native\.idx}} @{manifest($logs)}]}; my $before=$claude->();
     my $r=status($p); my $keep=$claude;
@@ -461,7 +461,7 @@ my $main=project(1); my $cx=codex_source($main); my $cl=claude_source($main,'cla
     # deferred / done / unavailable.
     my $q=project(1); codex_source($q); status($q); unlink "$q/.loomy/logs/checkpoint-v2";
     my $hq=hold($q); $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'deferred','L07 migration is deferred while an owner holds the slot'); drop($hq);
-    $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'done','L07 migration is done under a transient guard'); ok(-f "$q/.loomy/logs/checkpoint-v2",'L07 and writes its marker');
+    $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'done','L07 migration is done under a transient guard'); ok(!-f "$q/.loomy/logs/checkpoint-v2",'L07 and (R2) writes no marker: historical indexes are never rewritten at startup');
     is(inspect_root($q)->{reason},'free','L07 the migration releases the slot');
 }
 

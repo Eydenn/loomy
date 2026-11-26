@@ -165,14 +165,15 @@ my $project=\&Loomy::LiveState::project_journal_event;
   system($^X,"$repo/tests/fixtures/$tool-native.pl",'seed',$native,$sources,@args)==0 or die;
   my $poll=$tool eq 'claude' ? sub {Loomy::ClaudeNative::poll($native,$sources)} : sub {Loomy::CodexNative::poll($native,$sources)};
   $poll->(); my $prior=bytes("$native/.loomy/logs/events.jsonl");
-  my $sent_before=$tool eq 'claude' ? decode_json(bytes("$native/.loomy/logs/claude-native.idx"))->{sent} : undef;
+  my $sent_before=$tool eq 'claude' ? decode_json(bytes("$native/.loomy/logs/structural-v1/claude-native.idx"))->{sent} : undef;
   system($^X,"$repo/scripts/lib/$tool-native.pl",$native,$sources)==0 or die;
   is(bytes("$native/.loomy/logs/events.jsonl"),$prior,"P05 $tool cold restart emits no duplicate start/context");
   if ($tool eq 'claude') {
-   my $sent_after=decode_json(bytes("$native/.loomy/logs/claude-native.idx"))->{sent};
+   my $sent_after=decode_json(bytes("$native/.loomy/logs/structural-v1/claude-native.idx"))->{sent};
    is_deeply($sent_after,$sent_before,'P05 replay does not change persisted sent representation');
-   ok(!grep({/^sha256:/} values %$sent_after),'P05 checkpoint sent bodies stay in original R1 format');
-   unlink "$native/.loomy/logs/claude-native.idx"; unlink "$native/.loomy/logs/claude-native.idx.bak";
+   # R2 (approved difference): the checkpoint keeps only structural digests/markers, never the serialized R1 body.
+   ok(!grep({!/^(?:1|sha256:[0-9a-f]{64}|\d{4}-\d\d-\d\dT[0-9:.]+Z:[a-z_]+)$/} values %$sent_after),'P06 checkpoint sent holds no serialized body, only digests and markers');
+   unlink "$native/.loomy/logs/structural-v1/claude-native.idx"; unlink "$native/.loomy/logs/structural-v1/claude-native.idx.bak";
    system($^X,"$repo/scripts/lib/claude-native.pl",$native,$sources)==0 or die;
    is(bytes("$native/.loomy/logs/events.jsonl"),$prior,'P05 lost checkpoint reconstructs without re-emitting start/context');
    system($^X,"$repo/scripts/lib/claude-native.pl",$native,$sources)==0 or die;
@@ -462,7 +463,7 @@ label_file=native_label_root/'.loomy/logs/display-context-v1.jsonl'; original_la
 native_label=json.loads(original_labels); assert native_label['text']=='PRIVATE_DESCRIPTION' and native_label['source']=='claude-description'
 assert any(e.get('label_ref') for e in rows(native_label_root))
 assert 'PRIVATE_' not in json.dumps(rows(native_label_root))
-assert 'PRIVATE_DESCRIPTION' not in (native_label_root/'.loomy/logs/claude-native.idx').read_text()
+assert 'PRIVATE_DESCRIPTION' not in (native_label_root/'.loomy/logs/structural-v1/claude-native.idx').read_text()
 run(['perl',str(repo/'scripts/lib/claude-native.pl'),str(native_label_root),str(native_label_sources)])
 assert label_file.read_bytes()==original_labels
 print('PASS P23 no-hook Claude description has one scoped label, no prompt/checkpoint copy, empty descriptions remain unavailable')
@@ -636,11 +637,11 @@ for fault in ('usage','cursor'):
     script='''source "$REPO/scripts/lib/journal.sh"; ai_price_long_list() { :; }; ai_price() { printf '1 2 .1'; }; ai_usage_record "$PROJECT" "$TRANSCRIPT" lead'''
     env=dict(fault_env,WRITER_FAULT=fault,PROJECT=str(root),TRANSCRIPT=str(tr))
     run(['/bin/bash','-c',script],env=env)
-    assert not rows(root) and not (root/'.loomy/logs/usage.idx').exists(),fault
+    assert not rows(root) and not (root/'.loomy/logs/structural-v1/usage.idx').exists(),fault
     env.pop('WRITER_FAULT')
     run(['/bin/bash','-c',script],env=env); run(['/bin/bash','-c',script],env=env)
     assert len(rows(root))==2 and sum(e['messages'] for e in rows(root))==2
-    assert (root/'.loomy/logs/usage.idx').read_text().endswith('\t2\n')
+    assert (root/'.loomy/logs/structural-v1/usage.idx').read_text().endswith('\t2\n')
 print('PASS usage cursor never crosses a dropped event or failed commit; retry has no partial-batch double count')
 # C-locale Unicode inputs never reach an external Perl argv as excerpts.
 utf_root=work/'shell-utf8'; seed_policy(utf_root)

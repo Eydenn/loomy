@@ -118,7 +118,7 @@ if ($finding eq 'G2') {
     $n=Loomy::CodexNative::poll($root,$sessions) until $n->{journal}{at_eof};
     Loomy::CodexNative::poll($root,$sessions);
     $v->read_journal($journal); $v->projections($clock+7);
-    my $idx="$dir/codex-native.idx"; my $sig=Loomy::LiveState::file_signature($idx); my $max=0;
+    my $idx="$dir/structural-v1/codex-native.idx"; my $sig=Loomy::LiveState::file_signature($idx); my $max=0;
     for (1..100) {
         my $start=time(); Loomy::CodexNative::poll($root,$sessions); $v->read_journal($journal); $v->projections($clock+7);
         my $dt=time()-$start; $max=$dt if $dt>$max; die 'idle journal read' if $v->{read_bytes};
@@ -141,18 +141,18 @@ if ($finding eq 'G2') {
     die 'unfinished identity dropped' unless $s->{files}{'/source/active'}{id} eq 'active-turn';
 } elsif ($finding eq 'migration') {
     system($^X,"$repo/tests/fixtures/codex-native.pl",'seed',$root,$sessions,$$)==0 or die;
-    my $s=Loomy::CodexNative::poll($root,$sessions); my $idx="$dir/codex-native.idx";
+    my $s=Loomy::CodexNative::poll($root,$sessions); my $idx="$dir/structural-v1/codex-native.idx"; my $legacy="$dir/codex-native.idx";
     die 'migration has no active source cursor' unless grep {$_->{id} && !$_->{finished}} values %{$s->{files}};
     $s->{version}=1; $s->{seen}{sha256_hex("old-$_")}=1 for 1..65000;
     my %offset=map {$_=>$s->{files}{$_}{offset}} keys %{$s->{files}};
     my $active=(grep {$_->{id}} values %{$s->{files}})[0]; my $key=sha256_hex("$active->{id}:start");
-    $s->{seen}{$key}=1; write_state($idx,$s); die 'v1 fixture <=4 MiB' unless -s $idx>4194304;
+    $s->{seen}{$key}=1; write_state($legacy,$s); die 'v1 fixture <=4 MiB' unless -s $legacy>4194304; unlink glob "$dir/structural-v1/codex-native.idx*"; my $before=Digest::SHA::sha256_hex(do {open my $h,'<',$legacy or die; local $/; <$h>});   # intentionally legacy seed: adopted read-only
     my $ends=grep {$_->{type} eq 'delegation'} events(); my $starts=grep {$_->{type} eq 'delegation_start'} events();
     $s=Loomy::CodexNative::poll($root,$sessions);
     die 'version not migrated' unless $s->{version}==2;
     die 'current dedup lost' unless $s->{seen}{$key};
     die 'cursor lost' if grep {$s->{files}{$_}{offset}!=$offset{$_}} keys %offset;
-    die 'v2 too large' if -s $idx>2097152; die 'seen unbounded' if keys(%{$s->{seen}})>8100;
+    die 'v2 too large' if -s $idx>2097152; die 'historical v1 file was rewritten' unless $before eq Digest::SHA::sha256_hex(do {open my $h,'<',$legacy or die; local $/; <$h>}); die 'seen unbounded' if keys(%{$s->{seen}})>8100;
     die 'migration duplicated terminal' unless $ends==grep {$_->{type} eq 'delegation'} events();
     die 'migration duplicated active start' unless $starts==grep {$_->{type} eq 'delegation_start'} events();
     printf "v1 >4 MiB / 65,000 keys migrated: v2 %d bytes\n",-s $idx;
@@ -160,11 +160,11 @@ if ($finding eq 'G2') {
     my ($idx,$saved,$ends,$usage);
     if ($finding =~ /codex$/) {
         system($^X,"$repo/tests/fixtures/codex-native.pl",'seed',$root,$sessions,$$)==0 or die;
-        Loomy::CodexNative::poll($root,$sessions); $idx="$dir/codex-native.idx"; $saved=read_state($idx);
+        Loomy::CodexNative::poll($root,$sessions); $idx="$dir/structural-v1/codex-native.idx"; $saved=read_state($idx);
         system($^X,"$repo/tests/fixtures/codex-native.pl",'finish',$root,$sessions,$$)==0 or die;
         Loomy::CodexNative::poll($root,$sessions);
     } else {
-        launch(); returned(); child_record(4); poll(); $idx="$dir/claude-native.idx"; $saved=read_state($idx); notify(5); poll();
+        launch(); returned(); child_record(4); poll(); $idx="$dir/structural-v1/claude-native.idx"; $saved=read_state($idx); notify(5); poll();
     }
     rows($journal,{type=>'usage',ts=>ts(5),tool=>'claude',cost_usd=>0.25});
     $ends=grep {$_->{type} eq 'delegation'} events(); $usage=grep {$_->{type} eq 'usage'} events(); die 'no terminal fixture' unless $ends;
@@ -179,7 +179,7 @@ if ($finding eq 'G2') {
     die 'restart duplicated usage' unless $usage==grep {$_->{type} eq 'usage'} events();
 } elsif ($finding eq 'crash-batch' || $finding eq 'reconstruct-batch') {
     system($^X,"$repo/tests/fixtures/codex-native.pl",'seed',$root,$sessions,$$)==0 or die;
-    my $s=Loomy::CodexNative::poll($root,$sessions); my $idx="$dir/codex-native.idx"; my $saved=read_state($idx);
+    my $s=Loomy::CodexNative::poll($root,$sessions); my $idx="$dir/structural-v1/codex-native.idx"; my $saved=read_state($idx);
     my ($source)=grep {$s->{files}{$_}{meta}{parent}} sort keys %{$s->{files}};
     open my $f,'>>',$source or die;
     for my $i (1..15000) {

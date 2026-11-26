@@ -501,7 +501,7 @@ loomy_watch_feed() {
         # Follower: pure reads. The manifests are parsed only when their signature changes.
         $attempt->("follower",sub {
           my $dir="$canon/.loomy/logs";
-          my $sig=join(";",map {Loomy::LiveState::file_signature("$dir/$_")} qw(codex-native.idx codex-native.idx.bak claude-native.idx claude-native.idx.bak));
+          my $sig=join(";",map {Loomy::LiveState::file_signature("$dir/$_")} qw(codex-native.idx codex-native.idx.bak claude-native.idx claude-native.idx.bak structural-v1/codex-native.idx structural-v1/codex-native.idx.bak structural-v1/claude-native.idx structural-v1/claude-native.idx.bak));
           if (!defined($follow_sig) || $sig ne $follow_sig) {
             $follow_sig=$sig; my $peek=Loomy::LiveState::follower_read($live,$canon,\%last_peek);
             %refusal=(); for my $t (qw(codex claude)) { $refusal{$t}=$peek->{$t}{reason} if ($peek->{$t}{status}//"") eq "unsupported" }

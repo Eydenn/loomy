@@ -13,7 +13,7 @@ my $root="$work/$finding"; my $projects="$work/projects";
 make_path("$root/.loomy/logs");
 my $path="$projects/".Loomy::ClaudeNative::slug($root).'/lead.jsonl';
 my $journal="$root/.loomy/logs/events.jsonl";
-my $idx="$root/.loomy/logs/claude-native.idx";
+my $idx="$root/.loomy/logs/structural-v1/claude-native.idx"; my $legacy="$root/.loomy/logs/claude-native.idx";
 my $clock=1791853200;
 $ENV{LOOMY_NATIVE_NOW}=$clock+7;
 sub ts {strftime('%Y-%m-%dT%H:%M:%S',gmtime($clock+$_[0])).'.750Z'}
@@ -77,8 +77,8 @@ if ($finding eq 'F1') {
         $lead->{calls}{"c$_"}={started=>ts(-700003),ended=>ts(-700000),state=>'done',status=>'ok',role=>'agent',task=>'x'x5500};
         $s->{sent}{"context:cl:old:c$_"}=encode_json({task=>'x'x5500});
     }
-    open my $f,'>',$idx or die $!; print $f encode_json($s); close $f;
-    die 'growth fixture not >16 MiB' unless -s $idx>16777216;
+    open my $f,'>',$legacy or die $!; print $f encode_json($s); close $f;   # intentionally legacy seed: adopted read-only
+    die 'growth fixture not >16 MiB' unless -s $legacy>16777216;
     $s=poll(); die 'old calls/sent not pruned' if keys %{$s->{sessions}} || keys %{$s->{sent}};
     die 'checkpoint not bounded' unless -s $idx<2097152;
     my $sig=Loomy::ClaudeNative::signature($idx);
@@ -108,7 +108,7 @@ if ($finding eq 'F1') {
     Loomy::ClaudeNative::watch_changed($root,$projects);
     notification('call','completed',4);
     die 'change not detected' unless Loomy::ClaudeNative::watch_changed($root,$projects);
-    sysopen my $lock,"$idx.lock",O_RDWR or die $!; flock($lock,LOCK_EX|LOCK_NB) or die $!;
+    sysopen my $lock,"$legacy.lock",O_RDWR or die $!; flock($lock,LOCK_EX|LOCK_NB) or die $!;
     die 'contended poll unexpectedly succeeded' if defined Loomy::ClaudeNative::poll($root,$projects);
     close $lock;
     # G6 uses a five-second retry lease and a stable lock, not the replaceable checkpoint inode.

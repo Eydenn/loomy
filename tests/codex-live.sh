@@ -87,12 +87,12 @@ for view in live list diagram; do
 done
 fixture wait; poll; fixture wait-unrelated; poll
 check 'unrelated output cannot clear unresolved wait; no ordinary-call journal heartbeat' perl -MJSON::PP -e '
- my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{task}//"") eq "consolidation"} @e;
+ my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @e;
  die unless $a[-1]{state} eq "waiting";
- die if grep {($_->{task}//"") eq "consolidation" && $_->{ts} eq "2026-10-13T00:59:58Z"} @e;
+ die if grep {($_->{turn_id}//$_->{id}//"") =~ /00000012/ && $_->{ts} eq "2026-10-13T00:59:58Z"} @e;
 ' "$J"
 fixture wait-result; poll
-check 'matched wait result returns to running' perl -MJSON::PP -e 'my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{task}//"") eq "consolidation"} @e; die unless $a[-1]{state} eq "running";' "$J"
+check 'matched wait result returns to running' perl -MJSON::PP -e 'my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @e; die unless $a[-1]{state} eq "running";' "$J"
 fixture finish; poll
 for width in 40 52 65 80 100 170; do
  COLUMNS="$width" LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" --once >"$WORK/narrow-$width"
@@ -131,7 +131,7 @@ check 'persistent reducer seeks before decoding and reads zero idle bytes' perl 
 check 'unchanged source/checkpoint has zero delta writes after warm-up' perl -MTime::HiRes=stat -MJSON::PP -e '
  my ($module,$root,$sessions)=@ARGV; require $module;
  Loomy::CodexNative::poll($root,$sessions); Loomy::CodexNative::poll($root,$sessions);
- my $idx="$root/.loomy/logs/codex-native.idx"; my $journal="$root/.loomy/logs/events.jsonl";
+ my $idx="$root/.loomy/logs/structural-v1/codex-native.idx"; my $journal="$root/.loomy/logs/events.jsonl";
  my $stamp=(stat($idx))[9]; my $size=-s $journal;
  for (1..10) {my $s=Loomy::CodexNative::poll($root,$sessions); die if grep {($_->{read_bytes}//0)>0} values %{$s->{files}}}
  die unless (stat($idx))[9]==$stamp && (-s $journal)==$size;
@@ -148,7 +148,7 @@ check 'lease expiry is stale without invented terminal; child evidence reactivat
 ' "$REPO/scripts/lib/live-state.pl" "$REPO/scripts/lib/codex-native.pl" "$ROOT" "$CODEX_HOME/sessions"
 LOOMY_WATCH_TOOL=claude COLUMNS=170 LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" --once >"$WORK/filter"
 check 'view filter reports hidden groups and preserves collection' grep -q 'hidden groups' "$WORK/filter"
-check 'private modes and allowlisted saved fields' perl -0777 -e 'for(@ARGV){open my $f,"<",$_ or die; die unless ((stat($f))[2]&0777)==0600; my $s=do{local $/;<$f>}; die if $s=~/PRIVATE_|developer_instructions|tool_arguments/}' "$J" "$ROOT/.loomy/logs/codex-native.idx"
+check 'private modes and allowlisted saved fields' perl -0777 -e 'for(@ARGV){open my $f,"<",$_ or die; die unless ((stat($f))[2]&0777)==0600; my $s=do{local $/;<$f>}; die if $s=~/PRIVATE_|developer_instructions|tool_arguments/}' "$J" "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
 fixture surface-leads; poll
 check 'exec, vscode IDE and future surfaces are all discoverable' perl -MJSON::PP -e '
  my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>;
@@ -238,7 +238,7 @@ check 'only the current owner end closes resumed work, without extending the old
  open my $i,"<",$index or die; my $n=decode_json(do{local $/;<$i>});
  my @o=sort {$a->{ts} cmp $b->{ts}} values %{$n->{owners}};
  die unless @o==2 && $o[0]{ended} eq "2026-10-13T01:00:00Z" && $o[1]{ended} eq "2026-10-13T01:00:30Z";
-' "$J" "$ROOT/.loomy/logs/codex-native.idx"
+' "$J" "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
 ROOT="$WORK/dead-owner-resume"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/dead-owner-codex"
 perl "$REPO/tests/fixtures/codex-native.pl" compact-seed "$ROOT" "$CODEX_HOME/sessions" 99999999; poll
 fixture after-owner; LOOMY_NATIVE_NOW=1791853220 poll

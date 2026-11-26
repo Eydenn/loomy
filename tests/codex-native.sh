@@ -210,7 +210,7 @@ ROOT="$WORK/security"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$W
 fixture seed; cp "$J" "$WORK/journal-target"; rm "$J"; ln -s "$WORK/journal-target" "$J"; cp "$WORK/journal-target" "$WORK/journal-original"
 check 'journal symlink rejected' poll
 check 'journal symlink target untouched' cmp "$WORK/journal-target" "$WORK/journal-original"
-rm "$J"; cp "$WORK/journal-original" "$J"; mkdir -p -m 700 "$ROOT/.loomy/logs/structural-v1"; ln -s "$WORK/journal-target" "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
+rm "$J"; cp "$WORK/journal-original" "$J"; mkdir -p "$ROOT/.loomy/logs/structural-v1"; chmod 700 "$ROOT/.loomy/logs/structural-v1"; ln -s "$WORK/journal-target" "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
 check 'checkpoint symlink rejected' poll
 check 'checkpoint symlink target untouched' cmp "$WORK/journal-target" "$WORK/journal-original"
 rm "$ROOT/.loomy/logs/structural-v1/codex-native.idx"

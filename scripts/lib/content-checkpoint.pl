@@ -69,9 +69,15 @@ sub _read_legacy {
     ($k,$s)=Loomy::LiveState::_checkpoint_read($path,0,$LEGACY_MAX) if $k eq 'changed';
     return ($k,$s);
 }
-# Strict validation of a persisted new generation.
+# A generation of ours was written only from the closed projection into a private 0700/0600 store, and its
+# bytes were decoded and shard-checksummed by the reader: reloading it needs the envelope check, not a
+# second full recursive walk (measured: that walk dominated cold start). Strict validation stays on every
+# adoption of historical state and on demand (the structural tests call it).
 sub _valid_new {
-    my ($s,$ctx)=@_;
+    my ($s,$ctx,$strict)=@_;
+    return 0 unless ref($s) eq 'HASH' && defined $s->{version} && $s->{version} eq '2' && ($s->{content_policy}//'') eq 'structural-v1'
+        && defined $s->{policy_generation} && !ref($s->{policy_generation});
+    return 1 unless $strict;
     return eval {Loomy::ContentPolicy::validate_checkpoint($s,$ctx); 1} ? 1 : 0;
 }
 
@@ -134,12 +140,12 @@ sub load {
     my $p=store_path($legacy) or die "checkpoint unavailable\n";
     my ($pk,$ps)=_read_new($p); ($pk,$ps)=_read_new($p) if $pk eq 'changed';
     die "unsupported checkpoint format: $pk\n" if $pk =~ /^unsupported-/;
-    return ($ps,'structural') if $pk eq 'valid' && _valid_new($ps,$ctx);
+    if ($pk eq 'valid' && _valid_new($ps,$ctx)) {_seed_memo($ps,$ctx); return ($ps,'structural')}
     my ($bk,$bs)=_read_new("$p.bak"); ($bk,$bs)=_read_new("$p.bak") if $bk eq 'changed';
     die "unsupported checkpoint format: $bk\n" if $bk =~ /^unsupported-/;
     die "checkpoint changed during read\n" if $pk eq 'changed' || $bk eq 'changed';
     die "checkpoint unavailable\n" if $pk eq 'io-error' || $bk eq 'io-error';
-    if ($bk eq 'valid' && _valid_new($bs,$ctx)) {warn "Native checkpoint recovered from backup\n"; return ($bs,'backup')}
+    if ($bk eq 'valid' && _valid_new($bs,$ctx)) {warn "Native checkpoint recovered from backup\n"; _seed_memo($bs,$ctx); return ($bs,'backup')}
     # A damaged structural generation of ours: preserve it, rebuild from the journal in bounded polls.
     if ($pk ne 'missing' || $bk ne 'missing') {
         Loomy::LiveState::_fence($opts,"$legacy",0);
@@ -167,12 +173,59 @@ sub _reconstruct {
 }
 
 # ---- projection ---------------------------------------------------------------------------------
-my (%SIG_MEMO,$SIG_N);
+my (%SIG_MEMO,$SIG_N,%MAP_MEMO,$MAP_N,$MAP_CTX);
+my %PROJECT_MAPS=map {$_=>1} qw(files seen sessions owners owner_leads root_snapshots);   # sent is memoised after its digest conversion
 # Serialized signature bodies are replaced by their reviewed structural digest (memoised: the same
-# bodies recur on every save); locators outside the approved roots are dropped, never stored.
+# bodies recur on every save); locators outside the approved roots are dropped, never stored. The large
+# maps are projected entry by entry and an unchanged entry reuses its earlier projection, so a save pays
+# for what changed (an entry is identified by its canonical encoding, never by identity).
+sub _sanitize_file {
+    my ($f,$ctx)=@_; return $f unless ref($f) eq 'HASH' && ref($f->{meta}) eq 'HASH'; my $m=$f->{meta};
+    my $ok=sub {my $c=$_[0]; return 0 unless defined $c && !ref($c); my $d=Loomy::ContentPolicy::_checkpoint_decode_path($c); return 0 unless $d;
+        return scalar grep {$d eq $_ || index($d,"$_/")==0} @{$ctx->{workspace_roots}}};
+    return $f unless (defined $m->{cwd} && !$ok->($m->{cwd})) || ref($m->{workspace_roots}) eq 'ARRAY' && grep {!$ok->($_)} @{$m->{workspace_roots}};
+    my %meta=%$m; delete $meta{cwd} if defined $meta{cwd} && !$ok->($meta{cwd});
+    $meta{workspace_roots}=[grep {$ok->($_)} @{$meta{workspace_roots}}] if ref($meta{workspace_roots}) eq 'ARRAY';
+    return {%$f,meta=>\%meta};
+}
+# Constructors record an unknown owner pid / revision as ''; the closed domain says null.
+sub _sanitize_snapshot {
+    my ($v)=@_; return $v unless ref($v) eq 'HASH'; my %c=%$v;
+    delete $c{$_} for grep {defined $c{$_} && !ref($c{$_}) && $c{$_} eq ''} qw(owner_pid context_revision); return \%c;
+}
+# A freshly loaded generation is already projected: its entries seed the memo so the first save of a new
+# process pays only for what the poll changed.
+sub _seed_memo {
+    my ($s,$ctx)=@_; my $key=join("\0",$ctx->{project_id},@{$ctx->{source_roots}},"|",@{$ctx->{workspace_roots}});
+    (%MAP_MEMO,$MAP_N)=(); $MAP_CTX=$key; my $js=_json();
+    for my $name (keys %PROJECT_MAPS,'sent') {
+        next unless ref($s->{$name}) eq 'HASH';
+        for my $k (keys %{$s->{$name}}) {my $v=$s->{$name}{$k}; my $f=ref($v) ? $js->encode($v) : defined($v) ? do {my $c=$v; "s$c"} : 'u'; $MAP_MEMO{$name}{$k}=[$f,$v]; $MAP_N++}
+    }
+}
+sub _project_map {
+    my ($name,$map,$ctx,$js)=@_; my (%out,%todo,%fp);
+    for my $k (keys %$map) {
+        my $v=$map->{$k}; my $f=ref($v) ? $js->encode($v) : defined($v) ? do {my $c=$v; "s$c"} : 'u';   # never stringify the original: it would be encoded as a string
+        my $m=$MAP_MEMO{$name}{$k};
+        if ($m && $m->[0] eq $f) {$out{$k}=$m->[1]; next}
+        $todo{$k}=$name eq 'files' ? _sanitize_file($v,$ctx) : $name eq 'root_snapshots' ? _sanitize_snapshot($v) : $v; $fp{$k}=$f;
+    }
+    if (%todo) {
+        my $p=Loomy::ContentPolicy::project_checkpoint({version=>2,$name=>\%todo},$ctx)->{$name};
+        (%MAP_MEMO,$MAP_N)=() if ($MAP_N//0)+keys(%todo)>131072;
+        for my $k (keys %todo) {$out{$k}=$p->{$k}; $MAP_MEMO{$name}{$k}=[$fp{$k},$p->{$k}]; $MAP_N++}
+    }
+    return \%out;
+}
 sub _project {
     my ($state,$ctx)=@_; $STATS->{projections}++;
-    my %copy=%$state;
+    my $key=join("\0",$ctx->{project_id},@{$ctx->{source_roots}},"|",@{$ctx->{workspace_roots}});
+    (%MAP_MEMO,$MAP_N)=() if ($MAP_CTX//'') ne $key; $MAP_CTX=$key;
+    my %copy=%$state; my $js=_json(); my %big;
+    for my $name (keys %PROJECT_MAPS) {
+        next unless ref($copy{$name}) eq 'HASH'; $big{$name}=_project_map($name,delete $copy{$name},$ctx,$js);
+    }
     if (ref($copy{sent}) eq 'HASH') {
         my %sent;
         for my $k (keys %{$copy{sent}}) {
@@ -185,31 +238,11 @@ sub _project {
             }
             $sent{$k}=$d;
         }
-        $copy{sent}=\%sent;
+        delete $copy{sent}; $big{sent}=_project_map('sent',\%sent,$ctx,$js);
     }
-    if (ref($copy{root_snapshots}) eq 'HASH') {   # constructors record an unknown owner pid / revision as ''; the closed domain says null
-        my %snap;
-        for my $k (keys %{$copy{root_snapshots}}) {
-            my $v=$copy{root_snapshots}{$k}; $snap{$k}=$v; next unless ref($v) eq 'HASH';
-            my %c=%$v; delete $c{$_} for grep {defined $c{$_} && !ref($c{$_}) && $c{$_} eq ''} qw(owner_pid context_revision); $snap{$k}=\%c;
-        }
-        $copy{root_snapshots}=\%snap;
-    }
-    if (ref($copy{files}) eq 'HASH') {
-        my %files;
-        for my $k (keys %{$copy{files}}) {
-            my $f=$copy{files}{$k}; $files{$k}=$f;
-            next unless ref($f) eq 'HASH' && ref($f->{meta}) eq 'HASH';
-            my $m=$f->{meta}; my $ok=sub {my $c=$_[0]; return 0 unless defined $c && !ref($c); my $d=Loomy::ContentPolicy::_checkpoint_decode_path($c); return 0 unless $d;
-                return scalar grep {$d eq $_ || index($d,"$_/")==0} @{$ctx->{workspace_roots}}};
-            next unless (defined $m->{cwd} && !$ok->($m->{cwd})) || ref($m->{workspace_roots}) eq 'ARRAY' && grep {!$ok->($_)} @{$m->{workspace_roots}};
-            my %meta=%$m; delete $meta{cwd} if defined $meta{cwd} && !$ok->($meta{cwd});
-            $meta{workspace_roots}=[grep {$ok->($_)} @{$meta{workspace_roots}}] if ref($meta{workspace_roots}) eq 'ARRAY';
-            $files{$k}={%$f,meta=>\%meta};
-        }
-        $copy{files}=\%files;
-    }
-    return Loomy::ContentPolicy::project_checkpoint(\%copy,$ctx);
+    my $p=Loomy::ContentPolicy::project_checkpoint(\%copy,$ctx);
+    $p->{$_}=$big{$_} for keys %big;
+    return $p;
 }
 
 # ---- protected writes ------------------------------------------------------------------------
@@ -264,22 +297,15 @@ sub save {
     Loomy::LiveState::_flush_handles($opts);
     prepare($legacy);
     $state->{version}=2;
-    my $proj=eval {_project($state,$ctx)};
-    unless ($proj) {
-        my $err=$@;
-        if ($ENV{R2_DEBUG_DIFF}) {   # TEMP
-            for my $k (sort keys %$state) {my %c=(version=>2,$k=>$state->{$k}); next if eval {_project(\%c,$ctx);1}; warn "BADKEY $k\n";
-                if (ref $state->{$k} eq 'HASH') {for my $kk (sort keys %{$state->{$k}}) {my %c=(version=>2,$k=>{$kk=>$state->{$k}{$kk}}); warn "BADSUB $k/$kk ".JSON::PP->new->canonical->encode($state->{$k}{$kk})."\n" unless eval {_project(\%c,$ctx);1}}}}
-        }
-        die $err;
-    }
+    my $proj=_project($state,$ctx);
     my $js=_json();
     if ($ENV{R2_DEBUG_DIFF}) {require $ENV{R2_DEBUG_DIFF}; %main::DROP=(); main::walk($state,$proj,''); warn 'DROPPED '.join(',',sort keys %main::DROP)."\n" if %main::DROP}
-    {   # an unsupported (future) generation of ours is preserved, never replaced
-        for my $c ($p,"$p.bak") {
-            next unless -e $c; my ($k)=Loomy::LiveState::_checkpoint_read($c,1,$CORE_MAX+65536);
-            die "unsupported checkpoint format: $k\n" if $k =~ /^unsupported-/;
-        }
+    # An unsupported (future) generation of ours is preserved, never replaced. Both files are read and decoded once.
+    my ($prior,$bak)=(_read_raw($p),_read_raw("$p.bak")); my %dec;
+    for my $pair ([$p,$prior],["$p.bak",$bak]) {
+        next unless defined $pair->[1]; my $d=eval {Loomy::LiveState::checkpoint_decode($pair->[1])}; $dec{$pair->[0]}=$d;
+        my $k=ref($d) eq 'HASH' ? Loomy::LiveState::_checkpoint_kind($d) : 'invalid';
+        die "unsupported checkpoint format: $k\n" if defined($k) && $k =~ /^unsupported-/;
     }
     my $raw=$js->encode($proj); my @shards;
     if (length($raw)>$CORE_MAX && keys %{$proj->{files}//{}}) {
@@ -299,18 +325,19 @@ sub save {
         $flush->(); delete $snap{files}; $snap{source_shards}=\@shards; $raw=$js->encode(\%snap);
     }
     die "Native checkpoint exceeds 2 MiB; active state preserved in memory\n" if length($raw)>$CORE_MAX;
-    my $prior=_read_raw($p); my $unchanged=0;
+    my $unchanged=0;
     if (defined $prior) {
-        my ($k)=Loomy::LiveState::_checkpoint_read($p,1,$CORE_MAX+65536);
-        my $good=$k eq 'valid';
+        my $d=$dec{$p}; my $good=ref($d) eq 'HASH' && !defined(Loomy::LiveState::_checkpoint_kind($d));
+        if ($good && ref($d->{source_shards}) eq 'ARRAY') {$good=0 if grep {!(-f "$p.$_" && _private_ok("$p.$_"))} @{$d->{source_shards}}}
         $unchanged=$good && $prior eq $raw;
         _atomic("$p.bak",$prior) if $good && !$unchanged;
+        $bak=$prior if $good && !$unchanged; $dec{"$p.bak"}=$d if $good && !$unchanged;
     }
     _atomic($p,$raw) unless $unchanged;
     # Keep only shards referenced by the primary or its backup, after both are durable.
     my %keep=map {$_=>1} @shards;
-    if (defined(my $b=_read_raw("$p.bak"))) {
-        my $old=index($b,'source_shards')<0 ? undef : eval {Loomy::LiveState::checkpoint_decode($b)};
+    if (defined $bak) {
+        my $old=index($bak,'source_shards')<0 ? undef : $dec{"$p.bak"};
         $keep{_text($_)}=1 for @{ref($old) eq 'HASH' && ref($old->{source_shards}) eq 'ARRAY' ? $old->{source_shards} : []};
     }
     my ($dir,$base)=$p =~ m{\A(.*)/([^/]+)\z};

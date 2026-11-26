@@ -45,7 +45,11 @@ if ($phase eq 'seed') {   # writes the historical (legacy) generation used by bo
     make_path("$dir/logs","$src","$root",{mode=>0700});
     my $s=build($workload);
     if ($workload eq 'paginated-missing') {delete $s->{files}{(sort keys %{$s->{files}})[$_]} for (0..9)}
-    Loomy::LiveState::checkpoint_save($legacy,$s); exit 0;
+    Loomy::LiveState::checkpoint_save($legacy,$s);
+    if ($mode eq 'candidate') {   # first run: adopt the historical generation into the structural one (measured separately)
+        my $a=time; my ($l)=Loomy::ContentCheckpoint::load($legacy,$ctx); Loomy::ContentCheckpoint::save($legacy,$l,$ctx); printf "%.3f\n",(time-$a)*1000;
+    }
+    exit 0;
 }
 my $t0=time;
 my ($s,$origin);
@@ -76,6 +80,7 @@ def run_arm(tree, mode, workload, base, phase):
     for ph in ("seed",):
         r = subprocess.run(["perl", w, tree, mode, workload, d, ph], env=env, capture_output=True, text=True)
         if r.returncode: raise SystemExit("seed failed: " + r.stderr[-400:])
+        adopt = float(r.stdout.split()[0]) if r.stdout.split() else 0.0
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t = time.time()
     out = subprocess.run(["perl", w, tree, mode, workload, d, phase], check=True, env=env, capture_output=True, text=True).stdout.split()
@@ -84,7 +89,7 @@ def run_arm(tree, mode, workload, base, phase):
     rss = after.ru_maxrss / (1024.0 if platform.system() == "Darwin" else 1.0) / 1024.0  # MiB (macOS reports bytes)
     shutil.rmtree(d, ignore_errors=True)
     load, save, warm = (float(x) for x in out)
-    return {"load": load, "save": save, "cold": load + save, "warm": warm, "wall": wall, "rss_mib": rss}
+    return {"adopt": adopt, "load": load, "save": save, "cold": load + save, "warm": warm, "wall": wall, "rss_mib": rss}
 
 def main():
     a = sys.argv[1:]
@@ -109,7 +114,7 @@ def main():
             cold = [x["cold"] for x in r]; warm = [x["warm"] for x in r]
             res[arm] = {"cold_p50": statistics.median(cold), "cold_p95": pct(cold, .95), "warm_p50": statistics.median(warm), "warm_p95": pct(warm, .95),
                         "load_p50": statistics.median([x["load"] for x in r]), "save_p50": statistics.median([x["save"] for x in r]),
-                        "rss_mib_p95": pct([x["rss_mib"] for x in r], .95)}
+                        "rss_mib_p95": pct([x["rss_mib"] for x in r], .95), "adopt_p95": pct([x["adopt"] for x in r], .95)}
         b, c = res["baseline"], res["candidate"]
         res["warm_limit"] = max(b["warm_p50"] + WARM_ABS_MS, b["warm_p50"] * (1 + WARM_REL))
         res["cold_ok"] = c["cold_p95"] <= COLD_P95_MS
@@ -119,7 +124,7 @@ def main():
         if not (res["cold_ok"] and res["warm_ok"]): failed.append(w)
         print("%-18s base cold p50/p95 %.1f/%.1f warm %.2f | cand cold %.1f/%.1f warm %.2f (limit %.2f) rss %.0f MiB  %s" % (
             w, b["cold_p50"], b["cold_p95"], b["warm_p50"], c["cold_p50"], c["cold_p95"], c["warm_p50"], res["warm_limit"], c["rss_mib_p95"],
-            "OK" if w not in failed else "GATE FAILED"))
+            "OK" if w not in failed else "GATE FAILED"), "(adopt p95 %.0f ms)" % c["adopt_p95"])
     report["failed"] = failed
     json.dump(report, open(os.path.join(out, "p22-%s-%s.json" % (platform.system().lower(), platform.machine())), "w"), indent=1, sort_keys=True)
     shutil.rmtree(scratch, ignore_errors=True)

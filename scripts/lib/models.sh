@@ -697,7 +697,13 @@ ai_result_json_stdin() {
 }
 
 # Keep the native-hook API; bridges pass answer content directly on stdin.
-ai_result_json() { printf '%s' "$2" | ai_result_json_stdin "$1"; }
+ai_result_json() {
+  local out outcome
+  out="$(printf '%s' "$2" | ai_result_json_stdin "$1")" || out=""
+  # Optional metadata never aborts a strict caller or leaks a partial object: fall back to the shell-side outcome.
+  case "$out" in ,\"format\":*\"outcome\":\"*\") ;; *) outcome="$(ai_result_outcome "$2")"; out=",\"format\":\"structured\",\"outcome\":\"${outcome:-unformatted}\"" ;; esac
+  printf '%s' "$out"
+}
 
 # ai_env_for <mode> <lead>: works out the environment from the mode, the requested main tool and the installed tools.
 # Sets AI_ENV and AI_ENV_NOTE (explanation of the fallback, possibly empty).

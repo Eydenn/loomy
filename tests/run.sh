@@ -4702,7 +4702,8 @@ grep -q "$HOME" "$DW"/docs/reports/report-*.md && ko "report: local path leaked 
 file_has "report: Markdown tables" "$(ls "$DW"/docs/reports/report-*.md | head -1)" "^\| Tokens \|"
 (cd "$DW" && "$LOOMY" report --md reports) >/dev/null 2>&1
 ls "$DW"/reports/report-*.md >/dev/null 2>&1 && ok "report: Markdown file in a chosen folder" || ko "report: chosen folder ignored"
-# R2 T4: --all lists only projects with an existing identity (it never creates one).
+# R2 T4: --all lists only projects with an existing identity (it never creates one or registers a project).
+bash -c 'source "$1/scripts/lib/config.sh"; loomy_project_register "$2"' _ "$REPO" "$DW"
 printf 'p%s\n' "$(printf 'a%.0s' $(seq 1 64))" >"$DW/.loomy/project-id"; chmod 600 "$DW/.loomy/project-id"
 "$LOOMY" report --all >"$OUT" 2>&1
 has "report --all: projects listed" "dayto"

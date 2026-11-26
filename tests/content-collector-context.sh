@@ -95,6 +95,16 @@ SKIP: {
 # stale claim (other pid/birth) is not trusted: preprotocol collector is held
 {open my $f,'>',Loomy::CollectorContent::claim_path($logs) or die; print $f $json->encode({protocol_version=>1,project_id=>$pid_of,collector_pid=>$child+7,collector_birth=>'old',collector_epoch=>'e' x 64,journal_enabled=>1,tasks_restricted=>0})."\n"; close $f; chmod 0600,Loomy::CollectorContent::claim_path($logs)}
 $a=Loomy::CollectorContent::attest($want,$ctx); $d=Loomy::CollectorContent::admit($want,$a); is($d->{decision},'hold','P18 a stale pid/birth claim leaves the collector unknown: held, not replaced');
+# S2: 'requester' needs the pid AND the birth of the LOCK record; a reused pid with another or no birth is unknown, held.
+{
+    my $facts=Loomy::CollectorOwner::inspect($ctx); my $rb=ref($facts) eq 'HASH' && ref($facts->{record}) eq 'HASH' ? $facts->{record}{birth} : undef;
+    SKIP: {
+        skip 'no LOCK birth on this platform',3 unless defined $rb;
+        my $reused=req(requester_pid=>$child,requester_birth=>'another-birth',tasks_restricted=>1); my $x=Loomy::CollectorContent::attest($reused,$ctx);
+        is($x->{owner_scope},'unknown','S2 the same pid with another birth is not the requester'); is(Loomy::CollectorContent::admit($reused,$x)->{decision},'hold','S2 and the request is held');
+        my $same=req(requester_pid=>$child,requester_birth=>$rb,tasks_restricted=>1); is(Loomy::CollectorContent::attest($same,$ctx)->{owner_scope},'requester','S2 the same pid and birth is the requester');
+    }
+}
 {chmod 0644,Loomy::CollectorContent::claim_path($logs)} $a=Loomy::CollectorContent::attest($want,$ctx); is(Loomy::CollectorContent::admit($want,$a)->{decision},'hold','P18 a claim with loose permissions is ignored');
 { unlink $claim_file; open my $f,'>',$claim_file or die; print $f $valid_claim; close $f; chmod 0600,$claim_file }
 print $go_w "go\n"; close $go_w; waitpid($child,0);

@@ -179,10 +179,12 @@ sub attest {
     my $rec=$facts->{record}; my $pid=$rec->{pid};
     return {%a,state=>'live',owner_scope=>'unknown',collector_pid=>$pid,collector_birth=>$rec->{birth}//'unknown'} unless _uint($pid);
     my $claim=_read_claim($logs);
+    # The requester owns the collector only when pid AND birth match; a reused pid or a missing birth is unknown evidence.
+    my $mine=($pid==$request->{requester_pid} && defined($request->{requester_birth}) && defined($rec->{birth}) && $request->{requester_birth} eq $rec->{birth}) ? 1 : 0;
     # A live collector without a claim tied to its LOCK record (pid, birth and epoch; a missing epoch or birth counts as
     # no evidence) is a preprotocol/unknown one: held, never replaced.
-    return {%a,state=>'live',owner_scope=>($pid==$request->{requester_pid} ? 'requester' : 'unknown'),collector_pid=>0+$pid,collector_birth=>$rec->{birth}//'unknown'} unless $same->($claim,$rec);
-    return {%a,state=>'live',owner_scope=>($pid==$request->{requester_pid} ? 'requester' : 'other'),collector_pid=>0+$pid,
+    return {%a,state=>'live',owner_scope=>($mine ? 'requester' : 'unknown'),collector_pid=>0+$pid,collector_birth=>$rec->{birth}//'unknown'} unless $same->($claim,$rec);
+    return {%a,state=>'live',owner_scope=>($mine ? 'requester' : $pid==$request->{requester_pid} ? 'unknown' : 'other'),collector_pid=>0+$pid,
         collector_birth=>$claim->{collector_birth},tasks_restricted=>_flag($claim->{tasks_restricted})};
 }
 

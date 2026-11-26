@@ -83,9 +83,13 @@ sub _machine_id_file {
         _fail();
     };
     my $b=''; while (defined(my $s=_read_chunk($h))) { $b.=$s; _fail() if length($b)>256 }
-    _close($h); return $b;
+    _close($h);
+    # machine-id(5): an empty file or the literal "uninitialized" means no identity yet
+    # (container images ship an empty one). That is unavailable, not malformed.
+    return undef if $b eq '' || $b =~ /\Auninitialized\n?\z/;
+    return $b;
 }
-# Missing machine-id files permit a hostname fallback; a present malformed ID is not identity.
+# Missing or uninitialized machine-id files permit a hostname fallback; a present malformed ID is not identity.
 sub _linux_host {
     my ($nodename,$etc,$dbus)=@_; my $id=defined($etc) ? $etc : $dbus;
     if (defined($id)) { $id =~ s/\n\z//; _fail() unless $id =~ /\A[0-9A-Fa-f]{32}\z/; return 'linux:'.lc($id) }
@@ -211,22 +215,36 @@ sub _sync_path_blocked {
     }
     return 0;
 }
-sub _base {
-    my ($root)=@_; $root=abs_path($root)//_fail();
-    _fail() if $root =~ /[\x00-\x1f\x7f]/;
-    my $base;
-    if (exists $ENV{TMPDIR}) { $base=$ENV{TMPDIR}; _fail() unless length $base }
-    elsif ($^O eq 'darwin') {
+# An inherited TMPDIR naming the shared system temp root itself (root-owned, sticky; /tmp or a
+# link to it) is no private base, but it is not a request for another location either: it
+# selects the platform default below, whose Linux form is already a verified child of /tmp.
+sub _system_temp {
+    my ($value,$tmp)=@_; my @v=stat($value); my @t=stat($tmp);
+    return @v && @t && S_ISDIR($t[2]) && $t[4]==0 && ($t[2]&01000) && _same_inode(\@v,\@t) ? 1 : 0;
+}
+# Platform default when TMPDIR is unset. $tmp and $os are test seams (the system root and $^O).
+sub _default_base {
+    my ($os,$tmp)=@_; my $base;
+    if ($os eq 'darwin') {
         my ($rc,$s)=_command(4096,'/usr/bin/getconf','DARWIN_USER_TEMP_DIR'); _fail() if $rc;
         $s =~ s/\n\z//; $base=$s;
-    } elsif ($^O eq 'linux') {
-        my $x=$ENV{XDG_RUNTIME_DIR}//''; my @x=length($x) ? lstat($x) : ();
+    } elsif ($os eq 'linux') {
+        my $x=$ENV{XDG_RUNTIME_DIR}//''; my @x=length($x) && $x =~ m{\A/} ? lstat($x) : ();
         if (@x && S_ISDIR($x[2]) && $x[4]==$< && ($x[2]&07777)==0700) { $base=$x }
         else {
-            $base="/tmp/loomy-$<";
+            # Never reused blindly: _base re-checks it with lstat (directory, ours, 0700, no link).
+            $base="$tmp/loomy-$<";
             unless (lstat($base)) { my $u=umask 0077; my $ok=mkdir($base,0700); umask $u; _fail() unless $ok }
         }
     } else { _fail() }
+    return $base;
+}
+sub _base {
+    my ($root,$tmp,$os)=@_; $root=abs_path($root)//_fail(); $tmp//='/tmp'; $os//=$^O;
+    _fail() if $root =~ /[\x00-\x1f\x7f]/;
+    my $base;
+    if (exists $ENV{TMPDIR} && !_system_temp($ENV{TMPDIR},$tmp)) { $base=$ENV{TMPDIR}; _fail() unless length $base }
+    else { $base=_default_base($os,$tmp) }
     _fail() unless defined($base) && $base =~ m{\A/} && $base !~ /[\x00-\x1f\x7f]/;
     $base =~ s{/+\z}{}; _fail() unless length $base;
     _chain($base,0);

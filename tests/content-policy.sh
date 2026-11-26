@@ -1063,7 +1063,15 @@ foreach lang {en fr} {
     }
 }
 TCL
-expect "$WORK/prompt.exp" "$REPO" "$WORK"
+# The suite runs under LC_ALL=C: Linux Tcl would then read the script and encode file names, argv and
+# PTY bytes as ISO 8859-1 (macOS Tcl is always UTF-8). Only expect itself gets a UTF-8 locale when
+# one exists; every product child is still spawned with env -i, so its locale is unchanged.
+EXPECT_LOCALE=C
+if [[ "$(uname -s)" == Linux ]]; then
+  EXPECT_LOCALE="$(locale -a 2>/dev/null | grep -i -m 1 -x 'c\.utf-\{0,1\}8' || true)"
+  [[ -n "$EXPECT_LOCALE" ]] || EXPECT_LOCALE=C
+fi
+LC_ALL="$EXPECT_LOCALE" expect "$WORK/prompt.exp" "$REPO" "$WORK"
 
 # Unsafe directory diagnostics remain distinct at the real CLI boundary.
 for unsafe_part in .loomy logs; do

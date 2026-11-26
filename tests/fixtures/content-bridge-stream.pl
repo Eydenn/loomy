@@ -241,11 +241,84 @@ check(!$f->{parse_ok} && $f->{failed},'a real parser failure stays distinct (par
     }
 }
 sub make_lease {
-    my ($lproject,$lbase)=@_; local $ENV{TMPDIR}=$lbase; my $sponsor=$$; pipe(my $read,my $write) or die $!; my $maker=fork(); die $! unless defined $maker;
+    my ($lproject,$lbase)=@_; local $ENV{TMPDIR}=$lbase; delete $ENV{TMPDIR} unless defined $lbase; my $sponsor=$$; pipe(my $read,my $write) or die $!; my $maker=fork(); die $! unless defined $maker;
     if (!$maker) { close $read; open STDOUT,'>&',$write or exit 1; close $write; my $rc=eval {Loomy::BridgeStream::create($lproject,$sponsor)}; exit($@ ? 1 : $rc) }
     close $write; my $d=<$read>; die 'create failed' unless defined $d; chomp $d; close($read); waitpid($maker,0);
     sysopen my $own,"$d/lock",O_RDWR|O_NOFOLLOW or die $!; flock($own,LOCK_EX|LOCK_NB) or die 'claim failed';
     return ($d,$own);
+}
+# --- R2-INT: base selection when TMPDIR is unset or names the shared system temp root ---
+{
+    no warnings qw(redefine once);
+    local *Loomy::BridgeStream::_machine=sub {{host=>'fixture-host',boot=>'fixture-boot',namespace=>'fixture-pid-namespace'}};
+    local *Loomy::BridgeStream::_birth=sub { my ($p)=@_; return kill(0,$p) ? "linux:$p" : undef };
+    local *Loomy::BridgeStream::_account_home=sub { $synthetic_home };
+    my $bproject="$work/base-project"; mkdir($bproject,0700) or die $!;
+    my $refused=sub { my @a=@_; my $ok=eval {Loomy::BridgeStream::_base(@a);1}; return !$ok && $@ eq "unsafe execution scratch\n" };
+    my $chosen=sub { my @r=Loomy::BridgeStream::_base(@_); close($r[1]); return $r[0] };
+    # Synthetic stand-in for the Linux /tmp: the seam keeps the suite out of the real /tmp/loomy-<uid>.
+    my $stmp="$work/system-tmp"; mkdir($stmp,0700) or die $!;
+    my $runtime="$work/xdg-runtime"; mkdir($runtime,0700) or die $!;
+    {
+        delete local $ENV{TMPDIR};
+        local $ENV{XDG_RUNTIME_DIR}=$runtime;
+        check($chosen->($bproject,$stmp,'linux') eq abs_path($runtime) && !-e "$stmp/loomy-$<",'Linux, TMPDIR unset: a private XDG_RUNTIME_DIR is the base');
+        chmod(0755,$runtime) or die $!;
+        check($chosen->($bproject,$stmp,'linux') eq abs_path("$stmp/loomy-$<"),'Linux: a non-private XDG_RUNTIME_DIR is skipped for the per-user /tmp child');
+        chmod(0700,$runtime) or die $!;
+        my @s=lstat("$stmp/loomy-$<");
+        check(@s && S_ISDIR($s[2]) && $s[4]==$< && ($s[2]&07777)==0700,'per-user /tmp child is created 0700 and owned');
+        local $ENV{XDG_RUNTIME_DIR}='relative/runtime';
+        check($chosen->($bproject,$stmp,'linux') eq abs_path("$stmp/loomy-$<"),'Linux: a relative XDG_RUNTIME_DIR is ignored');
+        delete local $ENV{XDG_RUNTIME_DIR};
+        check($chosen->($bproject,$stmp,'linux') eq abs_path("$stmp/loomy-$<"),'Linux, XDG_RUNTIME_DIR absent: the verified per-user /tmp child is the base');
+        # Fresh lease per delegation under the default base, never reused, removed by cleanup.
+        my $orig=\&Loomy::BridgeStream::_base;
+        local *Loomy::BridgeStream::_base=sub { $orig->($_[0],$stmp,'linux') };
+        my ($d1,$o1)=make_lease($bproject,undef); my ($d2,$o2)=make_lease($bproject,undef);
+        my @l=lstat($d1);
+        check(index($d1,abs_path("$stmp/loomy-$<").'/execution-')==0 && $d1 ne $d2 && S_ISDIR($l[2]) && $l[4]==$< && ($l[2]&07777)==0700,
+            'TMPDIR unset: each delegation gets its own fresh 0700 lease under the per-user child');
+        for ([$d1,$o1],[$d2,$o2]) { my $c=Loomy::BridgeStream::_metadata($_->[0],1); Loomy::BridgeStream::_cleanup($c); close($_->[1]); close($c->{lock}) }
+        check(!-e $d1 && !-e $d2,'TMPDIR unset: leases under the default base are cleaned');
+        *Loomy::BridgeStream::_base=$orig;
+        # A replaced per-user child is never followed or repaired.
+        rename("$stmp/loomy-$<","$stmp/moved") or die $!;
+        symlink("$stmp/moved","$stmp/loomy-$<") or die $!;
+        check($refused->($bproject,$stmp,'linux'),'a symlinked per-user /tmp child refuses');
+        unlink("$stmp/loomy-$<") or die $!; mkdir("$stmp/loomy-$<",0700) or die $!; chmod(0755,"$stmp/loomy-$<") or die $!;
+        check($refused->($bproject,$stmp,'linux'),'a non-private per-user /tmp child refuses');
+        chmod(0700,"$stmp/loomy-$<") or die $!;
+        # Native default for this OS (macOS: per-user DARWIN_USER_TEMP_DIR; Linux: XDG runtime or /tmp/loomy-<uid>).
+        my $native=eval { $chosen->($bproject) };
+        check(defined($native),"native default base accepted with TMPDIR unset ($^O)");
+        if (defined $native) {
+            for my $shared ('/tmp','/tmp/','//tmp',($^O eq 'darwin' ? '/private/tmp' : ())) {
+                local $ENV{TMPDIR}=$shared;
+                check(($chosen->($bproject)//'') eq $native,"TMPDIR=$shared (shared sticky system temp) selects the same private default");
+            }
+        }
+    }
+    # A set TMPDIR that is private stays the base; any other unsafe value still refuses without fallback.
+    my $private="$work/tmpdir-private"; mkdir($private,0700) or die $!;
+    { local $ENV{TMPDIR}=$private; check($chosen->($bproject) eq abs_path($private),'TMPDIR set and private is the base'); }
+    for my $mode (0777,01777,0770,0750,0711) {
+        my $u="$work/tmpdir-".sprintf('%o',$mode); mkdir($u,0700) or die $!; chmod($mode,$u) or die $!;
+        local $ENV{TMPDIR}=$u;
+        check($refused->($bproject) && $refused->($bproject,$stmp,'linux'),sprintf('TMPDIR set and %04o refuses (no fallback)',$mode));
+    }
+    { local $ENV{TMPDIR}=''; check($refused->($bproject),'empty TMPDIR refuses'); }
+    { local $ENV{TMPDIR}="$work/missing"; check($refused->($bproject),'missing TMPDIR refuses'); }
+    symlink($private,"$work/tmpdir-link") or die $!;
+    { local $ENV{TMPDIR}="$work/tmpdir-link"; check($refused->($bproject),'symlinked TMPDIR refuses'); }
+    # machine-id(5): empty or "uninitialized" means no identity yet (container images), not a malformed one.
+    for my $case (['',undef],["uninitialized\n",undef],['uninitialized',undef],[('a'x32)."\n",('a'x32)."\n"],["garbage\n","garbage\n"]) {
+        my $f="$work/machine-id"; unlink($f); open my $h,'>',$f or die $!; print {$h} $case->[0]; close($h) or die $!;
+        my $got=Loomy::BridgeStream::_machine_id_file($f);
+        check((defined($got) ? $got : '<undef>') eq (defined($case->[1]) ? $case->[1] : '<undef>'),
+            'machine-id file '.($case->[0] eq '' ? 'empty' : $case->[0] =~ s/\n/\\n/r).' read as '.(defined($case->[1]) ? 'an identity' : 'unavailable'));
+    }
+    check(Loomy::BridgeStream::_linux_host('fixture-host',undef,'b'x32) eq 'linux:'.('b'x32),'an unavailable /etc/machine-id falls back to the D-Bus machine-id');
 }
 # Identity must survive hostname, time zone and clock changes made while a delegation runs.
 my $native_identity=eval { Loomy::BridgeStream::_machine(); die "missing native process birth\n" unless defined(Loomy::BridgeStream::_birth($$)); 1 };

@@ -272,6 +272,15 @@ until the later implementation and integration are complete.
   `PROMPT` never reach it.
 - **Base directory:** an inherited `TMPDIR` must also be on a local filesystem
   (macOS mount flags, Linux filesystem allowlist) and carry no ACL.
+- **Shared system temp and container identity (integration):** an inherited
+  `TMPDIR` that names the root-owned sticky system temp root itself (`/tmp` or a
+  link to it) selects the platform default exactly as if it were unset (on Linux
+  the private `$XDG_RUNTIME_DIR` or the lstat-verified `/tmp/loomy-<uid>`, on
+  macOS the per-user temporary directory); every other unsafe value still
+  refuses without fallback. A relative `XDG_RUNTIME_DIR` is ignored. An empty or
+  `uninitialized` `/etc/machine-id` (machine-id(5), as shipped by container
+  images) counts as unavailable, so the D-Bus machine-id and then the nodename
+  apply; any other malformed value still refuses.
 - **Diagnostics:** provider text is shown only after C0/C1 controls (except
   newline and tab) are removed. A failed Claude run prints its bounded envelope
   on stdout as before; `is_error`/`error_*` envelopes without a result are

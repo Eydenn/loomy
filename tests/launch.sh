@@ -69,8 +69,9 @@ launch_auth_transport() (
   export LM_API_TOKEN=$'invalid\nheader'
   expect_rc 2 bash "$REPO/scripts/loomy-local-writer.sh" --check
   [[ "$(wc -l <"$WORK/auth-log" | tr -d ' ')" == 2 ]] || return 1
-  # The installed CLI itself accepts stdin config; --version performs no request.
-  printf 'header = "Authorization: Bearer synthetic-fixture"\n' | /usr/bin/curl -q --config - --version >/dev/null
+  # The installed CLI itself accepts stdin config; --version performs no request. Venues without curl
+  # (the minimal CI-mirror image) cannot run the local writer at all, so the probe is skipped there.
+  [[ ! -e /usr/bin/curl ]] || { printf 'header = "Authorization: Bearer synthetic-fixture"\n' | /usr/bin/curl -q --config - --version >/dev/null; }
 )
 launch_argument_transport() (
   export ROOT="$WORK/argument-project"

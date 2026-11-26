@@ -91,3 +91,24 @@ perl -e 'require $ARGV[0]; for my $p ("/a/b/c.jsonl","/tmp/x y/z") {die "ascii r
   die "long non-ASCII accepted" if Loomy::ContentPolicy::_checkpoint_decode_path("/".("\xc3\xb6" x 2100));
   die "surrogate-range bytes accepted" if Loomy::ContentPolicy::_checkpoint_decode_path("/\xed\xa0\x80");' "$REPO/scripts/lib/content-policy.pl" || { echo "not ok - ASCII fast path of the checkpoint path decoder"; exit 1; }
 printf 'ok - the checkpoint path decoder loads no codec for pure-ASCII paths and keeps its strict rules\n'
+
+# R2 T1 fix2 (R2/S3): the pre-read and the committer share one reader, so a historical usage.idx that the reader refuses
+# (hard-linked, symlinked, oversize, a FIFO swapped in) can never make them disagree: usage keeps recording, never blocks.
+two_lines() { line "$1a"; line "$1b"; }
+hist_case() {
+  local name="$1" make="$2" tr="$uhome/.claude/projects/x/hist-$1.jsonl" hist="$uproj/.loomy/logs/usage.idx" before out
+  two_lines "$name" >"$tr"; rm -f "$hist" "$hist.other"
+  # shellcheck disable=SC2086
+  $make "$hist" "$tr"
+  before="$(count_usage)"
+  out="$(perl -e 'alarm 20; exec @ARGV' bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/journal.sh"; ai_price_long_list() { :; }; ai_price() { printf "1 2 .1"; }; HOME="$2" ai_usage_record "$3" "$4" lead' _ "$REPO" "$uhome" "$uproj" "$tr" 2>&1)" || { echo "not ok - $name historical usage index: recording failed or blocked: $out"; exit 1; }
+  [[ "$(count_usage)" == "$(( before + 1 ))" ]] || { echo "not ok - $name historical usage index silences usage recording: $out"; exit 1; }
+  grep -q "\"messages\":2" "$uproj/.loomy/logs/events.jsonl" || { echo "not ok - $name: both lines are counted"; exit 1; }
+  rm -f "$hist" "$hist.other"; printf 'ok - %s historical usage index: usage keeps recording\n' "$name"
+}
+mk_hard() { printf '%s\t1\n' "$2" >"$1"; chmod 600 "$1"; ln "$1" "$1.other"; }
+mk_big() { printf '%s\t1\n' "$2" >"$1"; chmod 600 "$1"; perl -e 'truncate($ARGV[0],40*1024*1024) or die' "$1"; }
+mk_fifo() { perl -MPOSIX -e 'POSIX::mkfifo($ARGV[0],0600) or die' "$1"; }
+# A symlinked usage.idx is refused earlier, by the journal preparation itself (main's rule, journal.sh), and is covered in the
+# Perl fixture; the cases below pass journal preparation and used to disagree between the awk pre-read and the Perl committer.
+hist_case hardlinked mk_hard; hist_case oversize mk_big; hist_case fifo mk_fifo

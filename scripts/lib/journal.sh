@@ -351,28 +351,20 @@ ai_split_pipe() {
 # to the cost Claude Code reports (claude -p --output-format json) on a session with a subagent.
 # A model with a long-prompt rate (Haiku 5.5 above 100K tokens) has those messages counted apart, at that rate.
 ai_usage_record() {
-  local root="$1" tr="$2" scope="$3" agent="${4:-}" idx sidx done_n total line model tin tcw tcr tout n price cost
+  local root="$1" tr="$2" scope="$3" agent="${4:-}" idx done_n total line model tin tcw tcr tout n price cost
   [[ -f "$tr" ]] || return 0
   ai_journal_enabled "$root" || return 0
   ai_journal_prepare "$root" || return 0
   idx="$root/.loomy/logs/usage.idx"
   done_n=0
   # New generations live in structural-v1/usage.idx; the historical file is only read (larger offset wins).
-  sidx="$root/.loomy/logs/structural-v1/usage.idx"
   total="$(wc -l <"$tr" | tr -d ' ')"
-  # Only existing files are handed to awk: a missing operand aborts it before END and would read as offset 0.
-  local usage_files=() usage_digest
-  [[ ! -f "$sidx" ]] || usage_files+=("$sidx")
-  [[ ! -f "$idx" ]] || usage_files+=("$idx")
-  if (( ${#usage_files[@]} )); then
-    # A transcript outside the approved roots is kept under a digest key (content-checkpoint.pl usage_key/usage_digest);
-    # a historical offset above the transcript's line count is ignored (content-checkpoint.pl usage_offset).
-    usage_digest=""
-    if [[ -f "$sidx" ]] && grep -q '^sha256:' "$sidx" 2>/dev/null; then
-      usage_digest="sha256:$(printf '%s' "$tr" | perl -MDigest::SHA=sha256_hex -e 'local $/; print sha256_hex(scalar <STDIN>)' 2>/dev/null || true)"
-    fi
-    done_n="$(awk -F '\t' -v p="$tr" -v d="$usage_digest" -v h="$idx" -v t="$total" 'FILENAME == h && $2 + 0 > t { next } ($1 == p || (d != "" && $1 == d)) && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
-  fi
+  # One source of truth: the same Perl function the committer uses (ContentCheckpoint usage_offset) reads the new and the
+  # historical index through typed, non-blocking, size-bounded opens, so a rejected index can never make the pre-read and the
+  # committed cursor disagree. A transcript outside the approved roots is kept under a digest key; a historical offset above
+  # the transcript's line count is ignored.
+  done_n="$(perl -e 'my ($module,$logs,$tr,$total)=@ARGV; require $module; Loomy::LiveState::_structural_lib(); my $n=Loomy::ContentCheckpoint::usage_offset($logs,$tr,$total); print(($n//0)+0)' "$AI_LIVE_STATE_LIB" "$root/.loomy/logs" "$tr" "$total" 2>/dev/null || echo 0)"
+  [[ "$done_n" =~ ^[0-9]+$ ]] || done_n=0
   (( total > done_n )) || return 0
   local usage_events
   usage_events="$(

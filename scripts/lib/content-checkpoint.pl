@@ -324,8 +324,8 @@ sub _atomic {
     unless ($ok) {unlink $tmp; die "atomic write failed\n"}
 }
 sub _read_raw {
-    my ($p)=@_; return unless -f $p && !-l $p && -s $p<=$CORE_MAX+65536;
-    sysopen my $f,$p,O_RDONLY|O_NOFOLLOW or return; local $/; my $r=<$f>; return $r;
+    my ($p)=@_; my $f=_open_regular($p,$CORE_MAX+65536) or return;   # typed, non-blocking, size-bounded, one link, this user
+    local $/; my $r=<$f>; return $r;
 }
 # Save only after the matching journal batch is durable (the flush list syncs it first); any failure
 # dies before the caller acknowledges a cursor and the caller drops its warm cache.
@@ -407,7 +407,8 @@ sub _open_regular {
     return $f;
 }
 sub _usage_rows {
-    my ($path,$ctx,$limit)=@_; my %rows;
+    my ($path,$ctx,$limit,$store)=@_; my %rows;
+    return \%rows if $store && !_store_dir_ok($path);   # the new store is read only from a private directory, like a checkpoint
     my $f=_open_regular($path,$limit) or return \%rows;
     while (my $line=<$f>) {
         chomp $line; my ($loc,$n,$extra)=split /\t/,$line,3;
@@ -432,7 +433,7 @@ sub usage_digest {return 'sha256:'.sha256_hex($_[0])}
 # counted twice. journal.sh pre-reads the same three keys.
 sub usage_offset {
     my ($logs,$locator,$total)=@_;
-    my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
+    my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
     my $ignored=0; my $best=0;
     # A historical offset above the transcript's current line count (corrupt, or a transcript that was replaced) would
     # silence usage recording for good: it is ignored, and the caller can report it.
@@ -447,7 +448,7 @@ sub usage_commit {
     my ($logs,$locator,$total,$ctx)=@_;
     my $key=usage_key($locator,$ctx);
     prepare("$logs/usage.idx");
-    my $rows=_usage_rows(usage_path($logs),undef,$TOTAL_MAX);
+    my $rows=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1);
     $rows->{$key}=$total;
     my $raw=join('',map {"$_\t$rows->{$_}\n"} sort keys %$rows);
     if (length($raw)>$TOTAL_MAX) {

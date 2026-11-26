@@ -307,6 +307,17 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     unlink "$logs/structural-v1/usage.idx","$logs/usage.idx";
     put("$logs/usage.idx","$tr\t1\n"); link "$logs/usage.idx","$logs/usage.idx.link" or die;
     is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'F6 a multiply linked historical usage index is not read'); unlink "$logs/usage.idx.link";
+    unlink "$logs/usage.idx"; put("$logs/usage.idx.real","$tr\t1\n"); symlink "$logs/usage.idx.real","$logs/usage.idx" or die;
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'R2 a symlinked historical usage index is not read'); unlink "$logs/usage.idx","$logs/usage.idx.real";
+    put("$logs/usage.idx","$tr\t1\n"); truncate "$logs/usage.idx",40*1024*1024 or die;
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'R2 an oversize historical usage index is not read'); unlink "$logs/usage.idx";
+    # _read_raw is typed like the other readers: a hard-linked checkpoint file is refused, a plain one is read
+    put("$logs/raw.tmp","abc"); chmod 0600,"$logs/raw.tmp"; is(Loomy::ContentCheckpoint::_read_raw("$logs/raw.tmp"),"abc",'S3 _read_raw reads a plain one-link file');
+    link "$logs/raw.tmp","$logs/raw.link" or die; ok(!defined Loomy::ContentCheckpoint::_read_raw("$logs/raw.tmp"),'S3 _read_raw refuses a multiply linked file'); unlink "$logs/raw.link","$logs/raw.tmp";
+    POSIX::mkfifo("$logs/raw.fifo",0600) or die; { local $SIG{ALRM}=sub {die "blocked\n"}; alarm 5; my $r=eval {Loomy::ContentCheckpoint::_read_raw("$logs/raw.fifo")}; alarm 0; ok(!$@ && !defined $r,'S3 _read_raw never blocks on a FIFO') } unlink "$logs/raw.fifo";
+    mkdir "$logs/structural-v1",0700; chmod 0700,"$logs/structural-v1"; put("$logs/structural-v1/usage.idx","$tr\t4\n"); chmod 0600,"$logs/structural-v1/usage.idx";
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),4,'S3 a private store directory is read');
+    chmod 0770,"$logs/structural-v1"; is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'S3 a group-writable store directory is not trusted'); chmod 0700,"$logs/structural-v1"; unlink "$logs/structural-v1/usage.idx";
     put("$logs/usage.idx","$tr\t999999999\n");
     my ($o,$ignored)=Loomy::ContentCheckpoint::usage_offset($logs,$tr,5);
     is($o,0,'F6 a historical offset above the transcript line count is ignored'); is($ignored,1,'F6 and reported to the caller');

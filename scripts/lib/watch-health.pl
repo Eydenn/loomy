@@ -55,24 +55,30 @@ sub safe {
     elsif ($tw eq "timeout" || $tw eq "index-error") { print "index\t$tw\n" }
 }
 exit unless safe($dir) && -d $dir;
-for my $entry (['events.jsonl',8388608],['codex-native.idx',2097152],['claude-native.idx',2097152]) {
+for my $entry (['events.jsonl',8388608],['codex-native.idx',2097152],['claude-native.idx',2097152],
+    ['structural-v1/codex-native.idx',2097152],['structural-v1/claude-native.idx',2097152],['structural-v1/usage.idx',16777216]) {
     my ($name,$bound)=@$entry; my $path="$dir/$name";
     print "bounds\t$path\t".(-s $path)."\n" if safe($path) && -f $path && -s $path>$bound;
 }
-for my $tool (qw(codex claude)) {
-    opendir my $d,$dir or next; my $total=0; my ($invalid,$invalid_bytes)=(0,0);
+# Historical files and the structural generation are measured the same way (the structural store is ours, the
+# historical one is only reported, never touched).
+for my $base ($dir,"$dir/structural-v1") {
+  next unless safe($base) && -d $base;
+  for my $tool (qw(codex claude)) {
+    opendir my $d,$base or next; my $total=0; my ($invalid,$invalid_bytes)=(0,0);
     for my $name (readdir $d) {
         if ($name =~ /^\Q$tool\E-native\.idx(?:\.bak)?\.invalid-\d+-\d+$/) {
-            my $path="$dir/$name";
+            my $path="$base/$name";
             if (safe($path) && -f $path) {++$invalid; $invalid_bytes+=-s $path}
         }
         next unless $name =~ /^\Q$tool\E-native\.idx\.files-[0-9a-f]{64}$/;
-        my $path="$dir/$name"; next unless safe($path) && -f $path;
+        my $path="$base/$name"; next unless safe($path) && -f $path;
         my $bytes=-s $path; $total+=$bytes;
         print "bounds\t$path\t$bytes\n" if $bytes>262144;
     }
-    print "bounds\t$dir/$tool-native.idx.files-*\t$total\n" if $total>16777216;
-    print "quarantine\t$dir/$tool-native.idx\t$invalid / $invalid_bytes\n" if $invalid;
+    print "bounds\t$base/$tool-native.idx.files-*\t$total\n" if $total>16777216;
+    print "quarantine\t$base/$tool-native.idx\t$invalid / $invalid_bytes\n" if $invalid;
+  }
 }
 my $errors="$dir/watch-errors.log";
 if (safe($errors) && sysopen(my $f,$errors,O_RDONLY|O_NOFOLLOW)) {

@@ -281,7 +281,7 @@ sub metadata {
 
 # Directory signatures detect new names; known files are retained for old-date resumes.
 sub discover {
-    my ($s,$sessions,$roots,$now,$revision,$titles)=@_;
+    my ($s,$sessions,$roots,$now,$revision)=@_;
     my $inv=$inventory{$sessions}//={dirs=>{},paths=>{},checked=>{},invalid=>{}};
     # Eligibility was decided against one scope revision. When the admitted union
     # changes, forget the checked/invalid marks and requeue every known rollout:
@@ -328,11 +328,8 @@ sub discover {
         my @st=stat($path); my $sig="$st[0]:$st[1]";
         next if ($inv->{checked}{$path}//'') eq $sig;
         # Checkpointed eligible metadata is reusable across one-shot calls and sampler restarts.
-        # A structural checkpoint keeps no task or nickname text. When the journal shows legacy-excerpts titles
-        # (and tasks are allowed) such a restored entry is re-read once, inside the budget below, so a new turn
-        # after a restart, rotation, upgrade or cache drop still carries its title.
-        if ($s->{files}{$path} && ($s->{files}{$path}{key}//'') eq $sig && $s->{files}{$path}{meta}{metadata_protocol}
-            && !($titles && !exists $s->{files}{$path}{meta}{task} && !exists $s->{files}{$path}{meta}{nickname})) {
+        # A structural checkpoint keeps no task or nickname text; an emitting agent re-reads its head lazily (see poll_locked).
+        if ($s->{files}{$path} && ($s->{files}{$path}{key}//'') eq $sig && $s->{files}{$path}{meta}{metadata_protocol}) {
             $inv->{checked}{$path}=$sig; next;
         }
         my $version=join(':',@st[0,1,7,9]);
@@ -847,7 +844,10 @@ sub poll_locked {
     }
     if ($input ne $journal || !$jc->{at_eof}) { prune_checkpoint($s,$now); Loomy::LiveState::checkpoint_save($idx,$s,checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))); return $s }
     $dirty=1 if ($jc->{read_bytes}//0);
-    my $discovery_bytes=discover($s,$sessions,$roots,$now,$scope_rev,(($content_writer->{policy}{journal_content}//'') eq 'legacy-excerpts' && ($ENV{LOOMY_JOURNAL_TASKS}//'1') ne '0' ? 1 : 0))//0; $dirty=1 if $discovery_bytes;
+    my $discovery_bytes=discover($s,$sessions,$roots,$now,$scope_rev)//0; $dirty=1 if $discovery_bytes;
+    # Legacy-excerpts journals carry titles that a structural checkpoint does not keep: an agent about to emit re-reads its head.
+    my $titles=(($content_writer->{policy}{journal_content}//'') eq 'legacy-excerpts' && ($ENV{LOOMY_JOURNAL_TASKS}//'1') ne '0') ? 1 : 0;
+    my $title_reads=0;
     # One-time repair: v2 turns ended "unknown" by older builds are re-resolved from their rollout (a later real end wins).
     if (!$s->{unknown_repair_v1} && $jc->{at_eof} && $input eq $journal) {
         $s->{unknown_repair_v1}=1; $dirty=1;
@@ -1019,6 +1019,23 @@ sub poll_locked {
         my ($owner)=grep { ($_->{lead}//'') eq $lead } @owners;
         $owner//={lead=>$lead,session=>$lead,ts=>$m->{ts},unbound=>1,pid=>0} if $lead =~ /^pending:/;
         next unless $owner;
+        # A start row is never emitted untitled when a bounded head re-read would provide the title: past the per-call cap
+        # the file waits for the next poll (recent sources come first in @paths, so the emitting ones are served first).
+        if ($titles && $m->{parent} && !exists $m->{task} && !exists $m->{nickname} && $f->{id}
+            && !$f->{finished} && (((-s $path)//0)>($f->{offset}//0) || ($f->{journal_generation}//0)!=$generation)) {
+            my @ts=stat($path); my $tkey=@ts ? "$ts[0]:$ts[1]" : '';
+            my $entry=$label_metadata{$path};
+            if (!$entry || $entry->{key} ne $tkey) {
+                if ($title_reads<32 && $budget>=262144) {
+                    $title_reads++;
+                    my $raw=metadata($path); $budget-=$metadata_bytes;
+                    $entry=$label_metadata{$path}={key=>$tkey,meta=>$raw};
+                } else { $f->{at_eof}=0; next }
+            }
+            if ($entry && $entry->{key} eq $tkey && ref($entry->{meta}) eq 'HASH') {
+                for my $k (qw(task nickname role)) { $m->{$k}=$entry->{meta}{$k} if defined $entry->{meta}{$k} && ($k ne "role" || $entry->{meta}{$k} ne "") }
+            }
+        }
         my ($base,$native_label_ref); my %native_label_refs;
         # Re-read the approved metadata fields when granting labels, so an old
         # checkpoint's sanitized/truncated strings are never treated as consent.

@@ -185,6 +185,20 @@ check 'first start after an upgrade has a historical index and no structural gen
 fixture later; poll
 check 'legacy excerpts: the first start after an upgrade (adoption) still carries titles on a new turn' titled_new_turn
 
+# R2 T1 fix2 (R1): with many in-scope rollouts that emit nothing and the live ones sorting last, fresh-process discovery
+# must still pass the first 32 entries and the first start row that needs a title must carry it.
+ROOT="$WORK/title-many"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/title-many-codex"
+fixture seed
+MANY_DIR="$(ls -d "$CODEX_HOME"/sessions/*/*/*)"
+for i in $(seq 1 40); do
+  perl -MJSON::PP -e 'my ($f,$i,$root)=@ARGV; my $id=sprintf("00000000-0000-4000-8000-%012d",1000+$i); my $ts="2026-01-01T00:00:00Z";
+    open my $h,">",$f or die; print $h encode_json({timestamp=>$ts,type=>"session_meta",payload=>{id=>$id,cwd=>$root,timestamp=>$ts,source=>{subagent=>{thread_spawn=>{parent_thread_id=>"00000000-0000-4000-8000-000000000001",depth=>1,agent_role=>"worker",agent_nickname=>"X$i",agent_path=>"/root/old$i"}}},agent_role=>"worker",agent_nickname=>"X$i"}}),"\n"; close $h' "$MANY_DIR/rollout-aaa-$i.jsonl" "$i" "$ROOT"
+done
+for _ in 1 2 3 4 5 6; do poll; done
+check 'many rollouts: fresh-process discovery covers every agent' perl -MJSON::PP -e 'my $s=decode_json(do{local $/;<>}); die scalar(keys %{$s->{files}}) unless keys(%{$s->{files}})>=43' "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
+fixture later; poll
+check 'many rollouts (legacy excerpts): the first poll that emits a start carries the title' titled_new_turn
+
 # Bounded replay persists progress even before the journal owner record is reached.
 ROOT="$WORK/large-journal"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/large-codex"
 fixture seed; fixture large-journal

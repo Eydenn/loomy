@@ -473,7 +473,9 @@ sub load_shards {
     for my $name (@$refs) {
         die 'invalid shard identity' unless text($name) =~ /^files-[0-9a-f]{64}$/;
         my $p="$path.$name"; die 'unsafe source shard' unless safe_path($p) && -f $p && -s $p<=262144;
-        sysopen my $f,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die; die 'unsafe source shard' unless -f $f; local $/; my $raw=<$f>; $total+=length($raw);
+        sysopen my $f,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or die;
+        my @a=stat($f); die 'unsafe source shard' unless @a && -f $f && $a[4]==$< && $a[3]==1 && $a[7]<=262144;   # type, owner and links on the handle
+        local $/; my $raw=<$f>; $total+=length($raw);
         die 'source inventory exceeds 16 MiB' if $total>16777216;
         require Digest::SHA; die 'source shard checksum mismatch' unless $name eq 'files-'.Digest::SHA::sha256_hex($raw);
         my $part=checkpoint_decode($raw); die 'invalid source shard' unless ref($part) eq 'HASH';

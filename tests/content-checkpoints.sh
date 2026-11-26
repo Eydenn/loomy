@@ -71,3 +71,12 @@ line o2 >>"$otr"; usage_for "$otr" >/dev/null; usage_for "$otr2" >/dev/null; usa
 grep -q '^sha256:' "$uproj/.loomy/logs/structural-v1/usage.idx" || { echo "not ok - out-of-root transcripts are kept under digest keys"; exit 1; }
 ! grep -q 'outside' "$uproj/.loomy/logs/structural-v1/usage.idx" || { echo "not ok - no out-of-root path is stored"; exit 1; }
 printf 'ok - out-of-root transcripts are counted once under digest keys, without loss or double count\n'
+
+# R2 T1 fix (F6): a corrupt historical offset far above the transcript length must not silence usage recording.
+htr="$uhome/.claude/projects/x/hist.jsonl"; line h1 >"$htr"
+printf '%s\t%s\n' "$htr" 99999999999 >>"$uproj/.loomy/logs/usage.idx"; chmod 600 "$uproj/.loomy/logs/usage.idx"
+base="$(count_usage)"; out="$(usage_for "$htr")"
+[[ "$(count_usage)" == "$(( base + 1 ))" ]] || { echo "not ok - a huge historical offset silences usage recording: $out"; exit 1; }
+[[ "$out" == *"historical offset above the transcript length was ignored"* ]] || { echo "not ok - the ignored historical offset is reported: $out"; exit 1; }
+out="$(usage_for "$htr")"; [[ "$(count_usage)" == "$(( base + 1 ))" ]] || { echo "not ok - the ignored offset is not counted twice"; exit 1; }
+printf 'ok - a historical offset above the transcript line count is ignored, reported, and nothing is counted twice\n'

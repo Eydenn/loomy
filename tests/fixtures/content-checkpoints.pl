@@ -280,4 +280,43 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     chmod 0707,$dir; ok(!eval {Loomy::ContentCheckpoint::load($legacy->($r),$c); 1},'C2 a world-writable store directory is refused'); chmod 0700,$dir;
     my ($ok)=Loomy::ContentCheckpoint::load($legacy->($r),$c); ok($ok->{journal},'C2 the same store under 0700 loads');
 }
+# ---- shard pruning with quarantined manifests (F5) and safe usage/shard reads (F6) ------------------------------------------
+{
+    my $r=fresh(); my $c=ctx($r); my $dir="$r/.loomy/logs/structural-v1";
+    my $big=sub {my ($tag)=@_; my %f; for my $i (1..9000) {$f{"$r/src/s-$i-".('x'x120).".jsonl"}={key=>"1:$i",offset=>$i+$tag,read_sig=>"1:$i:$i:1795706632.5",at_eof=>1,meta=>{id=>"agent-$i",cwd=>"$r/proj",role=>'default'},
+        last_model=>'gpt-6-luna',last_effort=>'max',source_mtime=>1795706632,last_observed_ts=>'2026-10-13T00:59:40Z'}} return {version=>2,files=>\%f,seen=>{}}};
+    my $shards=sub {my @n=sort grep {/\.files-[0-9a-f]{64}\z/} do {opendir my $d,$dir or die; readdir $d}; return @n};
+    Loomy::ContentCheckpoint::save($legacy->($r),$big->(0),$c); my @a=$shards->();
+    Loomy::ContentCheckpoint::save($legacy->($r),$big->(100000),$c); my @ab=$shards->();
+    ok(@a>0 && @ab>@a,'F5 two generations of different shards are on disk (primary and backup)');
+    my $manifest=$json->decode(bytes($structural->($r))); my %named=map {("codex-native.idx.$_"=>1)} @{$manifest->{source_shards}};
+    # damage the primary so that it is quarantined (digest of another context + an invalid field), and drop the backup
+    $manifest->{context_digest}='0' x 64; $manifest->{rotation}='bad'; put($structural->($r),$json->encode($manifest)); unlink $structural->($r).'.bak';
+    my ($st,$origin)=Loomy::ContentCheckpoint::load($legacy->($r),$c); is($origin,'reconstruct','F5 the damaged generation is quarantined and rebuilt');
+    ok(scalar(grep {/\.invalid-/} do {opendir(my $d,$dir) or die; readdir($d)})>=1,'F5 an invalid manifest is retained');
+    Loomy::ContentCheckpoint::save($legacy->($r),{version=>2,files=>{},seen=>{}},$c);
+    my @after=$shards->(); my %after=map {$_=>1} @after;
+    ok(!grep({$named{$_} && !$after{$_}} keys %named) && keys(%named)>0,'F5 shards named by the retained invalid manifest are kept');
+    ok(!grep({!$named{$_}} @after),'F5 every other unreferenced shard is pruned even though a quarantined manifest exists');
+}
+{
+    my $r=fresh(); my $logs="$r/.loomy/logs"; my $c=ctx($r); my $tr="$r/src/t.jsonl"; put($tr,"{}\n");
+    mkdir "$logs/structural-v1",0700; require POSIX; POSIX::mkfifo("$logs/structural-v1/usage.idx",0600) or die; POSIX::mkfifo("$logs/usage.idx",0600) or die;
+    local $SIG{ALRM}=sub {die "blocked\n"}; alarm 5; my $off=eval {Loomy::ContentCheckpoint::usage_offset($logs,$tr)}; alarm 0;
+    ok(!$@ && defined $off && $off==0,'F6 a FIFO in place of a usage index never blocks the reader (read as empty)');
+    unlink "$logs/structural-v1/usage.idx","$logs/usage.idx";
+    put("$logs/usage.idx","$tr\t1\n"); link "$logs/usage.idx","$logs/usage.idx.link" or die;
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'F6 a multiply linked historical usage index is not read'); unlink "$logs/usage.idx.link";
+    put("$logs/usage.idx","$tr\t999999999\n");
+    my ($o,$ignored)=Loomy::ContentCheckpoint::usage_offset($logs,$tr,5);
+    is($o,0,'F6 a historical offset above the transcript line count is ignored'); is($ignored,1,'F6 and reported to the caller');
+    is(scalar Loomy::ContentCheckpoint::usage_offset($logs,$tr),999999999,'F6 (without a line count the historical offset is honoured as before)');
+    put("$logs/usage.idx","$tr\t3\n"); ($o,$ignored)=Loomy::ContentCheckpoint::usage_offset($logs,$tr,5); is($o,3,'F6 a historical offset within the line count is honoured'); ok(!$ignored,'F6 and not reported');
+    # a shard that is not a one-link file of this user is refused
+    my $r2=fresh(); my $c2=ctx($r2); my %f; $f{"$r2/src/s-$_-".('x'x120).".jsonl"}={key=>"1:$_",offset=>$_,meta=>{id=>"a$_",cwd=>"$r2/proj"}} for 1..9000;
+    Loomy::ContentCheckpoint::save($legacy->($r2),{version=>2,files=>\%f,seen=>{}},$c2);
+    my ($shard)=glob("$r2/.loomy/logs/structural-v1/codex-native.idx.files-*"); link $shard,"$shard.link" or die;
+    my ($k)=Loomy::LiveState::_checkpoint_read($structural->($r2)); isnt($k,'valid','F6 a source shard with two links is refused'); unlink "$shard.link";
+    ($k)=Loomy::LiveState::_checkpoint_read($structural->($r2)); is($k,'valid','F6 the same shard with one link reads');
+}
 done_testing();

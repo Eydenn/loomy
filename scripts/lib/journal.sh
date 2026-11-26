@@ -359,19 +359,20 @@ ai_usage_record() {
   done_n=0
   # New generations live in structural-v1/usage.idx; the historical file is only read (larger offset wins).
   sidx="$root/.loomy/logs/structural-v1/usage.idx"
+  total="$(wc -l <"$tr" | tr -d ' ')"
   # Only existing files are handed to awk: a missing operand aborts it before END and would read as offset 0.
   local usage_files=() usage_digest
   [[ ! -f "$sidx" ]] || usage_files+=("$sidx")
   [[ ! -f "$idx" ]] || usage_files+=("$idx")
   if (( ${#usage_files[@]} )); then
-    # A transcript outside the approved roots is kept under a digest key (content-checkpoint.pl usage_key/usage_digest).
+    # A transcript outside the approved roots is kept under a digest key (content-checkpoint.pl usage_key/usage_digest);
+    # a historical offset above the transcript's line count is ignored (content-checkpoint.pl usage_offset).
     usage_digest=""
     if [[ -f "$sidx" ]] && grep -q '^sha256:' "$sidx" 2>/dev/null; then
       usage_digest="sha256:$(printf '%s' "$tr" | perl -MDigest::SHA=sha256_hex -e 'local $/; print sha256_hex(scalar <STDIN>)' 2>/dev/null || true)"
     fi
-    done_n="$(awk -F '\t' -v p="$tr" -v d="$usage_digest" '($1 == p || (d != "" && $1 == d)) && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
+    done_n="$(awk -F '\t' -v p="$tr" -v d="$usage_digest" -v h="$idx" -v t="$total" 'FILENAME == h && $2 + 0 > t { next } ($1 == p || (d != "" && $1 == d)) && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
   fi
-  total="$(wc -l <"$tr" | tr -d ' ')"
   (( total > done_n )) || return 0
   local usage_events
   usage_events="$(
@@ -431,7 +432,8 @@ ai_usage_record() {
     # project; a transcript elsewhere is still counted, under an opaque digest key (content-checkpoint.pl usage_key).
     my $logs=$dir; my $home=$ENV{HOME}//"";
     my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[(defined $ENV{CLAUDE_CONFIG_DIR} && length $ENV{CLAUDE_CONFIG_DIR} ? "$ENV{CLAUDE_CONFIG_DIR}/projects" : ()),"$home/.claude/projects",Loomy::LiveState::content_root($file)],[]);
-    my $current=Loomy::ContentCheckpoint::usage_offset($logs,$tr);
+    my ($current,$ignored)=Loomy::ContentCheckpoint::usage_offset($logs,$tr,$total);
+    warn "usage cursor: a historical offset above the transcript length was ignored\n" if $ignored;
     exit 0 if $current>=$total; exit 1 unless $current==$before;
     my @lines; my $ts=POSIX::strftime("%Y-%m-%dT%H:%M:%SZ",gmtime);
     while (<STDIN>) {

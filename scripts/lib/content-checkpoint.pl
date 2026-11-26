@@ -381,7 +381,15 @@ sub save {
     }
     my ($dir,$base)=$p =~ m{\A(.*)/([^/]+)\z};
     opendir my $h,$dir or return; my @names=readdir $h;
-    return if grep {/^\Q$base\E(?:\.bak)?\.invalid-/} @names;
+    # A quarantined manifest keeps the shards it names (evidence); every other unreferenced shard is pruned. At most the
+    # four newest retained manifests are decoded, each read bounded like any generation.
+    my @invalid=sort {$b cmp $a} grep {/^\Q$base\E(?:\.bak)?\.invalid-\d+-\d+\z/} @names; splice @invalid,4 if @invalid>4;
+    for my $n (@invalid) {
+        next unless Loomy::LiveState::safe_path("$dir/$n"); my $raw=_read_raw("$dir/$n"); next unless defined $raw;
+        my $d=eval {Loomy::LiveState::checkpoint_decode($raw)}; next unless ref($d) eq 'HASH' && ref($d->{source_shards}) eq 'ARRAY';
+        my @refs=@{$d->{source_shards}}; splice @refs,$SHARDS_MAX if @refs>$SHARDS_MAX;
+        $keep{$_}=1 for grep {/\Afiles-[0-9a-f]{64}\z/} map {_text($_)} @refs;
+    }
     for my $n (@names) {next unless $n =~ /^\Q$base\E\.(files-[0-9a-f]{64})\z/; unlink "$dir/$n" unless $keep{$1} || !Loomy::LiveState::safe_path("$dir/$n")}
     return 1;
 }
@@ -389,10 +397,18 @@ sub save {
 # ---- usage.idx (TSV: source_locator<TAB>line_offset) ----------------------------------------------
 sub _locator_ok {my ($l,$ctx)=@_; return eval {Loomy::ContentPolicy::_checkpoint_primitive('source_locator',$l,$ctx); 1} ? 1 : 0}
 sub usage_path {my ($logs)=@_; return store_dir($logs).'/usage.idx'}
+# A usage index is read only as a regular file of this user with one link, opened without blocking and re-checked on the
+# handle (a FIFO or device swapped in after the lstat must never block a hook that holds the journal lock).
+sub _open_regular {
+    my ($path,$limit)=@_; my @l=lstat($path) or return;
+    return unless -f _ && $l[4]==$< && $l[3]==1 && $l[7]<=$limit && Loomy::LiveState::safe_path($path);
+    sysopen my $f,$path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or return;
+    my @s=stat($f); return unless @s && -f $f && $s[4]==$< && $s[3]==1 && $s[7]<=$limit && $s[0]==$l[0] && $s[1]==$l[1];
+    return $f;
+}
 sub _usage_rows {
     my ($path,$ctx,$limit)=@_; my %rows;
-    return \%rows unless -f $path && !-l $path && -s $path<=$limit && Loomy::LiveState::safe_path($path);
-    sysopen my $f,$path,O_RDONLY|O_NOFOLLOW or return \%rows;
+    my $f=_open_regular($path,$limit) or return \%rows;
     while (my $line=<$f>) {
         chomp $line; my ($loc,$n,$extra)=split /\t/,$line,3;
         next if defined $extra || !defined $n || $n !~ /\A(?:0|[1-9][0-9]{0,15})\z/;
@@ -415,11 +431,14 @@ sub usage_digest {return 'sha256:'.sha256_hex($_[0])}
 # neither a rollback to an older Loomy, a first adoption nor a change of approved roots can make a transcript be
 # counted twice. journal.sh pre-reads the same three keys.
 sub usage_offset {
-    my ($logs,$locator)=@_;
+    my ($logs,$locator,$total)=@_;
     my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
-    my $best=0;
+    my $ignored=0; my $best=0;
+    # A historical offset above the transcript's current line count (corrupt, or a transcript that was replaced) would
+    # silence usage recording for good: it is ignored, and the caller can report it.
+    if (defined $total && defined $old->{$locator} && $old->{$locator}>$total) {$ignored=1; delete $old->{$locator}}
     for my $n ($new->{$locator},$new->{usage_digest($locator)},$old->{$locator}) {$best=$n if defined $n && $n>$best}
-    return $best;
+    return wantarray ? ($best,$ignored) : $best;
 }
 # Only the row being written is validated and written; the other rows are kept exactly as they are (a call knows only its
 # own roots, so it must never judge or drop another transcript's cursor). Historical rows are never copied: usage_offset

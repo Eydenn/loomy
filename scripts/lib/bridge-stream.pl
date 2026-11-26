@@ -89,13 +89,13 @@ sub _machine_id_file {
     return undef if $b eq '' || $b =~ /\Auninitialized\n?\z/;
     return $b;
 }
-# Missing or uninitialized machine-id files permit a hostname fallback; a present malformed ID is not identity.
+# Missing or uninitialized machine-id files give the constant "linux:no-machine-id": boot_id and the pid-namespace
+# inode still identify the kernel, and the nodename must not (a hostname change mid-delegation would break the
+# owner's own cleanup). A present malformed ID is not identity and refuses.
 sub _linux_host {
     my ($nodename,$etc,$dbus)=@_; my $id=defined($etc) ? $etc : $dbus;
     if (defined($id)) { $id =~ s/\n\z//; _fail() unless $id =~ /\A[0-9A-Fa-f]{32}\z/; return 'linux:'.lc($id) }
-    _fail() unless defined($nodename) && length($nodename) && length($nodename)<=255
-        && $nodename !~ /[\x00-\x1f\x7f]/;
-    return $nodename;
+    return 'linux:no-machine-id';
 }
 sub _pid_namespace {
     my $namespace=readlink('/proc/self/ns/pid') // _fail();

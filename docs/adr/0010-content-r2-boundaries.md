@@ -158,7 +158,8 @@ The scratch lifecycle must satisfy the following details:
 - **Base selection:** an inherited `TMPDIR` is usable only if it is an existing
   directory owned by the current user, mode 0700, whose canonical realpath is
   outside the project root and every synced/exported location. An unsafe
-  inherited value fails the delegation; it is not a request to try another
+  inherited value fails the delegation (except the shared system temp root, see
+  Integration: same device and inode as `/tmp`, root-owned and sticky); it is not a request to try another
   location. With no inherited value, macOS resolves the base with
   `getconf DARWIN_USER_TEMP_DIR`; command failure fails the delegation. Linux
   selects `$XDG_RUNTIME_DIR` only if user-owned and 0700, otherwise the
@@ -279,8 +280,12 @@ until the later implementation and integration are complete.
   macOS the per-user temporary directory); every other unsafe value still
   refuses without fallback. A relative `XDG_RUNTIME_DIR` is ignored. An empty or
   `uninitialized` `/etc/machine-id` (machine-id(5), as shipped by container
-  images) counts as unavailable, so the D-Bus machine-id and then the nodename
-  apply; any other malformed value still refuses.
+  images) counts as unavailable, so the D-Bus machine-id applies and, when both are
+  unavailable, the constant `linux:no-machine-id` (never the nodename: boot_id and
+  the pid-namespace inode still identify the kernel, and a hostname change
+  mid-delegation therefore does not invalidate a lease on Linux either); any other
+  malformed value still refuses. Residual: committing a machine-id mid-delegation
+  changes the identity, cleanup then reports "left untouched" (accepted).
 - **Diagnostics:** provider text is shown only after C0/C1 controls (except
   newline and tab) are removed. A failed Claude run prints its bounded envelope
   on stdout as before; `is_error`/`error_*` envelopes without a result are

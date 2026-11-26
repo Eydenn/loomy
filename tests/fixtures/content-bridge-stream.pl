@@ -290,6 +290,8 @@ sub make_lease {
         check($refused->($bproject,$stmp,'linux'),'a non-private per-user /tmp child refuses');
         chmod(0700,"$stmp/loomy-$<") or die $!;
         # Native default for this OS (macOS: per-user DARWIN_USER_TEMP_DIR; Linux: XDG runtime or /tmp/loomy-<uid>).
+        # Hermetic: a private XDG_RUNTIME_DIR makes the Linux default the runtime dir, so the real /tmp/loomy-<uid> is never created.
+        local $ENV{XDG_RUNTIME_DIR}=$runtime;
         my $native=eval { $chosen->($bproject) };
         check(defined($native),"native default base accepted with TMPDIR unset ($^O)");
         if (defined $native) {
@@ -445,7 +447,7 @@ if (!$native_identity) {
         Loomy::BridgeStream::_cleanup($ctx); close($own); close($ctx->{lock}); close($again->{lock}) if $again;
         check(!-e $dir,"Linux $source synthetic identity lease cleaned");
     }
-    check(Loomy::BridgeStream::_linux_host('fixture-host',undef,undef) eq 'fixture-host','Linux hostname fallback applies only when both machine-id files are unavailable');
+    check(Loomy::BridgeStream::_linux_host('fixture-host',undef,undef) eq 'linux:no-machine-id' && Loomy::BridgeStream::_linux_host('other-host',undef,undef) eq 'linux:no-machine-id','without any machine-id the Linux host is a constant: a hostname change does not alter the identity');
     for my $bad ('','invalid-id',('a'x32)."\n\n",('a'x31)) {
         my $ok=eval { Loomy::BridgeStream::_linux_host('fixture-host',$bad,'b'x32); 1 };
         check(!$ok,'a present malformed primary machine-id refuses instead of using another identity');

@@ -1021,8 +1021,8 @@ sub poll_locked {
         next unless $owner;
         # A start row is never emitted untitled when a bounded head re-read would provide the title: past the per-call cap
         # the file waits for the next poll (recent sources come first in @paths, so the emitting ones are served first).
-        if ($titles && $m->{parent} && !exists $m->{task} && !exists $m->{nickname} && $f->{id}
-            && !$f->{finished} && (((-s $path)//0)>($f->{offset}//0) || ($f->{journal_generation}//0)!=$generation)) {
+        if ($titles && $m->{parent} && !exists $m->{task} && !exists $m->{nickname}
+            && (((-s $path)//0)>($f->{offset}//0) || (!$f->{finished} && $f->{id} && ($f->{journal_generation}//0)!=$generation))) {
             my @ts=stat($path); my $tkey=@ts ? "$ts[0]:$ts[1]" : '';
             my $entry=$label_metadata{$path};
             if (!$entry || $entry->{key} ne $tkey) {

@@ -199,6 +199,33 @@ check 'many rollouts: fresh-process discovery covers every agent' perl -MJSON::P
 fixture later; poll
 check 'many rollouts (legacy excerpts): the first poll that emits a start carries the title' titled_new_turn
 
+# R2 T1 fix3 (R3): restart matrix. At every restart point a fresh process restores the agent without text, and the next
+# start row must carry task and nickname (legacy excerpts); in default mode nothing changes (no title text at all).
+no_titles() { json_check 'die if grep {($_->{task}//"") =~ /consolidation|enrichment|review|latework/ || ($_->{nickname}//"") ne ""} @native;'; }
+matrix_root() { ROOT="$WORK/matrix-$1"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/matrix-$1-codex"; }
+matrix_root running; fixture seed; poll; fixture later; poll
+check 'restart matrix: running agent, fresh process, next start carries its title' titled_new_turn
+matrix_root finished; fixture seed; poll; fixture finish; poll; poll; fixture later; poll
+check 'restart matrix: finished agent starts a new turn after a fresh process with its title' titled_new_turn
+matrix_root rotation; fixture seed; poll; fixture rotate; poll; fixture later; poll; poll
+check 'restart matrix: after a journal rotation the next start carries its title' titled_new_turn
+matrix_root meta; fixture seed
+MD="$(ls -d "$CODEX_HOME"/sessions/*/*/*)"; MTS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf '{"timestamp":"%s","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000077","cwd":"%s","timestamp":"%s","source":{"subagent":{"thread_spawn":{"parent_thread_id":"00000000-0000-4000-8000-000000000001","depth":1,"agent_role":"worker","agent_nickname":"Late","agent_path":"/root/latework"}}},"agent_role":"worker","agent_nickname":"Late"}}\n' "$MTS" "$ROOT" "$MTS" >"$MD/rollout-zzz-late.jsonl"
+poll; poll
+printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_started","turn_id":"00000000-0000-4000-8000-000000000099"}}\n' "$MTS" >>"$MD/rollout-zzz-late.jsonl"
+poll
+check 'restart matrix: a child checkpointed with metadata only starts its first turn with its title' json_check 'die unless grep {$_->{type} eq "delegation_start" && ($_->{agent_id}//"") =~ /77\z/ && ($_->{task}//"") eq "latework" && ($_->{nickname}//"") eq "Late"} @native;'
+matrix_root adopt; fixture seed; poll
+perl -e 'my ($lib,$root)=@ARGV; require $lib; open my $f,"<","$root/.loomy/logs/structural-v1/codex-native.idx" or die; my $s=JSON::PP::decode_json(do {local $/;<$f>}); delete $s->{content_policy}; delete $s->{policy_generation}; Loomy::LiveState::checkpoint_save("$root/.loomy/logs/codex-native.idx",$s);' "$REPO/scripts/lib/live-state.pl" "$ROOT"
+rm -rf "$ROOT/.loomy/logs/structural-v1"; fixture later; poll
+check 'restart matrix: first start after adoption carries its title' titled_new_turn
+SAVED_CONTENT="$LOOMY_FIXTURE_CONTENT"; unset LOOMY_FIXTURE_CONTENT
+matrix_root default; fixture seed; poll; fixture finish; poll; poll; fixture later; poll
+check 'restart matrix: default mode emits no title text after the same restarts' no_titles
+check 'restart matrix: default mode still emits the new turn start' json_check 'die unless grep {$_->{type} eq "delegation_start" && ($_->{turn_id}//"") =~ /000000000022\z/} @native;'
+export LOOMY_FIXTURE_CONTENT="$SAVED_CONTENT"
+
 # Bounded replay persists progress even before the journal owner record is reached.
 ROOT="$WORK/large-journal"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/large-codex"
 fixture seed; fixture large-journal

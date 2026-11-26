@@ -113,9 +113,7 @@ cp "$J" "$WORK/rotation-source"
 fixture rotate; poll
 check 'new journal generation restores three stable starts with original source timestamps' perl -MJSON::PP -e 'my @logs; for my $file(@ARGV){open my $f,"<",$file or die; push @logs,[map {decode_json($_)} <$f>]} my %starts=map {$_->{id}=>$_} grep {$_->{type} eq "delegation_start"} @{$logs[0]}; my %activity; for(@{$logs[0]}){$activity{$_->{id}}=$_ if $_->{type} eq "delegation_activity"} my @s=grep {$_->{type} eq "delegation_start"} @{$logs[1]}; my @a=grep {$_->{type} eq "delegation_activity"} @{$logs[1]}; die unless @s==3 && @a==3; for(@s){die unless $starts{$_->{id}} && $_->{ts} eq $starts{$_->{id}}{ts} && $_->{turn_id} eq $starts{$_->{id}}{turn_id}} for(@a){die unless $_->{ts} eq $activity{$_->{id}}{ts} && $_->{activity} eq $activity{$_->{id}}{activity} && $_->{model} eq "gpt-6-luna" && $_->{effort} eq "max"} die if grep {$_->{type} eq "delegation" || $_->{type} eq "usage" || exists($_->{cost_usd}) || exists($_->{tokens_in})} @{$logs[1]};' "$WORK/rotation-source" "$J"
 COLUMNS=170 LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" --once >"$WORK/rotation-after" 2>&1
-# R2: structural checkpoints keep no task text, so after the journal generation is replaced the titles are no longer
-# available to a follower; the three running agents (by identity) must still be listed.
-check 'rendered three-agent list survives inode replacement' perl -0777 -e 'my $n=0; for(@ARGV){open my $f,"<",$_ or die; local $/; my $s=<$f>; die unless $s=~/3 running/; die if $s=~/No roles running/; if(!$n++){for(qw(consolidation enrichment review)){die unless $s=~/\b\Q$_\E\b/}}}' "$WORK/rotation-before" "$WORK/rotation-after"
+check 'rendered three-agent list survives inode replacement' perl -0777 -e 'for(@ARGV){open my $f,"<",$_ or die; local $/; my $s=<$f>; die unless $s=~/3 running/; for(qw(consolidation enrichment review)){die unless $s=~/\b\Q$_\E\b/} die if $s=~/No roles running/;}' "$WORK/rotation-before" "$WORK/rotation-after"
 cp "$J" "$WORK/rotation-restored"
 check 'restart after restoration' poll
 check 'unchanged restart after restoration appends nothing' cmp "$J" "$WORK/rotation-restored"
@@ -138,6 +136,26 @@ check 'restored snapshots do not duplicate historical statistics' grep -q 'nativ
 cp "$J" "$WORK/mixed-rotation-restored"; poll
 check 'mixed rotation restart is append-free' cmp "$J" "$WORK/mixed-rotation-restored"
 
+# R2 T1 fix (H1): the structural checkpoint keeps no task text, so in legacy-excerpts mode a title must come back from the
+# rollout head after a fresh process, a journal rotation and the first start after an upgrade (adoption of a legacy index).
+titled_new_turn() { json_check 'die unless grep {$_->{type} =~ /\Adelegation_(?:start|activity)\z/ && ($_->{task}//"") eq "consolidation" && ($_->{turn_id}//"") =~ /000000000022\z/} @native;'; }
+ROOT="$WORK/title-restart"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/title-restart-codex"
+fixture seed; poll
+check 'restart: the checkpoint on disk holds no task text' perl -0777 -e 'for(@ARGV){open my $f,"<",$_ or die; local $/; my $s=<$f>; die if $s=~/consolidation|enrichment|Native[234]/}' "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
+fixture later; poll
+check 'legacy excerpts: a new turn after a fresh process still carries its title' titled_new_turn
+ROOT="$WORK/title-rotation"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/title-rotation-codex"
+fixture seed; poll; fixture rotate; fixture later; poll; poll
+check 'legacy excerpts: titles survive a journal rotation followed by a fresh process and a new turn' titled_new_turn
+check 'legacy excerpts: the restored three agents keep their titles after rotation' json_check 'my %t=map {($_->{task}//"")=>1} grep {$_->{type} eq "delegation_start"} @native; die unless $t{consolidation} && $t{enrichment} && $t{review};'
+ROOT="$WORK/title-adopt"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/title-adopt-codex"
+fixture seed; poll
+perl -e 'my ($lib,$root)=@ARGV; require $lib; open my $f,"<","$root/.loomy/logs/structural-v1/codex-native.idx" or die; my $s=JSON::PP::decode_json(do {local $/;<$f>}); delete $s->{content_policy}; delete $s->{policy_generation}; Loomy::LiveState::checkpoint_save("$root/.loomy/logs/codex-native.idx",$s);' "$REPO/scripts/lib/live-state.pl" "$ROOT"
+rm -rf "$ROOT/.loomy/logs/structural-v1"
+check 'first start after an upgrade has a historical index and no structural generation' bash -c 'test -f "$1/.loomy/logs/codex-native.idx" && test ! -e "$1/.loomy/logs/structural-v1"' _ "$ROOT"
+fixture later; poll
+check 'legacy excerpts: the first start after an upgrade (adoption) still carries titles on a new turn' titled_new_turn
+
 # Bounded replay persists progress even before the journal owner record is reached.
 ROOT="$WORK/large-journal"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/large-codex"
 fixture seed; fixture large-journal
@@ -151,27 +169,27 @@ fixture seed; fixture huge-terminal
 check 'oversized child first bounded poll' poll
 fixture end-owner
 check 'oversized child second poll after owner end' poll
-check 'no premature interruption while terminal still unread' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native;'
+check 'no premature interruption while terminal still unread' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native;'
 for (( catchup=0; catchup<8; catchup++ )); do
   poll
-  if json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native;' 2>/dev/null; then break; fi
+  if json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native;' 2>/dev/null; then break; fi
 done
-check 'completion beyond oversized record survives owner exit' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native; die unless @e==1 && $e[0]{outcome} eq "done";'
+check 'completion beyond oversized record survives owner exit' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native; die unless @e==1 && $e[0]{outcome} eq "done";'
 
 ROOT="$WORK/huge-no-end"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/no-end-codex"
 fixture seed; fixture huge-child; poll; fixture end-owner; poll
-check 'missing terminal is not synthesized before EOF' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native;'
+check 'missing terminal is not synthesized before EOF' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native;'
 for (( catchup=0; catchup<8; catchup++ )); do
   poll
-  if json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native;' 2>/dev/null; then break; fi
+  if json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native;' 2>/dev/null; then break; fi
 done
-check 'owner exit without terminal interrupts only after EOF' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @native; die unless @e==1 && $e[0]{outcome} eq "interrupted" && !defined($e[0]{duration_s});'
+check 'owner exit without terminal interrupts only after EOF' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "consolidation"} @native; die unless @e==1 && $e[0]{outcome} eq "interrupted" && !defined($e[0]{duration_s});'
 
 ROOT="$WORK/nine"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/nine-codex"
 fixture seed; fixture nine; poll; fixture nine-grow; fixture end-owner; poll
-check 'budget-skipped ninth child cannot reuse stale EOF' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000020/} @native;'
+check 'budget-skipped ninth child cannot reuse stale EOF' json_check 'die if grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "nine10"} @native;'
 poll
-check 'rotating budget reaches ninth child valid completion next poll' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000020/} @native; die unless @e==1 && $e[0]{outcome} eq "done";'
+check 'rotating budget reaches ninth child valid completion next poll' json_check 'my @e=grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "nine10"} @native; die unless @e==1 && $e[0]{outcome} eq "done";'
 
 ROOT="$WORK/growing"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/growing-codex"
 fixture seed; fixture malformed; fixture incomplete; poll
@@ -329,7 +347,7 @@ check 'root history read advances by at most its bounded head slice' perl -MJSON
 fixture nine-grow; fixture end-owner
 check 'root and children consume no more than the shared 2 MiB lifecycle budget' perl -e 'my ($module,$root,$sessions)=@ARGV; require $module; my $bytes=0; my $lines=\&Loomy::CodexNative::lines; my $context=\&Loomy::CodexNative::root_context; no warnings "redefine"; local *Loomy::CodexNative::lines=sub {my @r=$lines->(@_); $bytes+=$_[1]{read_bytes}//0 unless $_[0]=~/events\.jsonl$/; return @r}; local *Loomy::CodexNative::root_context=sub {my $before=$bytes; my $n=$context->(@_); $bytes+=$n-($bytes-$before); return $n}; Loomy::CodexNative::poll($root,$sessions); die if $bytes>2097152; printf "Lifecycle read: %d bytes\n",$bytes;' "$REPO/scripts/lib/codex-native.pl" "$ROOT" "$CODEX_HOME/sessions"
 for (( catchup=0; catchup<4; catchup++ )); do poll; done
-check 'root catch-up cannot starve ninth child completion' json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{turn_id}//$_->{id}//"") =~ /00000020/ && $_->{outcome} eq "done"} @native;'
+check 'root catch-up cannot starve ninth child completion' json_check 'die unless grep {$_->{type} eq "delegation" && ($_->{task}//"") eq "nine10" && $_->{outcome} eq "done"} @native;'
 if [[ "${LOOMY_TEST_NATIVE_PTY:-1}" == 0 ]]; then
   printf 'SKIP native watch PTY: explicitly disabled (lead must run on the Mac)\n'
 elif command -v expect >/dev/null 2>&1; then

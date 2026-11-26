@@ -280,7 +280,7 @@ sub metadata {
 
 # Directory signatures detect new names; known files are retained for old-date resumes.
 sub discover {
-    my ($s,$sessions,$roots,$now,$revision)=@_;
+    my ($s,$sessions,$roots,$now,$revision,$titles)=@_;
     my $inv=$inventory{$sessions}//={dirs=>{},paths=>{},checked=>{},invalid=>{}};
     # Eligibility was decided against one scope revision. When the admitted union
     # changes, forget the checked/invalid marks and requeue every known rollout:
@@ -327,7 +327,11 @@ sub discover {
         my @st=stat($path); my $sig="$st[0]:$st[1]";
         next if ($inv->{checked}{$path}//'') eq $sig;
         # Checkpointed eligible metadata is reusable across one-shot calls and sampler restarts.
-        if ($s->{files}{$path} && ($s->{files}{$path}{key}//'') eq $sig && $s->{files}{$path}{meta}{metadata_protocol}) {
+        # A structural checkpoint keeps no task or nickname text. When the journal shows legacy-excerpts titles
+        # (and tasks are allowed) such a restored entry is re-read once, inside the budget below, so a new turn
+        # after a restart, rotation, upgrade or cache drop still carries its title.
+        if ($s->{files}{$path} && ($s->{files}{$path}{key}//'') eq $sig && $s->{files}{$path}{meta}{metadata_protocol}
+            && !($titles && !exists $s->{files}{$path}{meta}{task} && !exists $s->{files}{$path}{meta}{nickname})) {
             $inv->{checked}{$path}=$sig; next;
         }
         my $version=join(':',@st[0,1,7,9]);
@@ -842,7 +846,7 @@ sub poll_locked {
     }
     if ($input ne $journal || !$jc->{at_eof}) { prune_checkpoint($s,$now); Loomy::LiveState::checkpoint_save($idx,$s,checkpoint_opt($call,$checkpoint_context,(defined fileno($out) ? $out : undef))); return $s }
     $dirty=1 if ($jc->{read_bytes}//0);
-    my $discovery_bytes=discover($s,$sessions,$roots,$now,$scope_rev)//0; $dirty=1 if $discovery_bytes;
+    my $discovery_bytes=discover($s,$sessions,$roots,$now,$scope_rev,(($content_writer->{policy}{journal_content}//'') eq 'legacy-excerpts' && ($ENV{LOOMY_JOURNAL_TASKS}//'1') ne '0' ? 1 : 0))//0; $dirty=1 if $discovery_bytes;
     # One-time repair: v2 turns ended "unknown" by older builds are re-resolved from their rollout (a later real end wins).
     if (!$s->{unknown_repair_v1} && $jc->{at_eof} && $input eq $journal) {
         $s->{unknown_repair_v1}=1; $dirty=1;

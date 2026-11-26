@@ -87,12 +87,12 @@ for view in live list diagram; do
 done
 fixture wait; poll; fixture wait-unrelated; poll
 check 'unrelated output cannot clear unresolved wait; no ordinary-call journal heartbeat' perl -MJSON::PP -e '
- my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @e;
+ my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{task}//"") eq "consolidation"} @e;
  die unless $a[-1]{state} eq "waiting";
- die if grep {($_->{turn_id}//$_->{id}//"") =~ /00000012/ && $_->{ts} eq "2026-10-13T00:59:58Z"} @e;
+ die if grep {($_->{task}//"") eq "consolidation" && $_->{ts} eq "2026-10-13T00:59:58Z"} @e;
 ' "$J"
 fixture wait-result; poll
-check 'matched wait result returns to running' perl -MJSON::PP -e 'my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{turn_id}//$_->{id}//"") =~ /00000012/} @e; die unless $a[-1]{state} eq "running";' "$J"
+check 'matched wait result returns to running' perl -MJSON::PP -e 'my @e=grep {ref($_) eq "HASH"} map {eval {decode_json($_)}} <>; my @a=grep {$_->{type} eq "delegation_activity" && ($_->{task}//"") eq "consolidation"} @e; die unless $a[-1]{state} eq "running";' "$J"
 fixture finish; poll
 for width in 40 52 65 80 100 170; do
  COLUMNS="$width" LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" --once >"$WORK/narrow-$width"

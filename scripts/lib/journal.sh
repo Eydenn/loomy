@@ -417,7 +417,7 @@ ai_usage_record() {
     exit 1 unless Loomy::LiveState::safe_path($idx);
     Loomy::LiveState::_structural_lib();
     my $logs=$dir; my $current=Loomy::ContentCheckpoint::usage_offset($logs,$tr);
-    my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[$ENV{CLAUDE_CONFIG_DIR}//"$ENV{HOME}/.claude",$ENV{HOME}."/.claude",Loomy::LiveState::content_root($file)],[]);
+    my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[$ENV{CLAUDE_CONFIG_DIR}//"$ENV{HOME}/.claude",$ENV{HOME}."/.claude",Loomy::LiveState::content_root($file),($tr =~ m{\A(/.+)/[^/]+\z} ? $1 : ())],[]);   # the transcript directory the hook handed us
     exit 0 if $current>=$total; exit 1 unless $current==$before;
     my @lines; my $ts=POSIX::strftime("%Y-%m-%dT%H:%M:%SZ",gmtime);
     while (<STDIN>) {

@@ -143,6 +143,28 @@ check 'activity_value keeps every domain value including the terminal turn state
   for my $v (qw(done failed interrupted)) {eval {Loomy::ContentPolicy::_checkpoint_primitive("activity",$v,$ctx); 1} or die "domain lacks $v"}
 ' "$REPO/scripts/lib/codex-native.pl" "$REPO/scripts/lib/content-policy.pl"
 
+# R2 T1 fix (M2): rollback / re-upgrade of the native checkpoint. While an older Loomy runs (it never reads or writes the
+# structural generation) the journal advances with the same stable-keyed events; on re-upgrade the structural generation is
+# the older one and must neither re-emit what is already in the journal nor lose a cursor.
+ROOT="$WORK/rollback"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/rollback-codex"
+IDX="$ROOT/.loomy/logs/structural-v1/codex-native.idx"
+fixture seed; poll
+cp "$IDX" "$WORK/rollback-gen-before"
+fixture finish; poll
+cp "$J" "$WORK/rollback-journal"; cp "$IDX" "$WORK/rollback-gen-after"
+check 'the generation kept before the rollback is older than the one written after it' bash -c '! cmp -s "$1" "$2"' _ "$WORK/rollback-gen-before" "$WORK/rollback-gen-after"
+cp "$WORK/rollback-gen-before" "$IDX"; rm -f "$IDX.bak"
+poll; poll
+check 're-upgrade from an older structural generation appends nothing (no double emit)' cmp "$J" "$WORK/rollback-journal"
+check 're-upgrade keeps every source cursor and the journal cursor at or past the older generation (no lost cursor)' perl -MJSON::PP -e '
+  my ($before,$after,$now)=map {open my $f,"<",$_ or die; decode_json(do {local $/;<$f>})} @ARGV;
+  for my $p (keys %{$after->{files}}) {die "cursor lost for $p" unless exists $now->{files}{$p} && $now->{files}{$p}{offset}>=$after->{files}{$p}{offset} && $now->{files}{$p}{offset}>=$before->{files}{$p}{offset}}
+  die "journal cursor lost" unless $now->{journal}{offset}>=$after->{journal}{offset};
+  die "seen keys lost" if grep {!exists $now->{seen}{$_}} keys %{$after->{seen}};
+' "$WORK/rollback-gen-before" "$WORK/rollback-gen-after" "$IDX"
+cp "$WORK/rollback-gen-after" "$IDX"; poll
+check 'a second re-upgrade from the newest generation is append-free as well' cmp "$J" "$WORK/rollback-journal"
+
 # R2 T1 fix (H1): the structural checkpoint keeps no task text, so in legacy-excerpts mode a title must come back from the
 # rollout head after a fresh process, a journal rotation and the first start after an upgrade (adoption of a legacy index).
 titled_new_turn() { json_check 'die unless grep {$_->{type} =~ /\Adelegation_(?:start|activity)\z/ && ($_->{task}//"") eq "consolidation" && ($_->{turn_id}//"") =~ /000000000022\z/} @native;'; }

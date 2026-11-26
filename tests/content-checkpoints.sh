@@ -80,3 +80,14 @@ base="$(count_usage)"; out="$(usage_for "$htr")"
 [[ "$out" == *"historical offset above the transcript length was ignored"* ]] || { echo "not ok - the ignored historical offset is reported: $out"; exit 1; }
 out="$(usage_for "$htr")"; [[ "$(count_usage)" == "$(( base + 1 ))" ]] || { echo "not ok - the ignored offset is not counted twice"; exit 1; }
 printf 'ok - a historical offset above the transcript line count is ignored, reported, and nothing is counted twice\n'
+
+# R2 T1 fix (lead 4): validating a pure-ASCII path loads no codec (cold-start CPU); non-ASCII is still decoded strictly.
+perl -e 'require $ARGV[0]; for my $p ("/a/b/c.jsonl","/tmp/x y/z") {die "ascii rejected: $p" unless Loomy::ContentPolicy::_checkpoint_decode_path($p) eq $p}
+  die "Encode loaded for ASCII paths" if exists $INC{"Encode.pm"};
+  for my $p ("rel","/","/a/./b","/a//b","/a/../b","/a\tb","/a\nb","/".("x" x 4100)) {die "accepted: ".substr($p,0,20) if Loomy::ContentPolicy::_checkpoint_decode_path($p)}
+  die "Encode loaded by rejections" if exists $INC{"Encode.pm"};
+  my $d=Loomy::ContentPolicy::_checkpoint_decode_path("/h\xc3\xb6me"); die "non-ASCII not decoded" unless defined $d && $d eq "/h\x{f6}me";
+  die "invalid UTF-8 accepted" if Loomy::ContentPolicy::_checkpoint_decode_path("/h\xffme");
+  die "long non-ASCII accepted" if Loomy::ContentPolicy::_checkpoint_decode_path("/".("\xc3\xb6" x 2100));
+  die "surrogate-range bytes accepted" if Loomy::ContentPolicy::_checkpoint_decode_path("/\xed\xa0\x80");' "$REPO/scripts/lib/content-policy.pl" || { echo "not ok - ASCII fast path of the checkpoint path decoder"; exit 1; }
+printf 'ok - the checkpoint path decoder loads no codec for pure-ASCII paths and keeps its strict rules\n'

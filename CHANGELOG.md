@@ -8,6 +8,8 @@ Loomy stays at 0.x until the whole thing has been validated in real conditions. 
 - A private-history companion recorded under a relative `XDG_CONFIG_HOME` shows `Private history not verified`: run `loomy privacy adopt`.
 - What may now refuse, and the fix: a base folder or `~/.config/loomy` that is not yours or is group or world writable (`chmod 700` it; Loomy tightens its own `loomy` level when it writes); a group-writable base whose group is not your private group named like you (`chmod g-w` it); a records file that is linked, not yours or too large (move it aside, then `loomy privacy adopt`). `~/.config/loomy` may be a link to a private dotfiles folder. `loomy doctor` names the folder.
 
+- Native checkpoints and usage cursors now live in a new private folder, `.loomy/logs/structural-v1/`, and hold identities, cursors and approved local locators only (no task or title text). Older checkpoint files are read once and never rewritten. **Downgrading limit:** an older Loomy never reads that folder. After a downgrade it re-reads the cost cursors it knows (`.loomy/logs/usage.idx`, which this build no longer advances), so Claude Code transcripts already counted by this build are counted a second time in `loomy stats` and `loomy report`; upgrading again does not count anything twice. Native session cursors survive a downgrade and the next upgrade without duplicate events. Delete nothing: the old files stay valid for the older version.
+
 ## 0.17.10 — 2026-11-20
 
 ### One live collector per project

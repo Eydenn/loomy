@@ -1184,9 +1184,11 @@ sub checkpoint_schema {return $JSON->decode($JSON->encode(_checkpoint_contract()
 sub _checkpoint_fail {die "invalid structural checkpoint\n"}
 sub _checkpoint_decode_path {
     my ($p)=@_; return 0 unless _scalar($p);
-    my $decoded=utf8::is_utf8($p) ? $p : eval {_decode_utf8($p,1)}; return 0 unless defined $decoded;
-    return 0 unless $decoded =~ m{\A/} && $decoded ne '/' && $decoded !~ /[\p{Cc}\p{Cf}]/
-        && length(_encode_utf8($decoded))<=4096;
+    # Pure ASCII bytes are their own characters: no codec is loaded for them (the common case on every save). Anything
+    # else is decoded strictly; the UTF-8 length is measured with the core encoder.
+    my $decoded=utf8::is_utf8($p) || $p =~ /[^\x00-\x7f]/ ? (utf8::is_utf8($p) ? $p : eval {_decode_utf8($p,1)}) : $p; return 0 unless defined $decoded;
+    my $bytes=$decoded; utf8::encode($bytes);
+    return 0 unless $decoded =~ m{\A/} && $decoded ne '/' && $decoded !~ /[\p{Cc}\p{Cf}]/ && length($bytes)<=4096;
     return 0 if grep {$_ eq '' || $_ eq '.' || $_ eq '..'} split m{/},substr($decoded,1),-1;
     return $decoded;
 }

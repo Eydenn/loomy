@@ -104,6 +104,23 @@ New core size is at most 2 MiB; at most 64 shards, each at most 256 KiB and
 16 MiB combined; legacy reads are at most 32 MiB. A failed gate is reported,
 never solved by dropping its workload or weakening a schema silently.
 
+### Checkpoint generations, rollback and the usage downgrade limit (R2 T1)
+
+- A structural generation carries an envelope `context_digest` (project ID, sorted source/workspace roots, schema revision).
+  A reload seeds the projection memo and skips the strict walk only on a digest match; otherwise (scope change, another
+  project identity, a generation without a digest) entries outside the current roots are dropped, the state is strictly
+  validated and every entry is projected again at the next save. The read path also requires `structural-v1` to be a real,
+  user-owned directory without group/other write.
+- `usage.idx` rows are `{locator, offset}` for transcripts under the fixed approved roots (configured and default Claude
+  `projects` directories, the project; realpath containment). A transcript elsewhere is still counted, as on 0.17.10, under
+  an opaque `sha256:<path digest>` key, so no unapproved path is stored. A commit validates and writes only its own row.
+  Historical `usage.idx` rows are read (larger offset wins), never copied, and ignored when above the transcript's line count.
+- Rollback / re-upgrade of native checkpoints: the structural generation wins; an older generation re-reads the journal
+  from its cursor and skips already-journaled stable native keys (no duplicate events, no lost cursor; covered by tests).
+- **Downgrade usage limit (accepted):** an older Loomy reads only the legacy `usage.idx`, which a structural build never
+  advances. After a downgrade, transcript lines already counted by the structural build are counted again by the older one.
+  Re-upgrading is safe (the larger offset wins). Documented in the CHANGELOG.
+
 ## Collector admission and restriction lifetime
 
 `collector_admission_contract()` fixes the future

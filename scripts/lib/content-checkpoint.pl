@@ -407,8 +407,9 @@ sub _open_regular {
     return $f;
 }
 sub _usage_rows {
-    my ($path,$ctx,$limit,$store)=@_; my (%rows,%times); my $seq=0;
-    return wantarray ? (\%rows,\%times) : \%rows if $store && !_store_dir_ok($path);   # the new store is read only from a private directory, like a checkpoint
+    my ($path,$ctx,$limit)=@_; my (%rows,%times); my $seq=0;
+    # Counters only: the file is typed by _open_regular (owner, one link, regular, bounded). The directory mode is not judged here,
+    # so the reader and the committer (whose prepare() repairs the mode) always agree on the offset.
     my $f=_open_regular($path,$limit) or return wantarray ? (\%rows,\%times) : \%rows;
     while (my $line=<$f>) {
         chomp $line; my ($loc,$n,$extra)=split /\t/,$line,3;
@@ -434,7 +435,7 @@ sub usage_digest {return 'sha256:'.sha256_hex($_[0])}
 # counted twice. journal.sh pre-reads the same three keys.
 sub usage_offset {
     my ($logs,$locator,$total)=@_;
-    my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
+    my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
     my $ignored=0; my $best=0;
     # A historical offset above the transcript's current line count (corrupt, or a transcript that was replaced) would
     # silence usage recording for good: it is ignored, and the caller can report it.
@@ -450,7 +451,7 @@ sub usage_commit {
     my ($logs,$locator,$total,$ctx)=@_;
     my $key=usage_key($locator,$ctx); $LAST_EVICTED=0;
     prepare("$logs/usage.idx");
-    my ($rows,$times)=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1);
+    my ($rows,$times)=_usage_rows(usage_path($logs),undef,$TOTAL_MAX);
     my $last=0; $last=$_>$last ? $_ : $last for values %$times;
     $rows->{$key}=$total; $times->{$key}=$last+1;
     my $render=sub {join('',map {"$_\t$rows->{$_}\n"} sort {$times->{$a}<=>$times->{$b} || $a cmp $b} keys %$rows)};

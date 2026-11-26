@@ -112,3 +112,13 @@ mk_fifo() { perl -MPOSIX -e 'POSIX::mkfifo($ARGV[0],0600) or die' "$1"; }
 # A symlinked usage.idx is refused earlier, by the journal preparation itself (main's rule, journal.sh), and is covered in the
 # Perl fixture; the cases below pass journal preparation and used to disagree between the awk pre-read and the Perl committer.
 hist_case hardlinked mk_hard; hist_case oversize mk_big; hist_case fifo mk_fifo
+
+# R2 T1 fix3 (R5): the usage reader does not judge the store directory mode, so a group-writable structural-v1 that the
+# committer's preparation repairs can never make the pre-read return 0 and count a message twice.
+gtr="$uhome/.claude/projects/x/gw.jsonl"; line g1 >"$gtr"
+base="$(count_usage)"; usage_for "$gtr" >/dev/null
+chmod 775 "$uproj/.loomy/logs/structural-v1"; line g2 >>"$gtr"; usage_for "$gtr" >/dev/null
+[[ "$(count_usage)" == "$(( base + 2 ))" ]] || { echo "not ok - a group-writable store directory changed the number of usage events (got $(( $(count_usage) - base )))"; exit 1; }
+[[ "$(grep '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" | tail -n 1)" == *'"messages":1,'* ]] || { echo "not ok - a group-writable store directory double counted the first message in the second batch"; exit 1; }
+usage_for "$gtr" >/dev/null; [[ "$(count_usage)" == "$(( base + 2 ))" ]] || { echo "not ok - nothing more is counted afterwards"; exit 1; }
+printf 'ok - a group-writable usage store directory never double counts\n'

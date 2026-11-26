@@ -336,7 +336,7 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     }
     mkdir "$logs/structural-v1",0700; chmod 0700,"$logs/structural-v1"; put("$logs/structural-v1/usage.idx","$tr\t4\n"); chmod 0600,"$logs/structural-v1/usage.idx";
     is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),4,'S3 a private store directory is read');
-    chmod 0770,"$logs/structural-v1"; is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'S3 a group-writable store directory is not trusted'); chmod 0700,"$logs/structural-v1"; unlink "$logs/structural-v1/usage.idx";
+    chmod 0770,"$logs/structural-v1"; is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),4,'R5 the usage reader does not judge the store directory mode (the committer repairs it), so both agree'); chmod 0700,"$logs/structural-v1"; unlink "$logs/structural-v1/usage.idx";
     put("$logs/usage.idx","$tr\t999999999\n");
     my ($o,$ignored)=Loomy::ContentCheckpoint::usage_offset($logs,$tr,5);
     is($o,0,'F6 a historical offset above the transcript line count is ignored'); is($ignored,1,'F6 and reported to the caller');

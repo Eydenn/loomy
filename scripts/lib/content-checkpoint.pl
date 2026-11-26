@@ -63,9 +63,16 @@ sub _private_ok {
     return Loomy::LiveState::safe_path($path) ? 1 : 0;
 }
 # Returns (kind,state). kind: valid missing invalid unsafe unsupported-* io-error changed.
+# The directory is checked on the read path too, not only when preparing a write: a real directory of this user that
+# neither group nor others can write (a linked, foreign or writable store is not a source of generations).
+sub _store_dir_ok {
+    my ($path)=@_; my ($dir)=$path =~ m{\A(.*)/[^/]+\z} or return 0;
+    my @l=lstat($dir); return 0 unless @l && -d _ && $l[4]==$< && !($l[2] & 022);
+    return Loomy::LiveState::safe_path($dir) ? 1 : 0;
+}
 sub _read_new {
     my ($path)=@_; return 'missing' unless -e $path || -l $path;
-    return 'unsafe' unless _private_ok($path);
+    return 'unsafe' unless _store_dir_ok($path) && _private_ok($path);
     $STATS->{core_reads}++;
     return Loomy::LiveState::_checkpoint_read($path,0,$CORE_MAX+65536);
 }
@@ -77,14 +84,38 @@ sub _read_legacy {
 }
 # A generation of ours was written only from the closed projection into a private 0700/0600 store, and its
 # bytes were decoded and shard-checksummed by the reader: reloading it needs the envelope check, not a
-# second full recursive walk (measured: that walk dominated cold start). Strict validation stays on every
-# adoption of historical state and on demand (the structural tests call it).
-sub _valid_new {
-    my ($s,$ctx,$strict)=@_;
+# second full recursive walk (measured: that walk dominated cold start). That holds only for the context it was
+# projected under: each generation carries a digest of its projection context (project, approved roots, schema
+# revision). On a match the light check is enough and the projection memo is seeded (1); otherwise (another context,
+# no digest) the entries are re-scoped to the current roots, strictly validated, and every entry is projected again at
+# the next save (2). Strict validation stays on every adoption of historical state and on demand (the tests call it).
+sub _context_digest {
+    my ($ctx)=@_;
+    my $raw=join("\0",'ctx1',Loomy::ContentPolicy::_checkpoint_contract()->{schema_revision}//0,$ctx->{project_id}//'',
+        sort(@{$ctx->{source_roots}//[]}),'|',sort(@{$ctx->{workspace_roots}//[]}));
+    utf8::encode($raw);   # roots are decoded characters; hash their UTF-8 bytes without loading Encode
+    return sha256_hex($raw);
+}
+sub _source_ok {
+    my ($k,$ctx)=@_; my $d=Loomy::ContentPolicy::_checkpoint_decode_path($k) or return 0;
+    return scalar grep {$d eq $_ || index($d,"$_/")==0} @{$ctx->{source_roots}};
+}
+sub _rescope {
+    my ($s,$ctx)=@_; return unless ref($s->{files}) eq 'HASH';
+    for my $k (keys %{$s->{files}}) {
+        if (!_source_ok($k,$ctx)) {delete $s->{files}{$k}; next}
+        $s->{files}{$k}=_sanitize_file($s->{files}{$k},$ctx);
+    }
+}
+# 0 invalid, 1 trusted (same projection context), 2 valid after re-scoping (project everything again).
+sub _accept_new {
+    my ($s,$ctx)=@_;
     return 0 unless ref($s) eq 'HASH' && defined $s->{version} && $s->{version} eq '2' && ($s->{content_policy}//'') eq 'structural-v1'
         && defined $s->{policy_generation} && !ref($s->{policy_generation});
-    return 1 unless $strict;
-    return eval {Loomy::ContentPolicy::validate_checkpoint($s,$ctx); 1} ? 1 : 0;
+    my $d=delete $s->{context_digest};   # envelope field, never part of the state
+    return 1 if defined $d && !ref($d) && $d eq _context_digest($ctx);
+    _rescope($s,$ctx);
+    return eval {Loomy::ContentPolicy::validate_checkpoint($s,$ctx); 1} ? 2 : 0;
 }
 
 # Pure bounded peek for followers. Never creates, chmods, repairs or prunes. Falls back to the
@@ -94,6 +125,7 @@ sub peek {
     my $p=store_path($legacy) or return Loomy::LiveState::legacy_peek($legacy,$last);
     my ($pk,$ps)=_read_new($p); ($pk,$ps)=_read_new($p) if $pk eq 'changed';
     my ($bk,$bs)=_read_new("$p.bak"); ($bk,$bs)=_read_new("$p.bak") if $bk eq 'changed';
+    delete $ps->{context_digest} if ref($ps) eq 'HASH'; delete $bs->{context_digest} if ref($bs) eq 'HASH';
     return {status=>'valid',checkpoint=>$ps,reason=>'primary',backup_kind=>$bk,generation=>'structural'} if $pk eq 'valid';
     return {status=>'unsupported',checkpoint=>$bk eq 'valid' ? $bs : $last,reason=>$pk,backup_kind=>$bk,generation=>'structural'} if $pk =~ /^unsupported-/;
     return {status=>'stale',checkpoint=>$bs,reason=>'backup',backup_kind=>$bk,generation=>'structural'} if $bk eq 'valid';
@@ -144,14 +176,16 @@ sub _quarantine_new {
 sub load {
     my ($legacy,$ctx,$opts)=@_;
     my $p=store_path($legacy) or die "checkpoint unavailable\n";
+    my $dir=store_dir(_logs_of($legacy));
+    die "unsafe structural store\n" if (-e $dir || -l $dir) && !_store_dir_ok($p);   # refused, nothing quarantined or rewritten
     my ($pk,$ps)=_read_new($p); ($pk,$ps)=_read_new($p) if $pk eq 'changed';
     die "unsupported checkpoint format: $pk\n" if $pk =~ /^unsupported-/;
-    if ($pk eq 'valid' && _valid_new($ps,$ctx)) {_seed_memo($ps,$ctx); return ($ps,'structural')}
+    if ($pk eq 'valid' && (my $v=_accept_new($ps,$ctx))) {_seed_memo($ps,$ctx) if $v==1; return ($ps,'structural')}
     my ($bk,$bs)=_read_new("$p.bak"); ($bk,$bs)=_read_new("$p.bak") if $bk eq 'changed';
     die "unsupported checkpoint format: $bk\n" if $bk =~ /^unsupported-/;
     die "checkpoint changed during read\n" if $pk eq 'changed' || $bk eq 'changed';
     die "checkpoint unavailable\n" if $pk eq 'io-error' || $bk eq 'io-error';
-    if ($bk eq 'valid' && _valid_new($bs,$ctx)) {warn "Native checkpoint recovered from backup\n"; _seed_memo($bs,$ctx); return ($bs,'backup')}
+    if ($bk eq 'valid' && (my $v=_accept_new($bs,$ctx))) {warn "Native checkpoint recovered from backup\n"; _seed_memo($bs,$ctx) if $v==1; return ($bs,'backup')}
     # A damaged structural generation of ours: preserve it, rebuild from the journal in bounded polls.
     if ($pk ne 'missing' || $bk ne 'missing') {
         Loomy::LiveState::_fence($opts,"$legacy",0);
@@ -303,7 +337,7 @@ sub save {
     Loomy::LiveState::_flush_handles($opts);
     prepare($legacy);
     $state->{version}=2;
-    my $proj=_project($state,$ctx);
+    my $proj=_project($state,$ctx); $proj->{context_digest}=_context_digest($ctx);
     my $js=_json();
     # An unsupported (future) generation of ours is preserved, never replaced. Both files are read and decoded once.
     my ($prior,$bak)=(_read_raw($p),_read_raw("$p.bak")); my %dec;

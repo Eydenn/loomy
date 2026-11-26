@@ -244,4 +244,40 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     unlike(bytes("$logs/structural-v1/usage.idx"),qr/foreign/,'P06 historical rows are not copied into the new store');
     is(manifest($logs)->{'usage.idx'},$before->{'usage.idx'},'P07 the historical usage file stays unchanged');
 }
+# ---- light reload must not launder (F1/C1/C2): a generation is trusted only under the context it was projected in ------
+{
+    my $r=fresh(); make_path("$r/src2",{mode=>0700}); my $both=Loomy::ContentCheckpoint::context($pid,["$r/src","$r/src2"],["$r/proj"]); my $only=ctx($r);
+    my $s=state($r); $s->{files}{"$r/src2/b.jsonl"}={key=>'1:3',offset=>5,meta=>{id=>'agent-2',cwd=>"$r/proj"}};
+    ok(Loomy::ContentCheckpoint::save($legacy->($r),$s,$both),'C1 a state spanning two source roots saves');
+    like(bytes($structural->($r)),qr/"context_digest":"[0-9a-f]{64}"/,'C1 the generation carries its projection-context digest');
+    my ($same,$o)=Loomy::ContentCheckpoint::load($legacy->($r),$both); is($o,'structural','C1 the same context reloads the generation'); ok(!exists $same->{context_digest},'C1 the digest is envelope, not state');
+    ok(exists $same->{files}{"$r/src2/b.jsonl"},'C1 and keeps every entry');
+    my ($narrow,$o2)=Loomy::ContentCheckpoint::load($legacy->($r),$only); is($o2,'structural','C1 a scope change still reloads the cursors');
+    ok(!exists $narrow->{files}{"$r/src2/b.jsonl"},'C1 an entry outside the narrowed roots is dropped at load'); ok(exists $narrow->{files}{"$r/src/a.jsonl"},'C1 an in-scope entry is kept');
+    ok(Loomy::ContentCheckpoint::save($legacy->($r),$narrow,$only),'C1 the narrowed state saves');
+    unlike(bytes($structural->($r)),qr/src2/,'C1 an out-of-root entry is dropped at the next save, not carried forever');
+    my $js=JSON::PP->new->utf8->canonical;
+    # a planted cwd outside the workspace roots under a stale digest is dropped, never laundered by the light reload
+    my $raw=$js->decode(bytes($structural->($r))); $raw->{files}{"$r/src/a.jsonl"}{meta}{cwd}='/planted/outside'; $raw->{context_digest}='0' x 64;
+    put($structural->($r),$js->encode($raw));
+    my ($lp)=Loomy::ContentCheckpoint::load($legacy->($r),$only); ok(!defined $lp->{files}{"$r/src/a.jsonl"}{meta}{cwd},'C1 a planted out-of-root cwd under a stale digest is dropped at load');
+    Loomy::ContentCheckpoint::save($legacy->($r),$lp,$only); unlike(bytes($structural->($r)),qr{/planted/outside},'C1 and absent from the next generation');
+    # a generation without any digest (written by an earlier build) is re-scoped the same way
+    $raw=$js->decode(bytes($structural->($r))); delete $raw->{context_digest}; $raw->{files}{"$r/src/a.jsonl"}{meta}{cwd}='/planted/again'; put($structural->($r),$js->encode($raw));
+    ($lp)=Loomy::ContentCheckpoint::load($legacy->($r),$only); ok(!defined $lp->{files}{"$r/src/a.jsonl"}{meta}{cwd},'C1 a generation without a digest is re-scoped too');
+    # a foreign project id is another context as well
+    my $other=Loomy::ContentCheckpoint::context('p'.('c' x 64),["$r/src"],["$r/proj"]);
+    my ($fo,$fo_origin)=Loomy::ContentCheckpoint::load($legacy->($r),$other);
+    is($fo_origin,'structural','C1 a generation under another project identity is re-scoped and validated, not trusted by its digest');
+    ok(exists $fo->{files}{"$r/src/a.jsonl"},'C1 and its in-scope cursors are kept');
+}
+{
+    my $r=fresh(); my $c=ctx($r); Loomy::ContentCheckpoint::save($legacy->($r),state($r),$c);
+    my $dir="$r/.loomy/logs/structural-v1"; chmod 0770,$dir; my $before=manifest($dir);
+    ok(!eval {Loomy::ContentCheckpoint::load($legacy->($r),$c); 1} && $@ =~ /unsafe structural store/,'C2 a group-writable store directory is refused on the read path');
+    isnt(Loomy::ContentCheckpoint::peek($legacy->($r))->{generation}//'', 'structural','C2 a follower does not read generations from it');
+    is_deeply(manifest($dir),$before,'C2 and nothing was renamed, quarantined or rewritten'); is(sprintf('%04o',(stat $dir)[2]&07777),'0770','C2 refused as found, not repaired by a reader');
+    chmod 0707,$dir; ok(!eval {Loomy::ContentCheckpoint::load($legacy->($r),$c); 1},'C2 a world-writable store directory is refused'); chmod 0700,$dir;
+    my ($ok)=Loomy::ContentCheckpoint::load($legacy->($r),$c); ok($ok->{journal},'C2 the same store under 0700 loads');
+}
 done_testing();

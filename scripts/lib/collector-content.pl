@@ -4,9 +4,9 @@
 # supported MAINFIRST-LOCK API (Loomy::CollectorOwner): this module neither elects, fences nor kills
 # a collector, and its transient claim is neither a grant nor a policy-generation change.
 #
-# A claim is a typed, private (0600) record scoped to project + collector pid + process birth. It
-# says which restriction the live collector was admitted under; it is trusted only while the same
-# collector (pid and birth) holds the LOCK lifetime lock, and never outlives it.
+# A claim is a typed, private (0600) record scoped to project + collector pid + process birth + the LOCK
+# record epoch. It says which restriction the live collector was admitted under; it is trusted only while
+# the same collector (pid, birth and epoch) holds the LOCK lifetime lock, and never outlives it.
 package Loomy::CollectorContent;
 use strict;
 use warnings;
@@ -89,27 +89,63 @@ sub admit {
 }
 
 # ---- claim records (transient, per collector lifetime) ---------------------------------------------
+# A claim is tied to the LOCK record of the collector that wrote it: pid, birth AND the record's random epoch (new at
+# every acquisition, so a reused pid or a restarted collector never matches an old claim). It is trusted only while the
+# live record carries the same epoch, and it is unlinked when the owner releases or starts draining.
 sub claim_path { return "$_[0]/collector-content-v1.json" }
+sub _epoch { _scalar($_[0]) && $_[0] =~ /\A[0-9a-f]{64}\z/ }
 sub _read_claim {
     my ($logs)=@_; my $p=claim_path($logs);
-    return unless -f $p && !-l $p && -s $p<=1024; my @s=lstat($p); return unless @s && $s[4]==$< && ($s[2]&07777)==0600;
-    sysopen my $f,$p,O_RDONLY|O_NOFOLLOW or return; local $/; my $raw=<$f>;
+    my @l=lstat($p); return unless @l && -f _;
+    sysopen my $f,$p,O_RDONLY|O_NOFOLLOW|O_NONBLOCK or return;   # never blocks on a swapped FIFO
+    my @s=stat($f); return unless @s && -f $f && $s[4]==$< && ($s[2]&07777)==0600 && $s[3]==1 && $s[7]<=1024 && $s[0]==$l[0] && $s[1]==$l[1];
+    my $raw=''; my $n=sysread($f,$raw,1025); return unless defined $n && $n<=1024;
     my $c=eval {$json->decode($raw)}; return unless ref($c) eq 'HASH';
-    for my $k (qw(project_id collector_pid collector_birth tasks_restricted journal_enabled)) {return unless exists $c->{$k}}
-    return unless _scalar($c->{project_id}) && _uint($c->{collector_pid}) && _birth($c->{collector_birth});
+    for my $k (qw(project_id collector_pid collector_birth collector_epoch tasks_restricted journal_enabled)) {return unless exists $c->{$k}}
+    return unless _scalar($c->{project_id}) && _uint($c->{collector_pid}) && _epoch($c->{collector_epoch}) && (!defined($c->{collector_birth}) || _birth($c->{collector_birth}));
     return $c;
 }
-# The owner records the restriction it was admitted under. Replaced atomically, 0600, no-follow.
+# The LOCK record of this very process, read through the supported API (a second open description of the held lock reads
+# busy/locked together with the record). undef when this process does not hold the lifetime lock.
+sub _own_record {
+    my ($guard,$context)=@_;
+    return unless blessed($guard) && ref($context) eq 'HASH' && defined $context->{root};
+    return unless eval {Loomy::CollectorOwner::assert_owner($guard,'write'); 1};
+    eval {Loomy::CollectorOwner::enrich_identity($guard); 1};   # fills birth where election left it null; never affects authority
+    my $facts=eval {Loomy::CollectorOwner::inspect($context)}; return unless ref($facts) eq 'HASH';
+    return unless ($facts->{status}//'') eq 'busy' && ($facts->{reason}//'') eq 'locked' && ref($facts->{record}) eq 'HASH';
+    my $rec=$facts->{record}; return unless _scalar($rec->{pid}) && $rec->{pid}==$$ && _epoch($rec->{epoch});
+    return $rec;
+}
+# The owner records the restriction it was admitted under, bound to its LOCK record. Replaced atomically, 0600, no-follow.
 sub write_claim {
-    my ($logs,$request,$pid,$birth)=@_;
-    return 0 unless _request_ok($request) && _uint($pid) && _birth($birth);
-    my $p=claim_path($logs); my $tmp="$p.tmp.$$"; return 0 if -l $p || -l $tmp;
-    my $raw=$json->encode({protocol_version=>1,project_id=>$request->{project_id},collector_pid=>0+$pid,collector_birth=>$birth,
+    my ($guard,$context,$request)=@_;
+    return 0 unless _request_ok($request); my $rec=_own_record($guard,$context) or return 0;
+    my $birth=$rec->{birth}; $birth=undef unless defined $birth && _birth($birth);
+    my $logs="$context->{root}/.loomy/logs"; my $p=claim_path($logs); my $tmp="$p.tmp.$$"; return 0 if -l $p || -l $tmp;
+    my $raw=$json->encode({protocol_version=>1,project_id=>$request->{project_id},collector_pid=>0+$$,collector_birth=>$birth,collector_epoch=>$rec->{epoch},
         journal_enabled=>_flag($request->{journal_enabled}),tasks_restricted=>_flag($request->{tasks_restricted})})."\n";
     my $old=umask 0077; my $ok=eval {
         unlink $tmp; sysopen my $f,$tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW,0600 or die;
         print $f $raw or die; $f->flush or die; $f->sync or die; close $f or die; rename $tmp,$p or die; 1;
     }; umask $old; unlink $tmp unless $ok; return $ok ? 1 : 0;
+}
+# Removes this owner's claim: the one carrying its LOCK epoch, or any claim written by this process (a fenced guard can
+# no longer prove its epoch, but the process is the same). Another collector's claim is never removed here.
+sub retire_claim {
+    my ($guard,$context)=@_; return 0 unless ref($context) eq 'HASH' && defined $context->{root};
+    my $logs="$context->{root}/.loomy/logs"; my $p=claim_path($logs); return 1 unless -e $p || -l $p;
+    my $claim=_read_claim($logs) or return 0;
+    my $rec=_own_record($guard,$context);
+    return 0 unless $claim->{collector_pid}==$$ || ($rec && $claim->{collector_epoch} eq $rec->{epoch});
+    return unlink($p) ? 1 : 0;
+}
+# Release and drain go through the claim: it never outlives the lifetime lock or its collecting phase.
+sub release {
+    my ($guard,$context)=@_; retire_claim($guard,$context); return Loomy::CollectorOwner::release($guard);
+}
+sub begin_drain {
+    my ($guard,$context)=@_; retire_claim($guard,$context); return Loomy::CollectorOwner::begin_drain($guard);
 }
 
 # Builds a verified attestation from the supported LOCK API. Returns undef when evidence is missing.
@@ -120,13 +156,20 @@ sub attest {
     my %a=(__verified=>1,protocol_version=>1,project_id=>$request->{project_id},requester_pid=>$request->{requester_pid},requester_birth=>$request->{requester_birth},
         journal_enabled=>_flag($request->{journal_enabled}),tasks_restricted=>_flag($request->{tasks_restricted}));
     my $logs="$context->{root}/.loomy/logs";
+    # A claim speaks for a live collector only when pid, birth and epoch all equal that collector's LOCK record.
+    my $same=sub {
+        my ($claim,$rec)=@_;
+        return $claim && $rec && $claim->{project_id} eq $request->{project_id} && $claim->{collector_pid}==$rec->{pid}
+            && _epoch($claim->{collector_epoch}) && _epoch($rec->{epoch}) && $claim->{collector_epoch} eq $rec->{epoch}
+            && defined($claim->{collector_birth}) && defined($rec->{birth}) && $claim->{collector_birth} eq $rec->{birth} ? 1 : 0;
+    };
     if (defined $guard) {
         # The requester itself holds the lifetime lock: a verified owner of this very process.
         return unless blessed($guard) && eval {Loomy::CollectorOwner::assert_owner_quick($guard,'write'); 1};
+        my $rec=_own_record($guard,$context);
         my $claim=_read_claim($logs);
-        my $mine=$claim && $claim->{collector_pid}==$$ && $claim->{project_id} eq $request->{project_id};
         return {%a,state=>'live',owner_scope=>'requester',collector_pid=>$$,collector_birth=>$request->{requester_birth},
-            tasks_restricted=>($mine ? _flag($claim->{tasks_restricted}) : _flag($request->{tasks_restricted}))};
+            tasks_restricted=>($same->($claim,$rec) ? _flag($claim->{tasks_restricted}) : _flag($request->{tasks_restricted}))};
     }
     my $facts=eval {Loomy::CollectorOwner::inspect($context)} or return;
     return unless ref($facts) eq 'HASH';
@@ -136,10 +179,9 @@ sub attest {
     my $rec=$facts->{record}; my $pid=$rec->{pid};
     return {%a,state=>'live',owner_scope=>'unknown',collector_pid=>$pid,collector_birth=>$rec->{birth}//'unknown'} unless _uint($pid);
     my $claim=_read_claim($logs);
-    my $match=$claim && $claim->{collector_pid}==$pid && $claim->{project_id} eq $request->{project_id}
-        && (!defined($rec->{birth}) || $claim->{collector_birth} eq $rec->{birth});
-    # A live collector without a matching typed claim is a preprotocol/unknown one: held, never replaced.
-    return {%a,state=>'live',owner_scope=>($pid==$request->{requester_pid} ? 'requester' : 'unknown'),collector_pid=>0+$pid,collector_birth=>$rec->{birth}//'unknown'} unless $match;
+    # A live collector without a claim tied to its LOCK record (pid, birth and epoch; a missing epoch or birth counts as
+    # no evidence) is a preprotocol/unknown one: held, never replaced.
+    return {%a,state=>'live',owner_scope=>($pid==$request->{requester_pid} ? 'requester' : 'unknown'),collector_pid=>0+$pid,collector_birth=>$rec->{birth}//'unknown'} unless $same->($claim,$rec);
     return {%a,state=>'live',owner_scope=>($pid==$request->{requester_pid} ? 'requester' : 'other'),collector_pid=>0+$pid,
         collector_birth=>$claim->{collector_birth},tasks_restricted=>_flag($claim->{tasks_restricted})};
 }

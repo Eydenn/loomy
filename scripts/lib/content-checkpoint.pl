@@ -366,24 +366,41 @@ sub _usage_rows {
     }
     return \%rows;
 }
-# Line offset already consumed for one transcript: the structural row, or the historical row read
-# read-only. Both sources are consulted and the larger offset wins, so neither a rollback to an
-# older Loomy nor a first adoption can make a transcript be counted twice.
+# Key of one transcript's row. A transcript under an approved root (lexically and by realpath containment) is kept by
+# its locator; any other transcript is still counted, under an opaque digest of its path, so that no unapproved path is
+# ever stored. (The same digest is computed by journal.sh's offset pre-read.)
+sub usage_key {
+    my ($locator,$ctx)=@_;
+    my $real=abs_path($locator);   # undef when the transcript has vanished
+    return $locator if _locator_ok($locator,$ctx) && (!defined $real || _locator_ok($real,$ctx));
+    return usage_digest($locator);
+}
+sub usage_digest {return 'sha256:'.sha256_hex($_[0])}
+# Line offset already consumed for one transcript: the structural row (under its locator or its digest key, whichever
+# an earlier call used), or the historical row read read-only. All are consulted and the larger offset wins, so
+# neither a rollback to an older Loomy, a first adoption nor a change of approved roots can make a transcript be
+# counted twice. journal.sh pre-reads the same three keys.
 sub usage_offset {
     my ($logs,$locator)=@_;
-    my $a=_usage_rows(usage_path($logs),undef,$TOTAL_MAX); my $b=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
-    my $x=$a->{$locator}//0; my $y=$b->{$locator}//0; return $x>$y ? $x : $y;
+    my $new=_usage_rows(usage_path($logs),undef,$TOTAL_MAX); my $old=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);
+    my $best=0;
+    for my $n ($new->{$locator},$new->{usage_digest($locator)},$old->{$locator}) {$best=$n if defined $n && $n>$best}
+    return $best;
 }
+# Only the row being written is validated and written; the other rows are kept exactly as they are (a call knows only its
+# own roots, so it must never judge or drop another transcript's cursor). Historical rows are never copied: usage_offset
+# reads them. When the index outgrows its bound, rows of transcripts that no longer exist are dropped first.
 sub usage_commit {
     my ($logs,$locator,$total,$ctx)=@_;
-    die "unapproved usage locator\n" unless _locator_ok($locator,$ctx);
+    my $key=usage_key($locator,$ctx);
     prepare("$logs/usage.idx");
     my $rows=_usage_rows(usage_path($logs),undef,$TOTAL_MAX);
-    my $legacy=_usage_rows("$logs/usage.idx",undef,$LEGACY_MAX);   # adopt consumption offsets, read-only
-    for my $k (keys %$legacy) {$rows->{$k}=$legacy->{$k} if !defined $rows->{$k} || $legacy->{$k}>$rows->{$k}}
-    $rows->{$locator}=$total;
-    my @keep=grep {_locator_ok($_,$ctx)} sort keys %$rows;
-    my $raw=join('',map {"$_\t$rows->{$_}\n"} @keep);
+    $rows->{$key}=$total;
+    my $raw=join('',map {"$_\t$rows->{$_}\n"} sort keys %$rows);
+    if (length($raw)>$TOTAL_MAX) {
+        delete $rows->{$_} for grep {$_ ne $key && $_ !~ /\Asha256:/ && !-e $_} keys %$rows;
+        $raw=join('',map {"$_\t$rows->{$_}\n"} sort keys %$rows);
+    }
     die "usage index exceeds bounds\n" if length($raw)>$TOTAL_MAX;
     Loomy::LiveState::atomic_file(usage_path($logs),$raw); return 1;   # the shared atomic writer: temp, sync, rename
 }

@@ -360,11 +360,16 @@ ai_usage_record() {
   # New generations live in structural-v1/usage.idx; the historical file is only read (larger offset wins).
   sidx="$root/.loomy/logs/structural-v1/usage.idx"
   # Only existing files are handed to awk: a missing operand aborts it before END and would read as offset 0.
-  local usage_files=()
+  local usage_files=() usage_digest
   [[ ! -f "$sidx" ]] || usage_files+=("$sidx")
   [[ ! -f "$idx" ]] || usage_files+=("$idx")
   if (( ${#usage_files[@]} )); then
-    done_n="$(awk -F '\t' -v p="$tr" '$1 == p && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
+    # A transcript outside the approved roots is kept under a digest key (content-checkpoint.pl usage_key/usage_digest).
+    usage_digest=""
+    if [[ -f "$sidx" ]] && grep -q '^sha256:' "$sidx" 2>/dev/null; then
+      usage_digest="sha256:$(printf '%s' "$tr" | perl -MDigest::SHA=sha256_hex -e 'local $/; print sha256_hex(scalar <STDIN>)' 2>/dev/null || true)"
+    fi
+    done_n="$(awk -F '\t' -v p="$tr" -v d="$usage_digest" '($1 == p || (d != "" && $1 == d)) && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
   fi
   total="$(wc -l <"$tr" | tr -d ' ')"
   (( total > done_n )) || return 0
@@ -422,8 +427,11 @@ ai_usage_record() {
     my $writer=Loomy::LiveState::content_writer(Loomy::LiveState::content_root($file)); exit 1 unless $writer;
     exit 1 unless Loomy::LiveState::safe_path($idx);
     Loomy::LiveState::_structural_lib();
-    my $logs=$dir; my $current=Loomy::ContentCheckpoint::usage_offset($logs,$tr);
-    my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[$ENV{CLAUDE_CONFIG_DIR}//"$ENV{HOME}/.claude",$ENV{HOME}."/.claude",Loomy::LiveState::content_root($file),($tr =~ m{\A(/.+)/[^/]+\z} ? $1 : ())],[]);   # the transcript directory the hook handed us
+    # Approved transcript roots are fixed: the Claude Code project directories (configured and default) and this
+    # project; a transcript elsewhere is still counted, under an opaque digest key (content-checkpoint.pl usage_key).
+    my $logs=$dir; my $home=$ENV{HOME}//"";
+    my $ctx=Loomy::ContentCheckpoint::context($writer->{policy}{project_id},[(defined $ENV{CLAUDE_CONFIG_DIR} && length $ENV{CLAUDE_CONFIG_DIR} ? "$ENV{CLAUDE_CONFIG_DIR}/projects" : ()),"$home/.claude/projects",Loomy::LiveState::content_root($file)],[]);
+    my $current=Loomy::ContentCheckpoint::usage_offset($logs,$tr);
     exit 0 if $current>=$total; exit 1 unless $current==$before;
     my @lines; my $ts=POSIX::strftime("%Y-%m-%dT%H:%M:%SZ",gmtime);
     while (<STDIN>) {

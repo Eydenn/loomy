@@ -195,8 +195,13 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 the new offset advances'); is_deeply(manifest($logs),{%$before,'usage.idx'=>$before->{'usage.idx'}},'P07 the historical usage file is untouched');
     is(sprintf('%04o',(stat "$logs/structural-v1/usage.idx")[2]&07777),'0600','P10 usage index is 0600');
     unlike(bytes("$logs/structural-v1/usage.idx"),qr/other/,'P06 historical rows outside the approved root are not copied');
-    ok(!eval {Loomy::ContentCheckpoint::usage_commit($logs,'/etc/passwd',1,$c); 1},'P06 an unapproved transcript locator is refused');
-    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 a refusal leaves the cursor');
+    # Main counts every transcript; one outside the approved roots is still counted, under an opaque digest, never by its path.
+    my $out="$r/elsewhere-t.jsonl"; put($out,"{}\n");
+    ok(eval {Loomy::ContentCheckpoint::usage_commit($logs,$out,3,$c)},'M1 a transcript outside the approved roots is still counted') or diag($@);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$out),3,'M1 and its cursor is kept'); unlike(bytes("$logs/structural-v1/usage.idx"),qr/elsewhere-t/,'P06 but its path is never stored');
+    like(bytes("$logs/structural-v1/usage.idx"),qr/^sha256:[0-9a-f]{64}\t3$/m,'M1 it is kept under a digest key');
+    Loomy::ContentCheckpoint::usage_commit($logs,$out,6,$c); is(Loomy::ContentCheckpoint::usage_offset($logs,$out),6,'M1 the digest cursor advances');
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 and the approved cursor is untouched');
     put("$logs/usage.idx","$tr\t20\n"); is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),20,'P18 an older Loomy that advanced further wins, so no line is counted twice');
 }
 # ---- non-ASCII roots (H2/L1): locators and roots are compared as decoded characters ---------------------------
@@ -215,5 +220,28 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     my ($l2)=Loomy::ContentCheckpoint::load($legacy->($r2),$c2); Loomy::ContentCheckpoint::save($legacy->($r2),$l2,$c2);
     ($l2)=Loomy::ContentCheckpoint::load($legacy->($r2),$c2);
     is($l2->{files}{"$r2/src/a.jsonl"}{meta}{cwd},$want,'L1 and survives a second save/reload cycle');
+}
+# ---- usage cursors across approved-root sets (M1/F4): one call never judges or drops another transcript's row -------------
+{
+    my $r=fresh(); my $logs="$r/.loomy/logs"; make_path("$r/dirA","$r/dirB",{mode=>0700});
+    my ($ta,$tb)=("$r/dirA/a.jsonl","$r/dirB/b.jsonl"); put($ta,"{}\n"); put($tb,"{}\n");
+    my $ca=Loomy::ContentCheckpoint::context($pid,["$r/dirA"],[]); my $cb=Loomy::ContentCheckpoint::context($pid,["$r/dirB"],[]);
+    Loomy::ContentCheckpoint::usage_commit($logs,$ta,5,$ca); Loomy::ContentCheckpoint::usage_commit($logs,$tb,7,$cb);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$ta),5,'M1 a commit under another root set keeps the first transcript cursor (no loss, no double count)');
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tb),7,'M1 and records its own');
+    Loomy::ContentCheckpoint::usage_commit($logs,$ta,9,$ca);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tb),7,'M1 advancing the first transcript leaves the second row as it was');
+    my $idx=bytes("$logs/structural-v1/usage.idx"); like($idx,qr/^\Q$ta\E\t9$/m,'M1 both approved locators are stored as paths'); like($idx,qr/^\Q$tb\E\t7$/m,'M1 second row kept');
+    # realpath containment: a link inside the approved root that points outside is not kept by path
+    my $victim="$r/outside.jsonl"; put($victim,"{}\n"); symlink($victim,"$r/dirA/link.jsonl") or die;
+    Loomy::ContentCheckpoint::usage_commit($logs,"$r/dirA/link.jsonl",2,$ca);
+    unlike(bytes("$logs/structural-v1/usage.idx"),qr/link\.jsonl|outside\.jsonl/,'F4 a link leaving the approved root is counted under its digest, never by path');
+    is(Loomy::ContentCheckpoint::usage_offset($logs,"$r/dirA/link.jsonl"),2,'F4 and its cursor is kept');
+    # historical rows are read, never copied
+    put("$logs/usage.idx","$tb\t11\nforeign\t4\n"); utime(1700000000,1700000000,"$logs/usage.idx"); my $before=manifest($logs);
+    Loomy::ContentCheckpoint::usage_commit($logs,$ta,10,$ca);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tb),11,'M1 a larger historical offset still wins, so nothing is counted twice');
+    unlike(bytes("$logs/structural-v1/usage.idx"),qr/foreign/,'P06 historical rows are not copied into the new store');
+    is(manifest($logs)->{'usage.idx'},$before->{'usage.idx'},'P07 the historical usage file stays unchanged');
 }
 done_testing();

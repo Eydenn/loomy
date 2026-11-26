@@ -55,3 +55,19 @@ n="$(grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true)"
 out="$(usage_run)"; n="$(grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true)"
 [[ "$n" == 2 ]] || { echo "not ok - an unchanged transcript records nothing more (got $n)"; exit 1; }
 printf 'ok - non-ASCII transcript root: usage recorded once per batch, no deferral\n'
+
+# R2 T1 fix (M1/F4): a transcript outside the approved roots (here, next to the project) is still counted once, under a
+# digest key, across batches and calls; a second transcript directory never loses or double counts the first.
+otr="$WORK/outside-t.jsonl"; otr2="$WORK/outside2/t2.jsonl"; mkdir -p "$WORK/outside2"
+line() { printf '{"type":"assistant","message":{"id":"msg_%s","model":"claude-haiku-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}\n' "$1"; }
+usage_for() { HOME="$uhome" bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/journal.sh"; ai_price_long_list() { :; }; ai_price() { printf "1 2 .1"; }; ai_usage_record "$2" "$3" lead' _ "$REPO" "$uproj" "$1" 2>&1; }
+count_usage() { grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true; }
+base="$(count_usage)"
+line o1 >"$otr"; line p1 >"$otr2"
+usage_for "$otr" >/dev/null; usage_for "$otr2" >/dev/null
+[[ "$(count_usage)" == "$(( base + 2 ))" ]] || { echo "not ok - two out-of-root transcripts are each counted once"; exit 1; }
+line o2 >>"$otr"; usage_for "$otr" >/dev/null; usage_for "$otr2" >/dev/null; usage_for "$otr" >/dev/null
+[[ "$(count_usage)" == "$(( base + 3 ))" ]] || { echo "not ok - a later batch of one out-of-root transcript is counted once, the other is not recounted (got $(( $(count_usage) - base )))"; exit 1; }
+grep -q '^sha256:' "$uproj/.loomy/logs/structural-v1/usage.idx" || { echo "not ok - out-of-root transcripts are kept under digest keys"; exit 1; }
+! grep -q 'outside' "$uproj/.loomy/logs/structural-v1/usage.idx" || { echo "not ok - no out-of-root path is stored"; exit 1; }
+printf 'ok - out-of-root transcripts are counted once under digest keys, without loss or double count\n'

@@ -911,7 +911,9 @@ my %ENUM = (
     sandbox=>[qw(read-only workspace-write danger-full-access text-only unknown)],
     format=>[qw(structured free unknown)], review=>[qw(complete incomplete unknown)],
     profile=>[qw(econome equilibre qualite unknown),'-'], launcher=>[qw(terminal app desktop unknown)],
-    activity=>[qw(start running busy idle waiting tool thinking output unknown)],
+    # Codex native replays its terminal turn states (done, failed, interrupted) as the activity of a finished turn; they are
+    # part of the domain so that a checkpoint keeps them instead of degrading them to unknown.
+    activity=>[qw(start running busy idle waiting tool thinking output done failed interrupted unknown)],
     # skills.sh uses the two catalog/skills.conf repository IDs as sources.
     source=>[qw(transcript hook cli app prompt startup resume clear compact native catalog official project user anthropic openai unknown)],
     evidence=>['source lease','parent pending',qw(launcher launch-session-id exec-json transcript hook native journal rollout unknown)],
@@ -1121,6 +1123,9 @@ sub _checkpoint_contract {
         terminal=>{fields=>{ts=>'timestamp',status=>'status',outcome=>'outcome'}},
         owner=>{fields=>{pid=>'uint',session=>'native_id',ts=>'timestamp',lead=>'lead_id',ended=>'timestamp',dead_at=>'timestamp',unbound=>'flag'}},
         owner_lead=>{fields=>{lead=>'lead_id',session=>'native_id'},required=>[qw(lead session)]},
+        # owner_pid and context_revision are uint (null = unknown, '' is rejected). The Codex constructors record an unknown
+        # value as ''; the T1 boundary sanitizer (content-checkpoint.pl _sanitize_snapshot) treats '' as unknown = absent
+        # before projection. The domain is deliberately not widened to accept ''.
         root_snapshot=>{fields=>{known=>'flag',ts=>'timestamp',owner_pid=>'uint',context_freshness=>'context_freshness',context_revision=>'uint'}},
         repair_entry=>{fields=>{agent=>'native_id',turn=>'native_id',model=>'model',effort=>'effort',ts=>'timestamp'}},
         label_ref=>{fields=>{version=>'reference_version',project_id=>'project_id',target_kind=>'target_kind',target_id=>'scope_id',attempt_id=>'scope_id',label_id=>'scope_id'},

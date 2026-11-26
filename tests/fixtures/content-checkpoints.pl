@@ -319,4 +319,17 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     my ($k)=Loomy::LiveState::_checkpoint_read($structural->($r2)); isnt($k,'valid','F6 a source shard with two links is refused'); unlink "$shard.link";
     ($k)=Loomy::LiveState::_checkpoint_read($structural->($r2)); is($k,'valid','F6 the same shard with one link reads');
 }
+# ---- the activity domain keeps the real Codex terminal states (lead decision 1) ---------------------------------------------
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r);
+    my $i=0; for my $act (qw(start running busy idle waiting tool thinking output done failed interrupted unknown)) {
+        $s->{files}{"$r/src/act-".++$i.".jsonl"}={key=>"1:$i",offset=>$i,read_sig=>"1:$i:$i:1795706632.5",at_eof=>1,activity=>$act,meta=>{id=>"agent-act$i"},
+            emitted_activity=>"cn:agent-act$i:t$i:gpt-6-luna:max:$act:a2"};
+    }
+    ok(Loomy::ContentCheckpoint::save($legacy->($r),$s,$c),'activity: every domain value, terminal states included, saves');
+    my ($l)=Loomy::ContentCheckpoint::load($legacy->($r),$c); my %got=map {($_->{activity}=>1)} grep {defined $_->{activity}} values %{$l->{files}};
+    ok($got{done} && $got{failed} && $got{interrupted},'activity: terminal turn states survive the checkpoint as they are, not as unknown');
+    my %sig=map {($_->{emitted_activity}=>1)} grep {defined $_->{emitted_activity}} values %{$l->{files}};
+    ok((grep {/:done:a2\z/} keys %sig) && (grep {/:interrupted:a2\z/} keys %sig),'activity: and in the emitted-activity signature');
+}
 done_testing();

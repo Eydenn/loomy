@@ -127,8 +127,9 @@ sub rethrow_owner { my $e=$_[0]; die $e if defined $e && $e =~ /\Acollector owne
 sub reset_caches { %cached=(); %inventory=(); %watch=(); %scope_seen=(); %guard_of=(); %roots_of=(); %refused=() }
 sub unsettled { my ($roots,$s)=@_; return grep { !($_->{at_eof}//0) && (!$roots || in_scope($roots,$_)) } values %{$s->{files}//{}} }
 
-# A terminal state replayed from the journal is not an activity: the closed checkpoint domain has no such value.
-sub activity_value { my $v=scalar_text($_[0]); return $v =~ /\A(?:start|running|busy|idle|waiting|tool|thinking|output)\z/ ? $v : 'unknown' }
+# The closed checkpoint domain (content-policy.pl, activity) holds the activities and the real terminal turn states the
+# journal replays; a replayed value is kept as it is, and only a foreign value outside the domain reads as unknown.
+sub activity_value { my $v=scalar_text($_[0]); return $v =~ /\A(?:start|running|busy|idle|waiting|tool|thinking|output|done|failed|interrupted)\z/ ? $v : 'unknown' }
 sub scalar_text { defined $_[0] && !ref($_[0]) ? "$_[0]" : '' }
 sub identity { my $v=defined $_[0] && !ref($_[0]) ? "$_[0]" : ''; return $v =~ /\A[A-Za-z0-9_.:-]{1,100}\z/ ? $v : '' }
 sub label { my $s=scalar_text($_[0]); $s =~ s/[^A-Za-z0-9 _.-]/ /g; return substr($s,0,40) }

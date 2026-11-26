@@ -136,6 +136,13 @@ check 'restored snapshots do not duplicate historical statistics' grep -q 'nativ
 cp "$J" "$WORK/mixed-rotation-restored"; poll
 check 'mixed rotation restart is append-free' cmp "$J" "$WORK/mixed-rotation-restored"
 
+check 'activity_value keeps every domain value including the terminal turn states and reads a foreign one as unknown' perl -e '
+  require $ARGV[0]; for my $v (qw(start running busy idle waiting tool thinking output done failed interrupted)) {die "lost $v" unless Loomy::CodexNative::activity_value($v) eq $v}
+  die "foreign value kept" unless Loomy::CodexNative::activity_value("PRIVATE_TEXT") eq "unknown" && Loomy::CodexNative::activity_value("") eq "unknown" && Loomy::CodexNative::activity_value(undef) eq "unknown";
+  require $ARGV[1]; my $ctx={project_id=>"p".("a" x 64),source_roots=>["/x"],workspace_roots=>["/x"],policy_generation=>0};
+  for my $v (qw(done failed interrupted)) {eval {Loomy::ContentPolicy::_checkpoint_primitive("activity",$v,$ctx); 1} or die "domain lacks $v"}
+' "$REPO/scripts/lib/codex-native.pl" "$REPO/scripts/lib/content-policy.pl"
+
 # R2 T1 fix (H1): the structural checkpoint keeps no task text, so in legacy-excerpts mode a title must come back from the
 # rollout head after a fresh process, a journal rotation and the first start after an upgrade (adoption of a legacy index).
 titled_new_turn() { json_check 'die unless grep {$_->{type} =~ /\Adelegation_(?:start|activity)\z/ && ($_->{task}//"") eq "consolidation" && ($_->{turn_id}//"") =~ /000000000022\z/} @native;'; }

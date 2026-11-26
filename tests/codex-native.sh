@@ -194,7 +194,9 @@ for i in $(seq 1 40); do
   perl -MJSON::PP -e 'my ($f,$i,$root)=@ARGV; my $id=sprintf("00000000-0000-4000-8000-%012d",1000+$i); my $ts="2026-01-01T00:00:00Z";
     open my $h,">",$f or die; print $h encode_json({timestamp=>$ts,type=>"session_meta",payload=>{id=>$id,cwd=>$root,timestamp=>$ts,source=>{subagent=>{thread_spawn=>{parent_thread_id=>"00000000-0000-4000-8000-000000000001",depth=>1,agent_role=>"worker",agent_nickname=>"X$i",agent_path=>"/root/old$i"}}},agent_role=>"worker",agent_nickname=>"X$i"}}),"\n"; close $h' "$MANY_DIR/rollout-aaa-$i.jsonl" "$i" "$ROOT"
 done
-for _ in 1 2 3 4 5 6; do poll; done
+# One persistent process discovers and checkpoints every fixture agent first (fresh one-shot polls would not reach the live
+# ones), so the later fresh process really restores them without text and the title must come from the lazy re-read.
+perl -e 'my ($lib,$root,$s)=@ARGV; require $lib; for (1..10) {Loomy::CodexNative::poll($root,$s)}' "$REPO/scripts/lib/codex-native.pl" "$ROOT" "$CODEX_HOME/sessions"
 check 'many rollouts: fresh-process discovery covers every agent' perl -MJSON::PP -e 'my $s=decode_json(do{local $/;<>}); die scalar(keys %{$s->{files}}) unless keys(%{$s->{files}})>=43' "$ROOT/.loomy/logs/structural-v1/codex-native.idx"
 fixture later; poll
 check 'many rollouts (legacy excerpts): the first poll that emits a start carries the title' titled_new_turn

@@ -199,4 +199,21 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),8,'P11 a refusal leaves the cursor');
     put("$logs/usage.idx","$tr\t20\n"); is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),20,'P18 an older Loomy that advanced further wins, so no line is counted twice');
 }
+# ---- non-ASCII roots (H2/L1): locators and roots are compared as decoded characters ---------------------------
+{
+    my $r=fresh(); my $logs="$r/.loomy/logs"; my $home="$r/h\xc3\xb6me"; make_path("$home/.claude/projects/x",{mode=>0700}); my $tr="$home/.claude/projects/x/t\xc3\xa9.jsonl"; put($tr,"{}\n");
+    my $c=Loomy::ContentCheckpoint::context($pid,["$home/.claude/projects"],[]);
+    ok(eval {Loomy::ContentCheckpoint::usage_commit($logs,$tr,4,$c)},'H2 a usage cursor under a non-ASCII approved root is recorded, not refused') or diag($@);
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),4,'H2 and read back');
+    ok(eval {Loomy::ContentCheckpoint::usage_commit($logs,$tr,9,$c)},'H2 a second batch advances the same cursor (no endless deferral)');
+    is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),9,'H2 the cursor advanced');
+    my $r2=fresh(); my $proj="$r2/pr\xc3\xb6j"; make_path($proj,{mode=>0700}); my $c2=Loomy::ContentCheckpoint::context($pid,["$r2/src"],[$proj]);
+    my $s=state($r2); $s->{files}{"$r2/src/a.jsonl"}{meta}{cwd}=$proj;
+    ok(Loomy::ContentCheckpoint::save($legacy->($r2),$s,$c2),'L1 a state with a non-ASCII workspace cwd saves');
+    my ($l1)=Loomy::ContentCheckpoint::load($legacy->($r2),$c2); my $want=$proj; utf8::decode($want);
+    is($l1->{files}{"$r2/src/a.jsonl"}{meta}{cwd},$want,'L1 meta.cwd under a non-ASCII workspace root survives a restart');
+    my ($l2)=Loomy::ContentCheckpoint::load($legacy->($r2),$c2); Loomy::ContentCheckpoint::save($legacy->($r2),$l2,$c2);
+    ($l2)=Loomy::ContentCheckpoint::load($legacy->($r2),$c2);
+    is($l2->{files}{"$r2/src/a.jsonl"}{meta}{cwd},$want,'L1 and survives a second save/reload cycle');
+}
 done_testing();

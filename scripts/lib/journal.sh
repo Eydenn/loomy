@@ -359,7 +359,13 @@ ai_usage_record() {
   done_n=0
   # New generations live in structural-v1/usage.idx; the historical file is only read (larger offset wins).
   sidx="$root/.loomy/logs/structural-v1/usage.idx"
-  done_n="$(awk -F '\t' -v p="$tr" '$1 == p && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "$sidx" "$idx" 2>/dev/null || echo 0)"
+  # Only existing files are handed to awk: a missing operand aborts it before END and would read as offset 0.
+  local usage_files=()
+  [[ ! -f "$sidx" ]] || usage_files+=("$sidx")
+  [[ ! -f "$idx" ]] || usage_files+=("$idx")
+  if (( ${#usage_files[@]} )); then
+    done_n="$(awk -F '\t' -v p="$tr" '$1 == p && $2 + 0 > n { n = $2 + 0 } END { print n + 0 }' "${usage_files[@]}" 2>/dev/null || echo 0)"
+  fi
   total="$(wc -l <"$tr" | tr -d ' ')"
   (( total > done_n )) || return 0
   local usage_events

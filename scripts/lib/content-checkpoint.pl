@@ -36,13 +36,19 @@ sub legacy_path {my ($p)=@_; $p =~ s{/structural-v1/([^/]+)\z}{/$1}; return $p}
 sub _logs_of {my ($legacy)=@_; (my $d=$legacy) =~ s{/[^/]+\z}{}; return $d}
 
 # ---- context --------------------------------------------------------------------------------
-# Explicit approved roots only: provider session/project directories and the project scope roots.
+# Explicit approved roots only: provider session/project directories and the project scope roots. Roots are kept as
+# decoded characters, like every locator compared against them.
 sub context {
     my ($project_id,$source_roots,$workspace_roots)=@_;
     my $norm=sub {
         my %seen; my @out;
         for my $p (grep {defined && !ref && m{\A/} && $_ ne '/'} @_) {
-            for my $q ($p,abs_path($p)//()) {$q =~ s{/+\z}{}; push @out,$q unless $seen{$q}++}
+            for my $q ($p,abs_path($p)//()) {
+                $q =~ s{/+\z}{};
+                # Locators are compared as decoded characters: decode the roots the same way (an undecodable root is not a root).
+                my $d=Loomy::ContentPolicy::_checkpoint_decode_path($q) or next;
+                push @out,$d unless $seen{$d}++;
+            }
         }
         splice @out,64 if @out>64; return \@out;
     };

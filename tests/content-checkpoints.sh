@@ -34,3 +34,24 @@ for f in scripts/loomy-status.sh scripts/loomy-tree.sh; do
   if grep -nE '<<<"\$(native_row|sl|rows|nsrow|log_rows)"' "$REPO/$f" >/dev/null; then echo "not ok - $f still feeds native rows or session logs through a here-string"; exit 1; fi
 done
 printf 'ok - native rows, labels and session logs use no here-string in the status and tree views\n'
+
+# R2 T1 fix (H2): a non-ASCII transcript root records its usage events and advances its cursor (no endless "deferred").
+uhome="$WORK/h$(printf '\303\266')me"; uproj="$WORK/uproj"
+mkdir -p "$uhome/.claude/projects/x" "$uproj/.loomy/logs"; chmod 700 "$uproj/.loomy" "$uproj/.loomy/logs"
+perl -e 'require $ARGV[0]; my $p=Loomy::ContentPolicy::defaults(); print "$_=$p->{$_}\n" for sort keys %$p;' "$REPO/scripts/lib/content-policy.pl" >"$uproj/.loomy/logs/content-policy.conf"
+chmod 600 "$uproj/.loomy/logs/content-policy.conf"; perl "$REPO/scripts/lib/policy-record.pl" record "$uproj"
+utr="$uhome/.claude/projects/x/t.jsonl"
+printf '{"type":"assistant","message":{"id":"msg_u1","model":"claude-haiku-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}\n' >"$utr"
+usage_run() { HOME="$uhome" bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/journal.sh"; ai_price_long_list() { :; }; ai_price() { printf "1 2 .1"; }; ai_usage_record "$2" "$3" lead' _ "$REPO" "$uproj" "$utr" 2>&1; }
+out="$(usage_run)"
+[[ "$out" != *deferred* ]] || { echo "not ok - non-ASCII transcript root: usage deferred: $out"; exit 1; }
+n="$(grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true)"
+[[ "$n" == 1 ]] || { echo "not ok - non-ASCII transcript root records one usage event (got $n)"; exit 1; }
+printf '{"type":"assistant","message":{"id":"msg_u2","model":"claude-haiku-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":5}}}\n' >>"$utr"
+out="$(usage_run)"
+[[ "$out" != *deferred* ]] || { echo "not ok - non-ASCII transcript root: second batch deferred: $out"; exit 1; }
+n="$(grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true)"
+[[ "$n" == 2 ]] || { echo "not ok - non-ASCII transcript root records the second batch (got $n)"; exit 1; }
+out="$(usage_run)"; n="$(grep -c '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" || true)"
+[[ "$n" == 2 ]] || { echo "not ok - an unchanged transcript records nothing more (got $n)"; exit 1; }
+printf 'ok - non-ASCII transcript root: usage recorded once per batch, no deferral\n'

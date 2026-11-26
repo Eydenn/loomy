@@ -1037,11 +1037,11 @@ loomy_live_poll() {
   local rows
   if [[ "${LV_POLL_DONE:-0}" == 1 ]]; then rows="${LV_POLL_ROWS-}"; LV_POLL_DONE=0; LV_POLL_ROWS=""
   else rows="$(loomy_live_native_rows "$native_root")"; fi
-  while IFS= read -r native_line; do
+  while ai_next_line rows native_line; do
     [[ -n "$native_line" ]] || continue
     if [[ "$native_line" == F\|* ]]; then loomy_native_facts "$native_line"; continue; fi
     loomy_native_accept "$native_line"
-  done <<<"$rows"
+  done
   (( ! NS_ENABLED )) || return 0
   local legacy_line file="$1" kind ts id event sid pid tool role model effort task status duration cost outcome excerpt requested offroute bridge costin scope agentid activity freshness resume_at key off i found selection selected attributed
   while IFS= read -r legacy_line; do loomy_live_accept "$legacy_line";
@@ -1568,11 +1568,11 @@ loomy_tree_routing() {
     local LV_ID=() LV_START_SEQ=() LV_MODEL=() LV_ROLE=() LV_SESSION_SEQ=0 LV_SESSION_TOOL=codex
     local nsrow nsmodel nsrole nsstate nsend
     for nsrow in ${NS_T[@]+"${NS_T[@]}"}; do
-      IFS='|' read -r _ _ _ _ _ _ _ _ _ _ nsmodel nsrole <<<"$nsrow"
+      ai_split_pipe "$nsrow" _ _ _ _ _ _ _ _ _ _ nsmodel nsrole
       LV_ID+=("turn"); LV_START_SEQ+=(0); LV_MODEL+=("$nsmodel"); LV_ROLE+=("$nsrole")
     done
     for nsrow in ${NS_A[@]+"${NS_A[@]}"}; do
-      IFS='|' read -r _ _ _ _ _ nsstate nsrole _ nsmodel _ _ nsend _ <<<"$nsrow"
+      ai_split_pipe "$nsrow" _ _ _ _ _ nsstate nsrole _ nsmodel _ _ nsend _
       [[ -z "$nsend" ]] || continue
       LV_ID+=("turn"); LV_START_SEQ+=(0); LV_MODEL+=("$nsmodel"); LV_ROLE+=("$nsrole")
     done
@@ -1960,8 +1960,10 @@ if (( DIAGRAM )); then
   LY=$(( BKY + 5 ))
   cv_box 0 "$LY" "$W" $(( LOGN + 2 )) "$K_DIM" "${TR_37}"
   ly=$(( LY + 1 ))
+  # shellcheck disable=SC2034,SC2154  # log_rows/log_row/ts/who/what/extra are set through ai_next_line and ai_split_pipe
   if log_rows="$(ai_session_log_rows "$ROOT" "$LOGN")"; then
-    while IFS='|' read -r ts who what extra; do
+    while ai_next_line log_rows log_row; do
+      ai_split_pipe "$log_row" ts who what extra
       tm="${ts:11:8}"; e=""
       if [[ "$ts" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2} ]]; then hms "$ts"; tm="$HMS"; e="$EP"; fi
       case "$who" in advisor) wk="${C_BOLD}${C_MAGENTA}" ;; phase|session|lead) wk="${C_BOLD}${C_YELLOW}" ;; executor|explorer) wk="${C_BOLD}${C_GREEN}" ;; *) wk="${C_BOLD}${C_CYAN}" ;; esac
@@ -1980,7 +1982,7 @@ if (( DIAGRAM )); then
       cv_right $(( W - 3 )) "$ly" "$K_DIM" "$right"
       (( new )) && cv_put 1 "$ly" "$C_YELLOW" "▸"
       ly=$(( ly + 1 ))
-    done <<<"$log_rows"
+    done
   else
     cv_put 2 "$ly" "$K_DIM" "${TR_38}"
   fi
@@ -2076,7 +2078,8 @@ ui_rail "${C_DIM}── $(t "session log") ──${C_RESET}"
 _ui_term_size
 sl_n=$(( UI_ROWS - n_roles - 26 )); (( sl_n < 3 )) && sl_n=3; (( sl_n > 12 )) && sl_n=12
 if sl="$(ai_session_log "$ROOT" "$sl_n")"; then
-  while IFS= read -r l; do ui_rail "$l"; done <<<"$sl"
+  # shellcheck disable=SC2154  # l is set through ai_next_line
+  while ai_next_line sl l; do ui_rail "$l"; done
 else
   ui_info "$(t "log empty for now")"
 fi

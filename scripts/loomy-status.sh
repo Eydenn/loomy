@@ -245,7 +245,7 @@ sub consume {
   }
   if ($ty =~ /^(delegation|usage)$/) {$s->{monthly}{substr($ts,0,7)."|$fam"}+=$cost}
   if ($ty =~ /^(delegation|usage|advisor)$/ && $bridge ne "subagent" && text($d->{cost_in}) ne "usage") {$s->{tokens}+=$tk}
-  push @{$s->{log}},$raw; shift @{$s->{log}} while @{$s->{log}}>400; $s->{log_dirty}=1;
+  push @{$s->{log}},$raw; $s->{log_bytes}+=length($raw); $s->{log_bytes}-=length(shift @{$s->{log}}) while @{$s->{log}}>400 || $s->{log_bytes}>1048576; $s->{log_dirty}=1;   # count and byte bound
   # Legacy rows carry the same normalized fields as the one-shot Bash reducer.
   $s->{dirty}=1;
   return if $bridge eq "claude-native" && text($d->{source}) eq "hook";
@@ -1056,8 +1056,10 @@ if [[ -s "$JOURNAL" ]]; then
       [[ "$native_seen" != *"|$native_id|"* ]] || continue
       native_seen="$native_seen$native_id|"
       loomy_tree_native_title "native:$ni"; loomy_tree_native_state "$ni"
+      # shellcheck disable=SC2034  # native_row is consumed through ai_next_line
       native_row="$(loomy_native_line '' "$LV_NATIVE_TITLE" " · ${LV_MODELSHORT[ni]} ${LV_WORD[ni]}" "$NS_TEXT${NS_DETAIL:+ · $NS_DETAIL}" "$LV_TIME")"
-      while IFS= read -r native_line; do ui_rail "$NS_COLOR$native_line$C_RESET"; done <<<"$native_row"
+      # shellcheck disable=SC2154  # native_line is set through ai_next_line
+      while ai_next_line native_row native_line; do ui_rail "$NS_COLOR$native_line$C_RESET"; done
     done
   fi
   # Claude Code direct work (lead agent, native subagents): cost measured by the Stop and SubagentStop hooks.
@@ -1220,9 +1222,10 @@ fi
 # Session log, scrolling in loomy watch (one new line per refresh, the newest highlighted).
 if [[ -n "${LOOMY_WATCH_ID:-}" ]]; then
   sl_n=7; [[ "$COMPACT" == "1" ]] && sl_n=4
+  # shellcheck disable=SC2034,SC2154  # sl and l are consumed/set through ai_next_line
   if sl="$(ai_session_log "$ROOT" "$sl_n")"; then
     ui_section "$(t "SESSION LOG")" "$(t "live, newest at the bottom")"
-    while IFS= read -r l; do ui_rail "$l"; done <<<"$sl"
+    while ai_next_line sl l; do ui_rail "$l"; done
   fi
 fi
 if [[ "$COMPACT" == "1" ]]; then

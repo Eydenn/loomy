@@ -322,6 +322,27 @@ ai_journal_canonical() {
   '
 }
 
+# In-memory line transport (no here-string: bash 3.2 backs a here-string with a temporary file, which must
+# never hold native rows, labels or session-log text).
+# ai_next_line <rest_var> <line_var>: pops the first line of the text in rest_var; fails when none is left.
+ai_next_line() {
+  local an_rest="${!1}"
+  [[ -n "$an_rest" ]] || return 1
+  if [[ "$an_rest" == *$'\n'* ]]; then printf -v "$2" '%s' "${an_rest%%$'\n'*}"; printf -v "$1" '%s' "${an_rest#*$'\n'}"
+  else printf -v "$2" '%s' "$an_rest"; printf -v "$1" '%s' ""; fi
+  return 0
+}
+# ai_split_pipe <line> <var>...: IFS='|' read -r semantics (the last variable takes the rest), without a here-string.
+ai_split_pipe() {
+  local ap_rest="$1" ap_name; shift
+  while (( $# > 1 )); do
+    ap_name="$1"; shift
+    if [[ "$ap_rest" == *"|"* ]]; then printf -v "$ap_name" '%s' "${ap_rest%%|*}"; ap_rest="${ap_rest#*|}"
+    else printf -v "$ap_name" '%s' "$ap_rest"; ap_rest=""; fi
+  done
+  printf -v "$1" '%s' "$ap_rest"
+}
+
 # ai_usage_record <racine> <transcription .jsonl> <lead|subagent> [type d'agent]
 # Real cost of Claude Code turns (lead agent, native subagents), read from the session transcript:
 # only lines new since the last pass are read (index .loomy/logs/usage.idx), each message is

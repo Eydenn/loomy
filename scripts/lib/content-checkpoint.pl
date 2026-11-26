@@ -299,7 +299,6 @@ sub save {
     $state->{version}=2;
     my $proj=_project($state,$ctx);
     my $js=_json();
-    if ($ENV{R2_DEBUG_DIFF}) {require $ENV{R2_DEBUG_DIFF}; %main::DROP=(); main::walk($state,$proj,''); warn 'DROPPED '.join(',',sort keys %main::DROP)."\n" if %main::DROP}
     # An unsupported (future) generation of ours is preserved, never replaced. Both files are read and decoded once.
     my ($prior,$bak)=(_read_raw($p),_read_raw("$p.bak")); my %dec;
     for my $pair ([$p,$prior],["$p.bak",$bak]) {

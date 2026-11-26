@@ -315,6 +315,25 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     put("$logs/raw.tmp","abc"); chmod 0600,"$logs/raw.tmp"; is(Loomy::ContentCheckpoint::_read_raw("$logs/raw.tmp"),"abc",'S3 _read_raw reads a plain one-link file');
     link "$logs/raw.tmp","$logs/raw.link" or die; ok(!defined Loomy::ContentCheckpoint::_read_raw("$logs/raw.tmp"),'S3 _read_raw refuses a multiply linked file'); unlink "$logs/raw.link","$logs/raw.tmp";
     POSIX::mkfifo("$logs/raw.fifo",0600) or die; { local $SIG{ALRM}=sub {die "blocked\n"}; alarm 5; my $r=eval {Loomy::ContentCheckpoint::_read_raw("$logs/raw.fifo")}; alarm 0; ok(!$@ && !defined $r,'S3 _read_raw never blocks on a FIFO') } unlink "$logs/raw.fifo";
+    # S1: a full usage index of digest rows never stops usage for good: the oldest digest rows are evicted and reported
+    {
+        my $rf=fresh(); my $lg="$rf/.loomy/logs"; my $cf=ctx($rf); my $t="$rf/src/full.jsonl"; put($t,"{}\n{}\n");
+        mkdir "$lg/structural-v1",0700; chmod 0700,"$lg/structural-v1";
+        open my $o,">","$lg/structural-v1/usage.idx" or die; my $i=0;
+        # rows up to the bound, the oldest first (file order is commit order): together just above the 16 MiB bound
+        my $bytes=0; while ($bytes<$Loomy::ContentCheckpoint::TOTAL_MAX-60) {my $row=sprintf("sha256:%064x\t%d\n",$i,$i+1); print $o $row; $bytes+=length $row; $i++}
+        my $newest=$i-1;
+        close $o; chmod 0600,"$lg/structural-v1/usage.idx";
+        ok((-s "$lg/structural-v1/usage.idx")+60>=$Loomy::ContentCheckpoint::TOTAL_MAX,'S1 the fixture index is at the bound');
+        ok(eval {Loomy::ContentCheckpoint::usage_commit($lg,$t,2,$cf)},'S1 a commit on a full index of digest rows succeeds') or diag($@);
+        ok($Loomy::ContentCheckpoint::LAST_EVICTED>0,'S1 the eviction is reported');
+        ok((-s "$lg/structural-v1/usage.idx")<=$Loomy::ContentCheckpoint::TOTAL_MAX,'S1 the index is back within its bound');
+        is(scalar Loomy::ContentCheckpoint::usage_offset($lg,$t),2,'S1 the committed cursor is kept');
+        my $rows=Loomy::ContentCheckpoint::_usage_rows("$lg/structural-v1/usage.idx",undef,$Loomy::ContentCheckpoint::TOTAL_MAX,1);
+        ok(!exists $rows->{sprintf("sha256:%064x",0)} && exists $rows->{sprintf("sha256:%064x",$newest)},'S1 the oldest rows go first, the newest rows stay');
+        put($t,"{}\n{}\n{}\n"); ok(eval {Loomy::ContentCheckpoint::usage_commit($lg,$t,3,$cf)},'S1 recording continues on the next batch');
+        is(scalar Loomy::ContentCheckpoint::usage_offset($lg,$t),3,'S1 and its cursor advances');
+    }
     mkdir "$logs/structural-v1",0700; chmod 0700,"$logs/structural-v1"; put("$logs/structural-v1/usage.idx","$tr\t4\n"); chmod 0600,"$logs/structural-v1/usage.idx";
     is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),4,'S3 a private store directory is read');
     chmod 0770,"$logs/structural-v1"; is(Loomy::ContentCheckpoint::usage_offset($logs,$tr),0,'S3 a group-writable store directory is not trusted'); chmod 0700,"$logs/structural-v1"; unlink "$logs/structural-v1/usage.idx";

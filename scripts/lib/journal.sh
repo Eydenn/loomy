@@ -447,6 +447,7 @@ ai_usage_record() {
       1;
     };
     warn "usage batch deferred; cursor unchanged\n" unless $ok;
+    warn "usage index full: evicted $Loomy::ContentCheckpoint::LAST_EVICTED oldest rows\n" if $ok && $Loomy::ContentCheckpoint::LAST_EVICTED;
     exit($ok ? 0 : 1);
   ' "$AI_LIVE_STATE_LIB" "$root/.loomy/logs/events.jsonl" "$idx" "$tr" "$done_n" "$total" || true
   return 0

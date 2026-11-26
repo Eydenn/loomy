@@ -407,15 +407,16 @@ sub _open_regular {
     return $f;
 }
 sub _usage_rows {
-    my ($path,$ctx,$limit,$store)=@_; my %rows;
-    return \%rows if $store && !_store_dir_ok($path);   # the new store is read only from a private directory, like a checkpoint
-    my $f=_open_regular($path,$limit) or return \%rows;
+    my ($path,$ctx,$limit,$store)=@_; my (%rows,%times); my $seq=0;
+    return wantarray ? (\%rows,\%times) : \%rows if $store && !_store_dir_ok($path);   # the new store is read only from a private directory, like a checkpoint
+    my $f=_open_regular($path,$limit) or return wantarray ? (\%rows,\%times) : \%rows;
     while (my $line=<$f>) {
         chomp $line; my ($loc,$n,$extra)=split /\t/,$line,3;
         next if defined $extra || !defined $n || $n !~ /\A(?:0|[1-9][0-9]{0,15})\z/;
-        $rows{$loc}=0+$n if !defined $rows{$loc} || $n>$rows{$loc};
+        # Recency is the position in the file: a commit rewrites its own row last, so the oldest rows come first.
+        $rows{$loc}=0+$n if !defined $rows{$loc} || $n>$rows{$loc}; $times{$loc}=++$seq;
     }
-    return \%rows;
+    return wantarray ? (\%rows,\%times) : \%rows;
 }
 # Key of one transcript's row. A transcript under an approved root (lexically and by realpath containment) is kept by
 # its locator; any other transcript is still counted, under an opaque digest of its path, so that no unapproved path is
@@ -444,16 +445,27 @@ sub usage_offset {
 # Only the row being written is validated and written; the other rows are kept exactly as they are (a call knows only its
 # own roots, so it must never judge or drop another transcript's cursor). Historical rows are never copied: usage_offset
 # reads them. When the index outgrows its bound, rows of transcripts that no longer exist are dropped first.
+our $LAST_EVICTED=0;
 sub usage_commit {
     my ($logs,$locator,$total,$ctx)=@_;
-    my $key=usage_key($locator,$ctx);
+    my $key=usage_key($locator,$ctx); $LAST_EVICTED=0;
     prepare("$logs/usage.idx");
-    my $rows=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1);
-    $rows->{$key}=$total;
-    my $raw=join('',map {"$_\t$rows->{$_}\n"} sort keys %$rows);
+    my ($rows,$times)=_usage_rows(usage_path($logs),undef,$TOTAL_MAX,1);
+    my $last=0; $last=$_>$last ? $_ : $last for values %$times;
+    $rows->{$key}=$total; $times->{$key}=$last+1;
+    my $render=sub {join('',map {"$_\t$rows->{$_}\n"} sort {$times->{$a}<=>$times->{$b} || $a cmp $b} keys %$rows)};
+    my $raw=$render->();
     if (length($raw)>$TOTAL_MAX) {
-        delete $rows->{$_} for grep {$_ ne $key && $_ !~ /\Asha256:/ && !-e $_} keys %$rows;
-        $raw=join('',map {"$_\t$rows->{$_}\n"} sort keys %$rows);
+        # Rows of transcripts that no longer exist go first, then the digest rows least recently committed (the file keeps
+        # them in commit order); the row being written is never evicted. Usage never stops for good on a full index.
+        my @gone=grep {$_ ne $key && $_ !~ /\Asha256:/ && !-e $_} keys %$rows;
+        delete @$rows{@gone}; $LAST_EVICTED+=@gone; $raw=$render->();
+        if (length($raw)>$TOTAL_MAX) {
+            my @old=sort {($times->{$a}//0)<=>($times->{$b}//0) || $a cmp $b} grep {$_ ne $key && /\Asha256:/} keys %$rows;
+            my $excess=length($raw)-$TOTAL_MAX; my $n=0;
+            for my $k (@old) {$excess-=length($k)+length($rows->{$k})+2; delete $rows->{$k}; $n++; last if $excess<=0}
+            $LAST_EVICTED+=$n; $raw=$render->();
+        }
     }
     die "usage index exceeds bounds\n" if length($raw)>$TOTAL_MAX;
     Loomy::LiveState::atomic_file(usage_path($logs),$raw); return 1;   # the shared atomic writer: temp, sync, rename

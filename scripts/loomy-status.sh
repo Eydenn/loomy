@@ -179,6 +179,7 @@ read -r -d '' LOOMY_WATCH_LEGACY_PERL <<'PERL' || true
 use utf8;
 use Digest::MD5 ();
 package Loomy::WatchLegacy;
+my $LOG_JSON;
 sub title { my $s=text($_[0]); $s =~ s/^\s*(?:GOAL|TASK|OBJECTIF)\s*:\s*//i; $s =~ s/\bSCOPE\s*:.*//is; $s =~ s/[\r\n].*//s; $s =~ s/([.!?])(?:\s|$).*/$1/s; $s =~ s/\s+/ /g; $s =~ s/^\s+|\s+$//g; $s }
 sub alive { my $p=text($_[0]); $p =~ /^\d+$/ && $p>1 && (kill(0,$p) || $! == Errno::EPERM()) }
 sub new { bless {seq=>0,rows=>[],log=>[],starts=>[],last=>[],models=>{},phase=>{},usage=>[0,0,0,0,0,0],advisor=>[0,0,0,"-","",0],total=>[0,0,0,0,0,0,0,0,0],monthly=>{},sessions=>{},seen=>{},avg=>{},done=>{}},shift }
@@ -245,7 +246,11 @@ sub consume {
   }
   if ($ty =~ /^(delegation|usage)$/) {$s->{monthly}{substr($ts,0,7)."|$fam"}+=$cost}
   if ($ty =~ /^(delegation|usage|advisor)$/ && $bridge ne "subagent" && text($d->{cost_in}) ne "usage") {$s->{tokens}+=$tk}
-  push @{$s->{log}},$raw; $s->{log_bytes}+=length($raw); $s->{log_bytes}-=length(shift @{$s->{log}}) while @{$s->{log}}>400 || $s->{log_bytes}>1048576; $s->{log_dirty}=1;   # count and byte bound
+  # Count and byte bound: the size of an entry is the length of its encoded JSON (never of the hashref that holds it).
+  my $size=eval {length(($LOG_JSON//=JSON::PP->new->canonical->utf8)->encode($raw))} // 0;
+  push @{$s->{log}},$raw; push @{$s->{log_sizes}},$size; $s->{log_bytes}+=$size;
+  while (@{$s->{log}}>1 && (@{$s->{log}}>400 || $s->{log_bytes}>1048576)) {shift @{$s->{log}}; $s->{log_bytes}-=shift @{$s->{log_sizes}}}
+  $s->{log_dirty}=1;
   # Legacy rows carry the same normalized fields as the one-shot Bash reducer.
   $s->{dirty}=1;
   return if $bridge eq "claude-native" && text($d->{source}) eq "hook";

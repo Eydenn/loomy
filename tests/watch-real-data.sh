@@ -194,6 +194,18 @@ check 'sampler dedup memory is bounded and still drops a recent duplicate' env R
   my $rows=@{$s->{rows}}; $s->consume({type=>"delegation_start",id=>"id26000",ts=>"2026-01-01T00:00:00Z",role=>"developer",model=>"m"},0,0);
   die "recent duplicate counted twice" unless @{$s->{rows}}==$rows;
 ' "$WORK/legacy-sampler.pl"
+check 'the session log keeps at most 400 entries and 1 MiB of encoded events (400 x 60 KiB stays bounded)' env REPO="$REPO" perl -MJSON::PP -e '
+  require "$ENV{REPO}/scripts/lib/live-state.pl"; require $ARGV[0]; my $s=Loomy::WatchLegacy->new;
+  for my $i (1..400) { $s->consume({type=>"delegation",id=>"big$i",ts=>"2026-01-01T00:00:00Z",role=>"developer",model=>"m",status=>"ok",excerpt=>("x" x 61440)},0,0) }
+  my $n=@{$s->{log}}; my $bytes=0; $bytes+=length(JSON::PP->new->canonical->utf8->encode($_)) for @{$s->{log}};
+  die "log not bounded by bytes: $n entries $bytes bytes" if $bytes>1048576+65536 || $n>400;
+  die "bound reached by count only: $n entries" if $n>=400;
+  die "recorded size drifted from the entries: $s->{log_bytes} vs $bytes" if abs($s->{log_bytes}-$bytes)>$n;
+  die "size list out of step" unless @{$s->{log_sizes}}==$n;
+  die "newest entry dropped" unless $s->{log}[-1]{id} eq "big400";
+  for my $i (1..800) { $s->consume({type=>"delegation",id=>"small$i",ts=>"2026-01-01T00:00:00Z",role=>"developer",model=>"m",status=>"ok"},0,0) }
+  die "count bound lost: ".scalar(@{$s->{log}}) if @{$s->{log}}>400;
+' "$WORK/legacy-sampler.pl"
 check 'a running native turn counts as native; native activity alone resends no aggregates, only the log' env REPO="$REPO" perl -MJSON::PP -e '
   require "$ENV{REPO}/scripts/lib/live-state.pl"; require $ARGV[0]; my $s=Loomy::WatchLegacy->new;
   $s->consume({type=>"delegation_start",id=>"n1",bridge=>"codex-native",tool=>"codex",ts=>"2026-01-01T00:00:00Z",role=>"developer",model=>"m"},0,0);

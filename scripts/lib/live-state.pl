@@ -726,8 +726,8 @@ sub migrate_checkpoints {
     my ($root,$opts)=@_; return 'unavailable' if ($ENV{LOOMY_JOURNAL}//'1') eq '0';
     my $dir="$root/.loomy/logs"; return 'unavailable' unless safe_path($dir) && -d $dir;
     return 'done' if -f "$dir/checkpoint-v2";
-    # R2: startup passes adopt_only. Historical v1/v2 indexes are then never rewritten and no marker is written:
-    # only the refusal pass runs, and the owning collector adopts valid old state by a bounded read.
+    # R2: startup passes adopt_only. Historical v1/v2 indexes are then never rewritten: only the refusal pass runs (and,
+    # when safe for an older reader, records the marker below); the owning collector adopts valid old state by a bounded read.
     my $adopt_only=ref($opts) eq 'HASH' && $opts->{adopt_only};
     _fence($opts,"$dir/checkpoint-v2",0);
     # Pure refusal pass over every tool, primary and backup, before any lock, load or save.
@@ -737,7 +737,15 @@ sub migrate_checkpoints {
             my ($k)=_checkpoint_read($candidate,0,$LEGACY_READ_LIMIT); return 'refused' if $k =~ /^unsupported-/;
         }
     }
-    return 'done' if $adopt_only;
+    if ($adopt_only) {
+        # The refusal pass found nothing unsupported: record that it ran so that startup does not repeat it. Not when that
+        # could change how an older Loomy reads a historical index: with the marker it reads at most the v2 bound, so a
+        # larger historical index (a v1 file may be up to 32 MiB) keeps the store marker-less and is checked again.
+        my $small=1;
+        for my $tool (qw(codex claude)) {for my $c ("$dir/$tool-native.idx","$dir/$tool-native.idx.bak") {my @l=lstat($c); $small=0 if @l && $l[7]>$V2_READ_LIMIT}}
+        if ($small) {_fence($opts,"$dir/checkpoint-v2",0); atomic_file("$dir/checkpoint-v2","2\n")}
+        return 'done';
+    }
     my $full=defined $opts ? {%$opts,full=>1,legacy=>1,flush=>(ref($opts->{flush}) eq 'ARRAY' ? $opts->{flush} : [])} : undef; # migration keeps the full fence everywhere
     my $lib=abs_path(__FILE__); $lib =~ s{/[^/]+$}{};
     require "$lib/codex-native.pl"; require "$lib/claude-native.pl";

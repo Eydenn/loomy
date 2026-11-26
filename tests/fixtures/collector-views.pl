@@ -461,8 +461,14 @@ my $main=project(1); my $cx=codex_source($main); my $cl=claude_source($main,'cla
     # deferred / done / unavailable.
     my $q=project(1); codex_source($q); status($q); unlink "$q/.loomy/logs/checkpoint-v2";
     my $hq=hold($q); $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'deferred','L07 migration is deferred while an owner holds the slot'); drop($hq);
-    $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'done','L07 migration is done under a transient guard'); ok(!-f "$q/.loomy/logs/checkpoint-v2",'L07 and (R2) writes no marker: historical indexes are never rewritten at startup');
+    $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$q]); is($m->{out},'done','L07 migration is done under a transient guard'); ok(-f "$q/.loomy/logs/checkpoint-v2",'L07 and (R2, L3) the successful refusal pass records the marker so startup does not repeat it, rewriting no index'); is(bytes("$q/.loomy/logs/checkpoint-v2"),"2\n",'L07 the marker is the standard one');
     is(inspect_root($q)->{reason},'free','L07 the migration releases the slot');
+    # (L3) A historical index above the v2 read bound keeps the store marker-less: with the marker an older Loomy would
+    # read at most that bound and treat the file as invalid, so the marker is never the thing that makes it unreadable.
+    my $z=project(1); my $zl="$z/.loomy/logs"; put("$zl/codex-native.idx",'{"version":2,"files":{},"seen":{}}'.(' ' x 2300000)."\n"); chmod 0600,"$zl/codex-native.idx";
+    my $zidx=sub {[grep {m{/codex-native\.idx}} @{manifest($zl)}]}; my $zbefore=$zidx->(); $m=run(['bash','-c','source "$1/scripts/lib/project.sh"; loomy_project_migrate "$2"; printf "%s" "$LP_MIGRATE"','x',$repo,$z]);
+    is($m->{out},'done','L07 a large valid historical index passes the refusal pass'); ok(!-e "$zl/checkpoint-v2",'L07 and no marker is recorded over it');
+    is_deeply($zidx->(),$zbefore,'L07 the large historical index is untouched');
 }
 
 # ---------------------------------------------------------------- L08: follower evidence equals the owner view

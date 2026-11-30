@@ -181,6 +181,20 @@ rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='hold attestation-missing')"; grep -q 
   && ok "F4 a hold with no collector evidence says so without blaming a watch" || ko "F4 message (rc=$rc): $(cat "$WORK/gate.err")"
 rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='hold unsupported-collector')"; grep -q "a running watch cannot confirm" "$WORK/gate.err" && ok "F4 a collector that cannot attest is still named" || ko "F4 named message"
 
+# F6: a watch owner whose claim write failed retries it at the maintenance cadence
+wproj="$WORK/wproj"; new_project "$wproj"; mkdir "$wproj/.loomy/logs/collector-content-v1.json"   # makes the first claim write fail
+mkfifo "$WORK/wholdin"
+( cd "$wproj" && LOOMY_JOURNAL_TASKS=0 bash "$REPO/scripts/loomy-status.sh" --root "$wproj" --watch <"$WORK/wholdin" >/dev/null 2>&1 ) & WPID=$!
+exec 8>"$WORK/wholdin"
+i=0; while (( i < 100 )); do [[ -e "$wproj/.loomy/logs/collector.lock" ]] && break; sleep 0.1; i=$((i+1)); done
+sleep 1
+[[ -d "$wproj/.loomy/logs/collector-content-v1.json" ]] && ok "F6 the first claim write failed (owner has no valid claim)" || ko "F6 fixture: claim did not fail"
+rmdir "$wproj/.loomy/logs/collector-content-v1.json" 2>/dev/null || true
+i=0; while (( i < 150 )); do [[ -f "$wproj/.loomy/logs/collector-content-v1.json" ]] && break; sleep 0.1; i=$((i+1)); done
+[[ -f "$wproj/.loomy/logs/collector-content-v1.json" ]] && ok "F6 the owner retried and recorded its claim at the maintenance cadence" || ko "F6 claim never retried"
+printf 'q\n' >&8; exec 8>&-; i=0; while kill -0 "$WPID" 2>/dev/null && (( i < 100 )); do sleep 0.1; i=$((i+1)); done; kill "$WPID" 2>/dev/null || true; wait "$WPID" 2>/dev/null || true
+[[ ! -e "$wproj/.loomy/logs/collector-content-v1.json" ]] && ok "F6 and the claim is retired when the watch drains" || ko "F6 claim left after the watch ended"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

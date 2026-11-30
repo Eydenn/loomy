@@ -403,7 +403,7 @@ loomy_watch_feed() {
     # adapters: it reads the peeked checkpoints (gated by file signatures) and retries the
     # nonblocking election once a second; it promotes only after winning the guard.
     my $libdir=$native; $libdir =~ s{/[^/]+$}{};
-    my ($role,$guard,$opt,$canon,%fact,%refusal,$fenced,$elect_at,$scope_at,$scope_rev,$enriched,$follow_sig,%last_peek,$stat_at,$shown,$backoff_sig,$backoff_at)=("off");
+    my ($role,$guard,$opt,$canon,%fact,%refusal,$fenced,$elect_at,$scope_at,$scope_rev,$enriched,$follow_sig,%last_peek,$stat_at,$shown,$backoff_sig,$backoff_at,$claim_ok,$claim_at)=("off");
     $fenced="";
     my $elect=sub {
         my ($tries)=@_; my $e=Loomy::NativeCollect::elect($libdir,$root,$tries);
@@ -418,7 +418,7 @@ loomy_watch_feed() {
             }
             $backoff_sig=undef;
             # The long-lived owner records the restriction it was admitted under (tied to its LOCK record).
-            eval {Loomy::CollectorContent::claim($e->{guard},$e->{ctx},$canon)};
+            $claim_ok=eval {Loomy::CollectorContent::claim($e->{guard},$e->{ctx},$canon)} ? 1 : 0; $claim_at=time;
             ($role,$guard,$opt)=("owner",$e->{guard},{owner=>$e->{guard},context=>$e->{ctx}}); $scope_rev=ref($e->{scope}) eq "HASH" ? $e->{scope}{revision} : "";
             # A promoted owner reloads every generation-dependent cache from storage.
             Loomy::CodexNative::reset_caches(); $fenced=""; $enriched=0; $scope_at=0; $follow_sig=undef; %refusal=();
@@ -475,6 +475,11 @@ loomy_watch_feed() {
         $elect_at=int($wall); $attempt->("elect",sub {$elect->(1); $errors=$errors_real if $role eq "owner"});
       }
       if ($role eq "owner") {
+        # An owner without a valid claim retries it at the maintenance cadence: a failed write must not leave a launch
+        # of a restricted session held for the whole watch lifetime.
+        if (!$claim_ok && $wall-($claim_at//0)>=5) {
+          $claim_at=$wall; $claim_ok=eval {Loomy::CollectorContent::claim($guard,$opt->{context},$canon)} ? 1 : 0;
+        }
         # Maintenance: sibling admission and removal reach the adapters through the scope revision.
         if ($wall-($scope_at//0)>=5) {
           $scope_at=$wall; my $set=eval {Loomy::CollectorOwner::refresh_scope($guard)}; $fence->($@);

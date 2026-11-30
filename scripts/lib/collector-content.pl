@@ -210,4 +210,27 @@ sub recheck {
         && _flag($now->{tasks_restricted}) == _flag($request->{tasks_restricted}) && _flag($now->{journal_enabled}) == _flag($request->{journal_enabled})
         && $now->{policy_generation}==$request->{policy_generation} ? 1 : 0;
 }
+
+# ---- the launcher's one decision (called by scripts/lib/launch.sh for a launch that restricts task text) ----------------
+# Returns "<token> <reason>": admitted | skip | hold | refused. skip is explicit and only for a project that has no identity or
+# whose own policy disables the journal (no collector writes then); anything unexpected is the caller's hold.
+sub launch_gate {
+    my ($root)=@_;
+    require Cwd; $root=Cwd::abs_path($root)//$root;
+    # The requester's LOOMY_JOURNAL says nothing about the project's policy: inspect without it, never elect when it is off.
+    local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
+    my $request=request_for($root) or return 'skip no-identity';
+    return 'skip journal-off' unless $request->{journal_enabled};
+    my $context=eval {Loomy::RuntimePaths::resolve($root)};
+    my ($attestation,$guard);
+    if (ref($context) eq 'HASH') {
+        # A transient election proves nobody else collects (verified free slot); a lost one is judged from the live record.
+        my $won=eval {Loomy::CollectorOwner::try_acquire($context,'launch-admission')};
+        $guard=$won->{guard} if ref($won) eq 'HASH' && ($won->{status}//'') eq 'owned';
+        $attestation=eval {attest($request,$context,$guard)};
+    }
+    my $d=admit($request,$attestation);
+    eval {release($guard,$context)} if $guard;
+    return "$d->{decision} $d->{reason}";
+}
 1;

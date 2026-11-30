@@ -112,6 +112,37 @@ check "F2 the claim is unlinked at release and at drain through the wrappers" pe
     Loomy::CollectorContent::release($a->{guard},$ctx); die "claim survived the release" if -e $p;
   } exit 0' "$REPO/scripts/lib" "$proj"
 
+# ------------------------------------------------------------------ gate semantics (R2-T6 fix): latency, cache, journal-off
+mkdir -p "$WORK/shim"; cat >"$WORK/shim/perl" <<'SHIM'
+#!/bin/bash
+for a in "$@"; do
+  if [[ "$a" == *launch_gate* ]]; then
+    printf 'x\n' >>"$SHIM_LOG"
+    [[ -z "${SHIM_CRASH:-}" ]] || exit "$SHIM_CRASH"
+    [[ -z "${SHIM_SAY:-}" ]] || { printf '%s\n' "$SHIM_SAY"; exit 0; }
+  fi
+done
+exec /usr/bin/perl "$@"
+SHIM
+chmod +x "$WORK/shim/perl"; export SHIM_LOG="$WORK/shim.log"; : >"$SHIM_LOG"
+gate_calls() { wc -l <"$SHIM_LOG" | tr -d ' '; }
+gate() {   # <env assignments...>: one loomy_cli_check through the shimmed helper, prints the exit code
+  local rc=0; ( cd "$proj" && env ROOT="$proj" PATH="$WORK/shim:$PATH" "$@" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_check local documenter user/local-model' _ "$REPO" ) >/dev/null 2>"$WORK/gate.err" || rc=$?; echo "$rc"
+}
+: >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=1)"; [[ "$rc" == 0 && "$(gate_calls)" == 0 ]] && ok "V2 a launch that does not restrict task text never spawns the helper" || ko "V2 helper spawned for TASKS=1 (rc=$rc calls=$(gate_calls))"
+rc="$(env -u LOOMY_JOURNAL_TASKS bash -c 'echo 0' )"; : >"$SHIM_LOG"; rc="$(gate)"; [[ "$rc" == 0 && "$(gate_calls)" == 0 ]] && ok "V2 neither does a launch with the variable unset" || ko "V2 helper spawned with TASKS unset"
+: >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=0)"; [[ "$rc" == 0 && "$(gate_calls)" == 1 ]] && ok "V2 a restricted launch attests exactly once" || ko "V2 restricted launch (rc=$rc calls=$(gate_calls))"
+: >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=0 LOOMY_JOURNAL=0)"; [[ "$rc" == 0 && "$(gate_calls)" == 1 ]] && ok "F2 LOOMY_JOURNAL=0 does not skip a restricted launch's attestation" || ko "F2 skipped under LOOMY_JOURNAL=0 (calls=$(gate_calls))"
+: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 PATH="$WORK/shim:$PATH" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_admit; loomy_cli_admit; loomy_cli_check local documenter user/local-model' _ "$REPO" ) >/dev/null 2>&1
+[[ "$(gate_calls)" == 1 ]] && ok "V2 an admitted decision is cached for the process (bridge admit + check = one helper)" || ko "V2 cache (calls=$(gate_calls))"
+: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 _LOOMY_CLI_ADMITTED="$proj" PATH="$WORK/shim:$PATH" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1
+[[ "$(gate_calls)" == 1 ]] && ok "V2 an inherited cache variable is ignored" || ko "V2 inherited cache honoured"
+perl -e '
+  my ($lib,$root)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
+  my $before=-e "$root/.loomy/logs/collector.lock" ? 1 : 0;
+  { local $ENV{LOOMY_JOURNAL}="0"; my $r=Loomy::CollectorContent::launch_gate($root); exit 1 unless $r =~ /^admitted/; }' "$REPO/scripts/lib" "$proj" \
+  && ok "F2 the project's own journal setting, not the requester's LOOMY_JOURNAL, decides (journal on: attested, then admitted)" || ko "F2 gate under LOOMY_JOURNAL=0"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

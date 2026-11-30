@@ -12,6 +12,7 @@ import json, os, platform, resource, shutil, statistics, subprocess, sys, tempfi
 
 WORKLOADS = ["small", "calls-1k", "dedup-8k", "paginated-missing", "shards-64", "restart-rotation"]
 COLD_P95_MS = 80.0
+COLD_REL = 1.10  # workloads whose baseline already misses COLD_P95_MS: candidate cold p95 <= baseline cold p95 x COLD_REL
 WARM_ABS_MS, WARM_REL = 5.0, 0.10
 
 WORKER = r'''
@@ -100,7 +101,7 @@ def main():
     os.makedirs(out, exist_ok=True)
     scratch = os.path.realpath(tempfile.mkdtemp(prefix="p22-run-"))
     report = {"platform": platform.platform(), "machine": platform.machine(), "samples": samples,
-              "thresholds": {"cold_p95_ms": COLD_P95_MS, "warm_abs_ms": WARM_ABS_MS, "warm_rel": WARM_REL}, "workloads": {}}
+              "thresholds": {"cold_p95_ms": COLD_P95_MS, "cold_rel": COLD_REL, "warm_abs_ms": WARM_ABS_MS, "warm_rel": WARM_REL}, "workloads": {}}
     failed = []
     for w in workloads:
         rows = {"baseline": [], "candidate": []}
@@ -117,14 +118,18 @@ def main():
                         "rss_mib_p95": pct([x["rss_mib"] for x in r], .95), "adopt_p95": pct([x["adopt"] for x in r], .95)}
         b, c = res["baseline"], res["candidate"]
         res["warm_limit"] = max(b["warm_p50"] + WARM_ABS_MS, b["warm_p50"] * (1 + WARM_REL))
-        res["cold_ok"] = c["cold_p95"] <= COLD_P95_MS
+        res["cold_abs_ok"] = c["cold_p95"] <= COLD_P95_MS
+        res["cold_rel_ok"] = c["cold_p95"] <= b["cold_p95"] * COLD_REL
         res["warm_ok"] = c["warm_p50"] <= res["warm_limit"]
         res["baseline_already_over_cold"] = b["cold_p95"] > COLD_P95_MS
+        # A workload the baseline already misses is gated against the baseline (lead decision, R2-T1-REPORT.md); others keep 80 ms.
+        res["cold_gate"] = "relative" if res["baseline_already_over_cold"] else "absolute"
+        res["cold_ok"] = res["cold_rel_ok"] if res["baseline_already_over_cold"] else res["cold_abs_ok"]
         report["workloads"][w] = res
         if not (res["cold_ok"] and res["warm_ok"]): failed.append(w)
         print("%-18s base cold p50/p95 %.1f/%.1f warm %.2f | cand cold %.1f/%.1f warm %.2f (limit %.2f) rss %.0f MiB  %s" % (
             w, b["cold_p50"], b["cold_p95"], b["warm_p50"], c["cold_p50"], c["cold_p95"], c["warm_p50"], res["warm_limit"], c["rss_mib_p95"],
-            "OK" if w not in failed else "GATE FAILED"), "(adopt p95 %.0f ms)" % c["adopt_p95"])
+            "OK" if w not in failed else "GATE FAILED"), "(adopt p95 %.0f ms; cold gate %s)" % (c["adopt_p95"], res["cold_gate"]))
     report["failed"] = failed
     json.dump(report, open(os.path.join(out, "p22-%s-%s.json" % (platform.system().lower(), platform.machine())), "w"), indent=1, sort_keys=True)
     shutil.rmtree(scratch, ignore_errors=True)

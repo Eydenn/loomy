@@ -11,6 +11,9 @@ Loomy stays at 0.x until the whole thing has been validated in real conditions. 
 
 - Native checkpoints and usage cursors now live in a new private folder, `.loomy/logs/structural-v1/`, and hold identities, cursors and approved local locators only (no task or title text). Older checkpoint files are read once and never rewritten. **Downgrading limit:** an older Loomy never reads that folder. After a downgrade it re-reads the cost cursors it knows (`.loomy/logs/usage.idx`, which this build no longer advances), so Claude Code transcripts already counted by this build are counted a second time in `loomy stats` and `loomy report`; upgrading again does not count anything twice. Native session cursors survive a downgrade and the next upgrade without duplicate events. Delete nothing: the old files stay valid for the older version.
 
+- Every provider launch (lead start, Claude/Codex bridges, the local writer, detached spawns) now checks content admission before any provider side effect, label, receipt or scratch file. It only matters when you restrict task text (`LOOMY_JOURNAL_TASKS=0`): with no collector running, or a collector that is at least as restrictive, nothing changes. If a running `loomy watch` records task text without that restriction, or an older watch cannot confirm its setting, the launch stops with exit 76 and one clear line (`Launch refused` / `Launch held`): close the watch, then retry. A watch's recorded restriction is dropped the moment it releases or drains. Launches that restrict nothing are never held.
+- Privacy exclusions now cover the structural checkpoint folder (`structural-v1`) and the collector claim file at any depth under `.loomy`, in the project index, the private-history companion and the restore filter. Existing files, history and permissions are left exactly as they are; `loomy doctor` and `loomy privacy inventory` stay read-only.
+
 ## 0.17.10 — 2026-11-20
 
 ### One live collector per project

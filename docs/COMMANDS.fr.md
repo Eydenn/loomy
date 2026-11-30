@@ -328,6 +328,8 @@ Disponibilité des fournisseurs : le code 75 signifie en pause. L'événement fi
 
 Plus de crédits : le code 69 signifie que le fournisseur n'a plus de crédits (« out of credits », « insufficient credits », « credit balance is too low », facturation ou HTTP 402). Ce n'est pas une réinitialisation datée : l'événement final enregistre `status: "error"`, `outcome: "credits"` et aucun `resume_at`. Le rôle est d'abord confié une fois à l'autre fournisseur s'il peut répondre ; sinon le bridge sort avec 69. N'attends pas et ne relance pas : dis à l'utilisateur d'ajouter des crédits ou de changer de fournisseur/modèle. Un message qui porte une date de réinitialisation reste une limite de débit (code 75).
 
+Admission du contenu : quand le texte des tâches est restreint (`LOOMY_JOURNAL_TASKS=0`), chaque lancement demande d'abord aux preuves du collecteur actif si une `loomy watch` en cours respecte cette restriction, avant tout appel au fournisseur, libellé de tâche, reçu ou fichier temporaire. Aucun collecteur, ou un collecteur au moins aussi restrictif, ne change rien. Une veille qui enregistre encore le texte des tâches, ou une ancienne veille qui ne peut pas confirmer son réglage, arrête le lancement avec le code 76 et une ligne (`Lancement refusé` ou `Lancement suspendu`) : fermez la veille, puis réessayez. Un lancement qui ne restreint rien n'est jamais suspendu. La vérification lit le verrou d'exécution et ne modifie jamais une autorisation, une politique ni une veille en cours.
+
 Les délégations se mettent en pause seulement après un refus réel ou à 100 % / limite atteinte ; le seuil de relais préventif configurable du lead reste distinct.
 
 ### `loomy models`

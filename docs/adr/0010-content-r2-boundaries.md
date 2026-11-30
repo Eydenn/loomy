@@ -385,3 +385,18 @@ Accepted limits, recorded rather than fixed:
   is never persisted or exported.
 - Report and stats keep local, human-readable project names and titles on the terminal; the explicit Markdown
   report carries only project and task IDs and approved figures.
+
+## Integration notes (R2 T6)
+
+- Admission is bound at the one launch point (`loomy_cli_check`, plus an earlier `loomy_cli_admit` in the two bridge
+  scripts). The requester restricts task text (`LOOMY_JOURNAL_TASKS=0`); the launcher takes a transient election to prove
+  a free slot, otherwise it reads the live LOCK record and the owner's claim. Only `admitted` proceeds; a collector that
+  records task text, or that cannot attest (no claim, stale epoch, reused pid, other birth), stops the launch with exit 76.
+  Requests that restrict nothing, projects without an existing identity and a disabled journal need no attestation and are
+  never held: refusing an unrestricted launch because an older watch is open would break everyday use for no privacy gain.
+- Long-lived owners (`loomy watch`) write the claim after winning the election and retire it through the content wrappers at
+  release and drain. One-shot guards (collect once, migration, the reducer command line) never write a claim. Two direct
+  releases remain by design, for guards that never wrote one (`live-state.pl --migrate`, `codex-native.pl` `end_call`).
+- The structural namespace and the claim file are excluded at any depth under `.loomy` from the managed ignore block, the
+  private companion's exclude data and its restore filter. Old objects stay in history; nothing on disk is deleted,
+  chmodded or rewritten, and doctor and inventory remain read-only (asserted by manifests in `tests/content-r2-integration.sh`).

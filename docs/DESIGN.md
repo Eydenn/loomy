@@ -342,6 +342,12 @@ availability, live and watch-exit suites.
   delegation: it keeps its ids for child links but writes no `delegation_start` /
   `delegation` event. `LOOMY_TEST_STUBS` is a colon-separated list of trusted stub
   directories (a test appends its own opener stubs; real binaries stay refused).
+- `loomy_cli_check` also runs the content admission (`loomy_cli_admit`) once the model and availability checks
+  pass: a launch that restricts task text asks `Loomy::CollectorContent` (supported LOCK evidence only) whether a live
+  collector honours it, through a transient election that proves a free slot. A hold or refusal exits 76 before any
+  provider, label, receipt or scratch effect; the Claude and Codex bridges call `loomy_cli_admit` ahead of those
+  effects. Long-lived owners record a claim tied to their LOCK record and retire it through
+  `Loomy::CollectorContent::release` / `begin_drain`.
 - Bridges use the central lifecycle writers, retaining their usage, outcome,
   permissions and resumption data. A bridge worker keeps a process group for signal
   cleanup. Detached runners own their end event, after the provider returns.

@@ -297,6 +297,10 @@ sed -i.bak 's/^journal_content=.*/journal_content=legacy-excerpts/' "$proj/.loom
 perl "$REPO/scripts/lib/policy-record.pl" record "$proj" >/dev/null 2>&1 || true
 rc=0; out="$(LOOMY_JOURNAL_TASKS=0 start_lib 'loomy_cli_check() { return 0; }; open_in_app' 2>&1)" || rc=$?
 { [[ "$rc" == 1 ]] && [[ "$out" == *"cannot inherit LOOMY_JOURNAL_TASKS=0"* ]]; } && ok "F1 app mode refuses a restriction it cannot pass (clear message, terminal fallback)" || ko "F1 app mode (rc=$rc): $out"
+rc=0; out="$(LOOMY_JOURNAL_TASKS=0 LOOMY_JOURNAL_CONTENT=structural start_lib 'loomy_cli_check() { return 0; }; open_in_app' 2>&1)" || rc=$?
+{ [[ "$rc" == 1 ]] && [[ "$out" == *"cannot inherit LOOMY_JOURNAL_TASKS=0"* ]]; } && ok "G3 LOOMY_JOURNAL_CONTENT=structural in the environment does not satisfy the app check (stored policy decides)" || ko "G3 app mode with LOOMY_JOURNAL_CONTENT (rc=$rc): $out"
+rc=0; out="$(LOOMY_JOURNAL_TASKS=0 LOOMY_JOURNAL=0 LOOMY_CONTENT_PROJECT=x start_lib 'loomy_cli_check() { return 0; }; open_in_app' 2>&1)" || rc=$?
+{ [[ "$rc" == 1 ]] && [[ "$out" == *"cannot inherit"* ]]; } && ok "G3 neither LOOMY_JOURNAL=0 nor LOOMY_CONTENT_PROJECT turn the app check off" || ko "G3 app mode with LOOMY_JOURNAL / LOOMY_CONTENT_PROJECT (rc=$rc)"
 cp "$WORK/policy.keep" "$proj/.loomy/logs/content-policy.conf"; perl "$REPO/scripts/lib/policy-record.pl" record "$proj" >/dev/null 2>&1 || true
 
 # ------------------------------------------------------------------ historical fixtures: zero mutation through doctor and inventory

@@ -40,8 +40,8 @@ watch_script() {
 
 # loomy_policy_structural <root>: true when the project's own policy already journals structure only.
 loomy_policy_structural() {
-  # The variable itself forces the structural view: ask the stored policy without it.
-  env -u LOOMY_JOURNAL_TASKS perl -e '
+  # These variables force the structural view (and the app cannot inherit any of them): only the stored policy decides.
+  env -u LOOMY_JOURNAL_TASKS -u LOOMY_JOURNAL_CONTENT -u LOOMY_CONTENT_PROJECT -u LOOMY_JOURNAL perl -e '
     use Cwd (); my ($lib,$root)=@ARGV; $root=Cwd::abs_path($root) // $root;
     require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl";
     my $p=eval {Loomy::ContentPolicy::effective_policy($root)}; exit 1 unless ref($p) eq "HASH";

@@ -63,6 +63,7 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
             push @out,[$mode,$json->encode($proj)];
         }
         is($out[0][1],$out[1][1],"P22 $label projection output is identical for numbers and numeric strings");
+        like(JSON::PP->new->canonical->encode($out[0][1] ? Loomy::ContentCheckpoint::_project($retype->($base,'str'),$c) : {}),qr/"metadata_protocol":2[,}]/,"P22 $label a version number that went through string context stays a number");
         # stored bytes: a first save with one typing, then a save with the other (the memo may conflate them) must write the same file
         for my $mode (qw(num str)) {
             my $rr=fresh(); my $cc=ctx($rr); my %f2; for my $k (keys %files) {(my $k2=$k)=~s/\Q$r\E/$rr/; my $f=$retype->($files{$k},$mode); $f->{meta}{cwd}="$rr/proj"; $f2{$k2}=$f}

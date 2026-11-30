@@ -1215,7 +1215,9 @@ sub _checkpoint_context {
 # the projected output, the stored bytes or the in-process entry fingerprint (which may conflate 5 and "5").
 sub _checkpoint_primitive {
     my $r=_checkpoint_primitive_raw(@_); my $t=$_[0];
-    return $r if !defined($r) || ref($r) || $t =~ /\A(?:uint|epoch|flag|container_version|protocol_two|reference_version)\z/;
+    return $r if !defined($r) || ref($r);
+    # A fresh scalar: a number that was ever interpolated into a string would otherwise be encoded as a string by JSON::XS.
+    return 0+$r if $t =~ /\A(?:uint|epoch|flag|container_version|protocol_two|reference_version)\z/;
     return "$r";
 }
 sub _checkpoint_primitive_raw {

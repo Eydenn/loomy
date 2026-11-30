@@ -84,7 +84,8 @@ loomy_cli_check_message() {
 # Content admission (CONTENT release 2): before any provider side effect, a launch that restricts task text
 # (LOOMY_JOURNAL_TASKS=0) asks the supported collector evidence whether a live collector honours that restriction.
 # A launch that does not restrict task text needs no attestation and never spawns the helper. A decision of
-# "admitted" is remembered for this process only (plain, never exported or inherited variable).
+# "admitted" is remembered for one launch only (plain, never exported or inherited variable): loomy_cli_run starts every
+# launch with a clean slate, so a chained session is attested again.
 unset _LOOMY_CLI_ADMITTED _loomy_cli_probing
 # Prints one explicit "<token> <reason>" line for every outcome (admitted, skip, hold, refused). A missing line, an
 # unknown token, a crashed helper or an unreachable library folder is a hold: a restricted launch never fails open.
@@ -252,6 +253,9 @@ loomy_cli_run() (
   local tool="$1" role="$2" model="$3" rc=0 root id body started child="" stream_file=""
   shift 3; [[ "${1:-}" == -- ]] || return 2; shift
   local _loomy_cli_probing=0; [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]] || _loomy_cli_probing=1
+  # An admission holds for one launch: a chained session (relay, handover) or a later launch from the same shell is attested
+  # again, because a watch may have been opened in between.
+  _LOOMY_CLI_ADMITTED=""
   loomy_cli_check "$tool" "$role" "$model" || return $?
   if [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]]; then
     local arg pending=0 found=0 desktop=0

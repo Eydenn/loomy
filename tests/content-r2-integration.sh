@@ -259,6 +259,20 @@ if [[ -L "$awt/.loomy" ]]; then
   stop_collector; unset CROOT
 else ko "G1 alias fixture could not be built"; fi
 
+# G2: an admission is valid for one launch; a watch opened between two chained launches is seen by the second
+rm -f "$WORK/g2.ready" "$WORK/g2.go"
+( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 STUB_START_FILE="$STARTS" bash -c '
+    source "$1/scripts/lib/launch.sh"
+    loomy_cli_check local documenter user/local-model || exit 90                 # first launch admitted (cached for it)
+    loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null || exit 91
+    : >"$2"; i=0; while [[ ! -e "$3" ]] && (( i < 300 )); do sleep 0.1; i=$((i+1)); done
+    loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" "$WORK/g2.ready" "$WORK/g2.go" ) >/dev/null 2>"$WORK/g2.err" & G2=$!
+i=0; while [[ ! -e "$WORK/g2.ready" ]] && (( i < 100 )); do sleep 0.1; i=$((i+1)); done
+before="$(starts)"; collector unrestricted || ko "G2 late collector did not start"; : >"$WORK/g2.go"
+rc=0; wait "$G2" || rc=$?
+[[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "G2 the second chained launch is refused once a TASKS=1 watch opened after the first admission" || ko "G2 chained launch (rc=$rc starts+=$(( $(starts) - before )))"
+stop_collector
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

@@ -77,7 +77,8 @@ _cv_prep() {
   # Slot from the key length and three sampled characters: O(1) lookup, a collision only costs one more measurement.
   local n=${#k} a b c
   printf -v a %d "'${k:$(( n / 3 )):1}"; printf -v b %d "'${k:$(( n / 2 )):1}"; printf -v c %d "'${k:$(( n * 2 / 3 )):1}"
-  slot=$(( (n * 7 + a + b * 3 + c * 5) % 256 ))
+  # printf %d of a high byte is negative on bash 3.2: mask to 0-255 (a negative modulo is a bad array subscript).
+  slot=$(( (n * 7 + a + b * 3 + c * 5) & 255 ))
   [[ "${_CV_PK[slot]:-}" != "$k" ]] || rec="${_CV_PV[slot]}"
   if [[ -z "$rec" ]]; then
     rec="$(printf '%s' "$t" | perl -MEncode=decode,FB_CROAK -e '

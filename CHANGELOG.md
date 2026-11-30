@@ -4,6 +4,7 @@ Loomy stays at 0.x until the whole thing has been validated in real conditions. 
 
 ## Unreleased
 
+- Fixed `loomy watch` exiting mid-frame with `bad array subscript` on macOS `/bin/bash` 3.2 when a title has accents or other non-ASCII text (the canvas measurement cache slot could go negative).
 - Per-user folders (consent, private-history companion, caches, quarantine) are now only used under an absolute `XDG_*_HOME`, else `$HOME/.config`, `.cache` or `.local/state`; with neither, nothing is saved and `loomy doctor` names the variable to set. A relative `XDG_CONFIG_HOME` no longer makes Loomy read `./loomy/config` from a project.
 - A private-history companion recorded under a relative `XDG_CONFIG_HOME` shows `Private history not verified`: run `loomy privacy adopt`.
 - What may now refuse, and the fix: a base folder or `~/.config/loomy` that is not yours or is group or world writable (`chmod 700` it; Loomy tightens its own `loomy` level when it writes); a group-writable base whose group is not your private group named like you (`chmod g-w` it); a records file that is linked, not yours or too large (move it aside, then `loomy privacy adopt`). `~/.config/loomy` may be a link to a private dotfiles folder. `loomy doctor` names the folder.

@@ -62,4 +62,30 @@ perl "$REPO/tests/fixtures/tree-layout.pl" "$ROOT" "$$" codex
 rm "$ROOT/.loomy/logs/events.jsonl"
 LOOMY_TREE=diagram COLUMNS=170 LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" >"$WORK/no-session.ansi" 2>&1
 check 'standalone diagram renders without a session context' grep -q 'no session' "$WORK/no-session.ansi"
+# bash 3.2 (macOS /bin/bash): printf %d of a high byte is negative, which made the _cv_prep cache slot negative ("bad array
+# subscript") on any non-ASCII text. Frames must not abort, and must match bash 4+ when one is installed.
+cat >"$WORK/cv-frame.sh" <<'EOS'
+source "$1"
+cv_init 40 4
+cv_text 0 0 "" "Précis à ça œuvre — très long titre accentué" 20
+cv_text 0 1 "" "日本語のタイトル" 9
+cv_text 0 2 "" "cafe$(printf '\xcc\x81') ok 😀 fin" 30
+cv_text 20 3 "" "Été ASCII only"
+for ((i = 0; i < 4; i++)); do printf '[%s]\n' "${CV_ROW[i]}"; done
+EOS
+cv_frame() { LC_ALL="$1" "$2" "$WORK/cv-frame.sh" "$REPO/scripts/lib/canvas.sh"; }
+cv_bash5=""
+for cand in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+  [[ -x "$cand" ]] && "$cand" -c '(( BASH_VERSINFO[0] >= 4 ))' && { cv_bash5="$cand"; break; }
+done
+if [[ -x /bin/bash ]] && /bin/bash -c '[[ $BASH_VERSION == 3.2* ]]'; then
+  for loc in C en_US.UTF-8 fr_FR.UTF-8; do
+    check "bash 3.2 canvas frame with accents, CJK, combining and emoji does not abort ($loc)" [ -z "$(cv_frame "$loc" /bin/bash 2>&1 >/dev/null)" ]
+  done
+  if [[ -n "$cv_bash5" ]]; then
+    for loc in C en_US.UTF-8 fr_FR.UTF-8; do
+      check "bash 3.2 and bash 5 canvas frames are identical ($loc)" [ "$(cv_frame "$loc" /bin/bash 2>&1)" = "$(cv_frame "$loc" "$cv_bash5" 2>&1)" ]
+    done
+  else printf 'skip bash 3.2 / bash 5 equivalence: no bash 4+ installed\n'; fi
+else printf 'skip bash 3.2 canvas regression: /bin/bash is not 3.2\n'; fi
 printf '%s tree layout checks passed\n' "$PASS"

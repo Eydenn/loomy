@@ -112,6 +112,32 @@ check "F2 the claim is unlinked at release and at drain through the wrappers" pe
     Loomy::CollectorContent::release($a->{guard},$ctx); die "claim survived the release" if -e $p;
   } exit 0' "$REPO/scripts/lib" "$proj"
 
+# ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
+start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
+  ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )
+}
+w="$(LOOMY_JOURNAL_TASKS=0 LOOMY_JOURNAL_CONTENT=structural start_lib 'watch_script 123')"
+{ grep -qx 'export LOOMY_JOURNAL_TASKS=0' "$w" && grep -qx 'export LOOMY_JOURNAL_CONTENT=structural' "$w" && ! grep -q 'LOOMY_JOURNAL=' "$w"; } \
+  && ok "F1 the spawned watch script exports exactly the restrictions that are set (tmux pane, iTerm and Terminal windows included)" || ko "F1 watch script lacks the restriction"
+rm -f "$w"
+w="$(start_lib 'watch_script')"; ! grep -q "LOOMY_JOURNAL" "$w" && ok "F1 nothing is exported when no restriction is set" || ko "F1 stray export"; rm -f "$w"
+w="$(LOOMY_JOURNAL=0 start_lib 'watch_script')"; grep -qx 'export LOOMY_JOURNAL=0' "$w" && ok "F1 LOOMY_JOURNAL=0 is passed too" || ko "F1 LOOMY_JOURNAL not passed"; rm -f "$w"
+mkdir -p "$WORK/fakebin"; cat >"$WORK/fakebin/tmux" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"$TMUX_STUB_LOG"
+STUB
+chmod +x "$WORK/fakebin/tmux"; : >"$WORK/tmux.log"
+LOOMY_JOURNAL_TASKS=0 TMUX=stub TMUX_STUB_LOG="$WORK/tmux.log" PATH="$WORK/fakebin:$PATH" start_lib 'uname() { echo Linux; }; loomy_orchestrator_target() { LOOMY_OPEN_TOOL=claude; LOOMY_OPEN_TARGET=terminal; LOOMY_OPEN_APP=""; }; ai_resolve() { R_MODEL=m; }; loomy_cli_check() { return 0; }; loomy_open_orchestrator "$ROOT"' >/dev/null 2>&1 || true
+grep -q 'new-window.*LOOMY_JOURNAL_TASKS=0.*--resume' "$WORK/tmux.log" && ok "F1 the new lead window is started with the restriction in its own command line" || ko "F1 orchestrator window command: $(cat "$WORK/tmux.log")"
+# desktop app: cannot inherit; refused (terminal fallback) unless the project policy already keeps task text out
+start_lib 'loomy_policy_structural "$ROOT"' && ok "F1 a default (structural) project policy already restricts task text" || ko "F1 structural policy not recognised"
+cp "$proj/.loomy/logs/content-policy.conf" "$WORK/policy.keep"
+sed -i.bak 's/^journal_content=.*/journal_content=legacy-excerpts/' "$proj/.loomy/logs/content-policy.conf"; rm -f "$proj/.loomy/logs/content-policy.conf.bak"
+perl "$REPO/scripts/lib/policy-record.pl" record "$proj" >/dev/null 2>&1 || true
+rc=0; out="$(LOOMY_JOURNAL_TASKS=0 start_lib 'loomy_cli_check() { return 0; }; open_in_app' 2>&1)" || rc=$?
+{ [[ "$rc" == 1 ]] && [[ "$out" == *"cannot inherit LOOMY_JOURNAL_TASKS=0"* ]]; } && ok "F1 app mode refuses a restriction it cannot pass (clear message, terminal fallback)" || ko "F1 app mode (rc=$rc): $out"
+cp "$WORK/policy.keep" "$proj/.loomy/logs/content-policy.conf"; perl "$REPO/scripts/lib/policy-record.pl" record "$proj" >/dev/null 2>&1 || true
+
 # ------------------------------------------------------------------ historical fixtures: zero mutation through doctor and inventory
 hist="$WORK/hist"; new_project "$hist"
 L="$hist/.loomy/logs"

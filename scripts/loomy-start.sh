@@ -18,13 +18,34 @@ source "${BASH_SOURCE[0]%/*}/lib/launch.sh"
 # shellcheck source=lib/diagnostics.sh
 source "${BASH_SOURCE[0]%/*}/lib/diagnostics.sh"
 
+# restriction_env: one NAME=value line per content restriction set in this process. A tmux pane created through an
+# already running server, an iTerm/Terminal window and a script launched by AppleScript do not inherit the caller's
+# environment, so every spawned watch and inner lead receives these explicitly (a restricted lead must never be
+# tracked by an unrestricted watch).
+restriction_env() {
+  local n
+  for n in LOOMY_JOURNAL_TASKS LOOMY_JOURNAL LOOMY_JOURNAL_CONTENT; do
+    [[ -z "${!n+x}" ]] || printf '%s=%s\n' "$n" "${!n}"
+  done
+}
 # Private watch launcher; deletes itself when started.
 watch_script() {
-  local f until=""
+  local f until="" kv exports=""
   f="$(mktemp "${TMPDIR:-/tmp}/loomy-watch-XXXXXXXX")" || return 1
   [[ -n "${1:-}" ]] && until=" --until-exit $1"
-  printf '#!/bin/bash\nrm -f -- "$0"\nunset LOOMY_SCREEN_OWNER LOOMY_PAGE_OUT\nexec bash %q --root %q --watch --compact --pane%s\n' "$SCRIPT_DIR/loomy-status.sh" "$ROOT" "$until" >"$f"
+  while IFS= read -r kv; do [[ -z "$kv" ]] || printf -v exports '%sexport %q\n' "$exports" "$kv"; done < <(restriction_env)
+  printf '#!/bin/bash\nrm -f -- "$0"\nunset LOOMY_SCREEN_OWNER LOOMY_PAGE_OUT\n%sexec bash %q --root %q --watch --compact --pane%s\n' "$exports" "$SCRIPT_DIR/loomy-status.sh" "$ROOT" "$until" >"$f"
   chmod u+x "$f"; echo "$f"
+}
+
+# loomy_policy_structural <root>: true when the project's own policy already journals structure only.
+loomy_policy_structural() {
+  # The variable itself forces the structural view: ask the stored policy without it.
+  env -u LOOMY_JOURNAL_TASKS perl -e '
+    use Cwd (); my ($lib,$root)=@ARGV; $root=Cwd::abs_path($root) // $root;
+    require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl";
+    my $p=eval {Loomy::ContentPolicy::effective_policy($root)}; exit 1 unless ref($p) eq "HASH";
+    exit(($p->{journal_content}//"") eq "structural" ? 0 : 1)' "$SCRIPT_DIR/lib" "$1" 2>/dev/null
 }
 
 # url_encode: stdin bytes, percent-encoded for a URL query.
@@ -37,6 +58,11 @@ url_encode() {
 open_in_app() {
   local url w session="" resume_rc=0 version started desktop_rc error
   loomy_cli_check "$TOOL" lead "$MODEL" || return $?
+  # The desktop app is started by the system, not by this process: it cannot inherit a task-text restriction. A project
+  # policy that already keeps task text out of the journal makes the variable redundant.
+  if [[ "${LOOMY_JOURNAL_TASKS:-1}" == 0 ]] && ! loomy_policy_structural "$ROOT"; then
+    ui_warn "$(t "The app cannot inherit LOOMY_JOURNAL_TASKS=0")" "$(t "opening in the terminal")"; return 1
+  fi
   if [[ "$(uname -s)" != Darwin ]]; then ui_warn "$(t "Desktop apps: macOS only")" "$(t "opening in the terminal")"; return 1; fi
   if [[ "$TOOL" == codex && "${CODEX_THREAD_RESOLVED:-0}" == 1 ]]; then session="$CODEX_THREAD"
   else session="$(perl "$SCRIPT_DIR/lib/resume.pl" "$TOOL" "$ROOT" "$HOME")" || resume_rc=$?; fi
@@ -113,7 +139,9 @@ loomy_open_orchestrator() {
     (( rc != 3 )) || return 3
     (( rc != 0 )) || return 0
   fi
-  printf -v command '%q ' env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL LOOMY_START_IN=terminal bash "$SCRIPT_DIR/loomy-start.sh" --root "$root" --resume --watch
+  local renv=() kv
+  while IFS= read -r kv; do [[ -z "$kv" ]] || renv+=("$kv"); done < <(restriction_env)
+  printf -v command '%q ' env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL ${renv[@]+"${renv[@]}"} LOOMY_START_IN=terminal bash "$SCRIPT_DIR/loomy-start.sh" --root "$root" --resume --watch
   if [[ -n "${TMUX:-}" ]] && command -v tmux >/dev/null 2>&1; then
     tmux new-window -c "$root" "$command"
   elif [[ "$(uname -s)" == Darwin ]] && command -v osascript >/dev/null 2>&1; then
@@ -359,7 +387,9 @@ start_with_watch() {
     fi
     # The dedicated session runs the whole chain (relay included): this script again, without tracking of its own.
     lead_args=(); [[ -z "$LEAD" ]] || lead_args=(--lead "$LEAD"); (( ! ONLY )) || lead_args+=(--only)
-    agent="$(printf '%q ' env LOOMY_START_INNER=1 bash "$SCRIPT_DIR/loomy-start.sh" --root "$ROOT" "--$MODE" --no-watch ${lead_args[@]+"${lead_args[@]}"})"
+    local renv=() kv
+    while IFS= read -r kv; do [[ -z "$kv" ]] || renv+=("$kv"); done < <(restriction_env)
+    agent="$(printf '%q ' env ${renv[@]+"${renv[@]}"} LOOMY_START_INNER=1 bash "$SCRIPT_DIR/loomy-start.sh" --root "$ROOT" "--$MODE" --no-watch ${lead_args[@]+"${lead_args[@]}"})"
     # tmux that can't start (container, no terminal): the session opens alone rather than failing.
     if ! env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT tmux new-session -d -s "$name" -c "$ROOT" -x "$UI_COLS" -y "$UI_ROWS" "cd $(printf '%q' "$ROOT") && $agent; tmux kill-session -t $name" 2>/dev/null \
        || ! tmux has-session -t "=$name" 2>/dev/null; then

@@ -320,6 +320,13 @@ STUB
 chmod +x "$WORK/fakebin/tmux"; : >"$WORK/tmux.log"
 LOOMY_JOURNAL_TASKS=0 TMUX=stub TMUX_STUB_LOG="$WORK/tmux.log" PATH="$WORK/fakebin:$PATH" start_lib 'uname() { echo Linux; }; loomy_orchestrator_target() { LOOMY_OPEN_TOOL=claude; LOOMY_OPEN_TARGET=terminal; LOOMY_OPEN_APP=""; }; ai_resolve() { R_MODEL=m; }; loomy_cli_check() { return 0; }; loomy_open_orchestrator "$ROOT"' >/dev/null 2>&1 || true
 grep -q 'new-window.*LOOMY_JOURNAL_TASKS=0.*--resume' "$WORK/tmux.log" && ok "F1 the new lead window is started with the restriction in its own command line" || ko "F1 orchestrator window command: $(cat "$WORK/tmux.log")"
+# the generated orchestrator command still clears the route and the watch-only selector and sets the terminal target, restriction or not
+for rv in "" 0; do
+  : >"$WORK/tmux.log"
+  LOOMY_JOURNAL_TASKS="$rv" TMUX=stub TMUX_STUB_LOG="$WORK/tmux.log" PATH="$WORK/fakebin:$PATH" start_lib 'if [[ -z "$LOOMY_JOURNAL_TASKS" ]]; then unset LOOMY_JOURNAL_TASKS; fi; uname() { echo Linux; }; loomy_orchestrator_target() { LOOMY_OPEN_TOOL=claude; LOOMY_OPEN_TARGET=terminal; LOOMY_OPEN_APP=""; }; ai_resolve() { R_MODEL=m; }; loomy_cli_check() { return 0; }; loomy_open_orchestrator "$ROOT"' >/dev/null 2>&1 || true
+  grep -Eq 'new-window.*env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL( LOOMY_JOURNAL_TASKS=0)? LOOMY_START_IN=terminal bash .*loomy-start\.sh .*--resume --watch' "$WORK/tmux.log" \
+    && ok "F1 the executed orchestrator command clears AI_ROUTE_ENV and LOOMY_WATCH_TOOL and targets the terminal (restriction '${rv:-none}')" || ko "F1 orchestrator command (restriction '${rv:-none}'): $(cat "$WORK/tmux.log")"
+done
 # desktop app: cannot inherit; refused (terminal fallback) unless the project policy already keeps task text out
 start_lib 'loomy_policy_structural "$ROOT"' && ok "F1 a default (structural) project policy already restricts task text" || ko "F1 structural policy not recognised"
 cp "$proj/.loomy/logs/content-policy.conf" "$WORK/policy.keep"

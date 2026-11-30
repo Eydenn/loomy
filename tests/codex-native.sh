@@ -101,7 +101,7 @@ check 'unset watch filter shows both tool groups despite stale AI_ROUTE_ENV' per
 env -u AI_ROUTE_ENV AI_LEAD=codex LOOMY_WATCH_TOOL=invalid COLUMNS=170 LINES=65 bash "$REPO/scripts/loomy-tree.sh" --root "$ROOT" --once >"$WORK/compact-tree-invalid" 2>&1
 check 'invalid watch filter shows all tool groups' perl -0777 -e 'my $s=<>; die unless $s=~/3 running/;' "$WORK/compact-tree-invalid"
 check 'app orchestrator fallback clears route and watch-only selector' grep -qF 'env -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL bash' "$REPO/scripts/loomy-start.sh"
-check 'terminal orchestrator fallback clears route and watch-only selector' grep -qF 'env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL LOOMY_START_IN=terminal bash' "$REPO/scripts/loomy-start.sh"
+check 'terminal orchestrator fallback clears route and watch-only selector' grep -qE 'env -u LOOMY_SCREEN_OWNER -u LOOMY_PAGE_OUT -u AI_ROUTE_ENV -u LOOMY_WATCH_TOOL ([$][{]renv\[@\][+]"[$][{]renv\[@\]\}"[}] )?LOOMY_START_IN=terminal bash' "$REPO/scripts/loomy-start.sh"
 
 # Journal generations carry only live turn snapshots; history remains deduplicated.
 ROOT="$WORK/rotation"; J="$ROOT/.loomy/logs/events.jsonl"; export CODEX_HOME="$WORK/rotation-codex"

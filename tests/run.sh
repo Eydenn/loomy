@@ -4385,7 +4385,7 @@ run "HANDOFF reader: French De/Vers keys render in full status" qenv env LOOMY_L
 has "HANDOFF reader: French Claude → Codex" 'Claude → Codex'
 
 file_has "start: dedicated tmux agent command sets LOOMY_START_INNER=1" "$REPO/scripts/loomy-start.sh" \
-  'agent=.*env LOOMY_START_INNER=1 bash.*loomy-start\.sh'
+  'agent=.*env ([$][{]renv\[@\][+]"[$][{]renv\[@\]\}"[}] )?LOOMY_START_INNER=1 bash.*loomy-start\.sh'
 file_has "start: dedicated tmux session runs the inner agent command" "$REPO/scripts/loomy-start.sh" \
   'tmux new-session.*[$]agent; tmux kill-session'
 run "start: inner print suppresses banner logo" qenv env LOOMY_START_INNER=1 COLUMNS=80 LINES=24 \

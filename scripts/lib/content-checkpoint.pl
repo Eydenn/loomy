@@ -337,6 +337,8 @@ sub _read_raw {
 # Bytes this process just wrote: path => [raw, summary of their decode]. Only what the save logic reads back (version and shard
 # names) is kept, so the next save does not decode the primary and backup again.
 my %WROTE;
+# Bounded like KIND_MEMO: a long-lived process saving many roots keeps at most 16 paths of raw bytes.
+sub _wrote { my ($path,$raw,$sum)=@_; %WROTE=() if !exists $WROTE{$path} && keys(%WROTE) >= 16; $WROTE{$path}=[$raw,$sum] }
 sub _summary {my ($d)=@_; return {version=>$d->{version},(ref($d->{source_shards}) eq 'ARRAY' ? (source_shards=>[@{$d->{source_shards}}]) : ())}}
 # Save only after the matching journal batch is durable (the flush list syncs it first); any failure
 # dies before the caller acknowledges a cursor and the caller drops its warm cache.
@@ -384,10 +386,10 @@ sub save {
         my $d=$dec{$p}; my $good=ref($d) eq 'HASH' && !defined(Loomy::LiveState::_checkpoint_kind($d));
         if ($good && ref($d->{source_shards}) eq 'ARRAY') {$good=0 if grep {!(-f "$p.$_" && _private_ok("$p.$_"))} @{$d->{source_shards}}}
         $unchanged=$good && $prior eq $raw;
-        if ($good && !$unchanged) {_atomic("$p.bak",$prior); $WROTE{"$p.bak"}=[$prior,_summary($d)]}
+        if ($good && !$unchanged) {_atomic("$p.bak",$prior); _wrote("$p.bak",$prior,_summary($d))}
         $bak=$prior if $good && !$unchanged; $dec{"$p.bak"}=$d if $good && !$unchanged;
     }
-    unless ($unchanged) {_atomic($p,$raw); $WROTE{$p}=[$raw,_summary({version=>2,(@shards ? (source_shards=>[@shards]) : ())})]}
+    unless ($unchanged) {_atomic($p,$raw); _wrote($p,$raw,_summary({version=>2,(@shards ? (source_shards=>[@shards]) : ())}))}
     # Keep only shards referenced by the primary or its backup, after both are durable.
     my %keep=map {$_=>1} @shards;
     if (defined $bak) {

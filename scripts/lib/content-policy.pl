@@ -1217,6 +1217,8 @@ sub _checkpoint_primitive {
     my $r=_checkpoint_primitive_raw(@_); my $t=$_[0];
     return $r if !defined($r) || ref($r);
     # A fresh scalar: a number that was ever interpolated into a string would otherwise be encoded as a string by JSON::XS.
+    # '' is the raw primitive's 'unknown' for epoch: keep it, never turn it into 0.
+    return $r if $r eq '';
     return 0+$r if $t =~ /\A(?:uint|epoch|flag|container_version|protocol_two|reference_version)\z/;
     return "$r";
 }

@@ -81,10 +81,50 @@ loomy_cli_check_message() {
   esac
   return 0
 }
+# Content admission (CONTENT release 2): before any provider side effect, a launch that restricts task text asks the
+# supported collector evidence whether a live collector honours that restriction. Prints "<decision> <reason>" and
+# nothing else (identities and paths never leave the helper). A launch without a granted identity, with a disabled
+# journal, or that does not restrict task text needs no attestation; it prints nothing.
+_loomy_cli_admission() {
+  local lib root="${ROOT:-}"
+  lib="$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)" || return 0
+  [[ -n "$root" ]] || root="$(ai_project_root 2>/dev/null || true)"
+  [[ -n "$root" && -d "$root/.loomy" ]] || return 0
+  perl -e '
+    use Cwd ();
+    my ($lib,$root)=@ARGV; $root=Cwd::abs_path($root) // $root;
+    require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
+    my $request=Loomy::CollectorContent::request_for($root) or exit 0;
+    exit 0 unless $request->{journal_enabled} && $request->{tasks_restricted};
+    my $context=eval {Loomy::RuntimePaths::resolve($root)};
+    my ($attestation,$guard);
+    if (ref($context) eq "HASH") {
+      # A transient election proves nobody else collects (verified free slot); a lost one is judged from the live record.
+      my $won=eval {Loomy::CollectorOwner::try_acquire($context,"launch-admission")};
+      $guard=$won->{guard} if ref($won) eq "HASH" && ($won->{status}//"") eq "owned";
+      $attestation=eval {Loomy::CollectorContent::attest($request,$context,$guard)};
+    }
+    my $d=Loomy::CollectorContent::admit($request,$attestation);
+    eval {Loomy::CollectorContent::release($guard,$context)} if $guard;
+    print "$d->{decision} $d->{reason}\n";
+  ' "$lib" "$root" 2>/dev/null || true
+}
+loomy_cli_admit() {
+  local answer decision
+  [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]] || return 0
+  answer="$(_loomy_cli_admission)"
+  decision="${answer%% *}"
+  case "$decision" in
+    ""|admitted) return 0 ;;
+    refused) t "Launch refused: a running watch still records task text. Close it, then retry." >&2; echo >&2; return 76 ;;
+    *) t "Launch held: a running watch cannot confirm the task-text setting. Close it, then retry." >&2; echo >&2; return 76 ;;
+  esac
+}
 loomy_cli_check() {
   local rc=0
   _loomy_cli_check "$@" || rc=$?
   (( rc == 0 )) || loomy_cli_check_message "$rc" "$1" "$3"
+  (( rc != 0 )) || loomy_cli_admit || rc=$?
   return "$rc"
 }
 

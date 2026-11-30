@@ -2700,5 +2700,7 @@ _t_fr() {
     'Feedback refused: the text could not be escaped safely (over 1 MiB).') _T='Retour refusé : le texte n’a pas pu être échappé de façon sûre (plus de 1 Mio).' ;;
     'Markdown report refused: existing report has unsafe permissions; fix: chmod g-w,o-w %s') _T='Rapport Markdown refusé : le rapport existant a des permissions non sûres ; correction : chmod g-w,o-w %s' ;;
     'Existing report permissions tightened to 0600.') _T='Permissions du rapport existant restreintes à 0600.' ;;
+    'Launch refused: a running watch still records task text. Close it, then retry.') _T='Lancement refusé : une veille en cours enregistre encore le texte des tâches. Fermez-la, puis réessayez.' ;;
+    'Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.') _T='Lancement suspendu : une veille en cours ne peut pas confirmer le réglage du texte des tâches. Fermez-la, puis réessayez.' ;;
   esac
 }

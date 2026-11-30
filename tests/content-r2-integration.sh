@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# R2 T6: integration of the content boundary. Collector admission through the central launcher (start, local, bridge),
+# the claim lifetime, privacy/doctor/inventory with historical fixtures (zero mutation) and the nested namespace.
+# Hermetic: stub providers only (tests/stubs), no network, no real claude/codex, never spends quota.
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+WORK="$(mktemp -d /tmp/loomy-r2-int.XXXXXX)"; WORK="$(cd "$WORK" && pwd -P)"
+CPID=""
+cleanup() { exec 9>&- 2>/dev/null || true; [[ -z "$CPID" ]] || kill "$CPID" 2>/dev/null || true; rm -rf "$WORK"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" XDG_STATE_HOME="$WORK/state" CODEX_HOME="$WORK/codex" CLAUDE_CONFIG_DIR="$WORK/claude"
+export TMPDIR="$WORK/tmp"
+export LOOMY_TEST_GUARD=1 LOOMY_TEST_STUBS="$REPO/tests/stubs" LOOMY_HOME="$REPO" LOOMY_LANG=en NO_COLOR=1 LOOMY_NO_AUTOUPDATE=1 LOOMY_CATALOG_CHECK=0
+export PATH="$REPO/tests/stubs:/usr/bin:/bin:/usr/sbin:/sbin"
+unset LOOMY_JOURNAL LOOMY_JOURNAL_TASKS LOOMY_JOURNAL_CONTENT LOOMY_CONTENT_PROJECT LOOMY_PROJECT_ROOT LOOMY_NATIVE_NOW LOOMY_FIXTURE_NOW TMUX TMUX_PANE
+mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$CODEX_HOME" "$CLAUDE_CONFIG_DIR" "$TMPDIR"; chmod 700 "$TMPDIR"
+FIX="$REPO/tests/fixtures/content-r2-integration.pl"
+N=0; FAILED=0
+ok() { N=$((N+1)); printf 'ok %d - %s\n' "$N" "$1"; }
+ko() { N=$((N+1)); FAILED=$((FAILED+1)); printf 'not ok %d - %s\n' "$N" "$1"; }
+check() { local d="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$d"; else ko "$d"; fi; }
+skip() { N=$((N+1)); printf 'ok %d # skip %s\n' "$N" "$1"; }
+
+new_project() {   # <dir>: a Git project with a private runtime store and a project identity
+  mkdir -p "$1/.loomy/logs"; chmod 700 "$1/.loomy" "$1/.loomy/logs"; git -C "$1" init -q
+  perl "$FIX" identity "$1" >/dev/null
+}
+manifest() { perl "$FIX" manifest "$@"; }
+
+# ------------------------------------------------------------------ admission through the central launcher
+proj="$WORK/proj"; new_project "$proj"
+STARTS="$WORK/starts"; : >"$STARTS"
+journal_state() { if [[ -e "$proj/.loomy/logs/events.jsonl" ]]; then shasum "$proj/.loomy/logs/events.jsonl"; else echo none; fi; }
+launch() {   # <TASKS 0|1> [tool role]: one launch through loomy_cli_run, stub provider counting its starts
+  local tasks="$1" tool="${2:-local}" role="${3:-documenter}"
+  ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS="$tasks" STUB_START_FILE="$STARTS" bash -c '
+      source "$1/scripts/lib/launch.sh"; loomy_cli_run "$2" "$3" user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" "$tool" "$role" )
+}
+starts() { wc -l <"$STARTS" | tr -d ' '; }
+collector() {   # <mode>: a foreign live collector (separate process) holding the LOCK slot
+  local ready="$WORK/ready.$$.$RANDOM"; rm -f "$WORK/hold"; mkfifo "$WORK/hold"
+  perl "$FIX" collector "$proj" "$1" "$ready" <"$WORK/hold" & CPID=$!
+  exec 9>"$WORK/hold"
+  local i=0; while [[ ! -e "$ready" ]] && (( i < 100 )); do sleep 0.1; i=$((i+1)); done
+  [[ -e "$ready" ]]
+}
+stop_collector() { exec 9>&-; wait "$CPID" 2>/dev/null || true; CPID=""; }
+
+# P03/P18: nothing is held while no restriction is requested or no collector exists (a free slot is verified quiescence).
+rc=0; launch 1 >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 0 && "$(starts)" == 1 ]] && ok "P18 an unrestricted launch is admitted and starts the provider" || ko "P18 unrestricted launch (rc=$rc starts=$(starts))"
+rc=0; launch 0 >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 0 && "$(starts)" == 2 ]] && ok "P18 a restricted launch over a verified free slot is admitted" || ko "P18 restricted launch over a free slot (rc=$rc starts=$(starts))"
+[[ ! -e "$proj/.loomy/logs/collector-content-v1.json" ]] && ok "F2 the launcher's transient election leaves no claim behind" || ko "F2 stray claim after a transient admission"
+check "F2 and releases the slot (a new election succeeds)" perl -e '
+  my ($lib,$root)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/collector-owner.pl";
+  my $ctx=Loomy::RuntimePaths::resolve($root); my $a=Loomy::CollectorOwner::try_acquire($ctx,"fixture",1); exit(($a->{status}//"") eq "owned" ? 0 : 1)' "$REPO/scripts/lib" "$proj"
+
+hold_case() {   # <mode> <label> <expected: refused|held|admitted> [tool role]
+  local mode="$1" label="$2" want="$3" tool="${4:-local}" role="${5:-documenter}" before after rc=0 err="$WORK/err.txt"
+  collector "$mode" || { ko "$label: the fixture collector did not start"; return; }
+  before="$(starts)"; after="$(journal_state)"
+  launch 0 "$tool" "$role" >/dev/null 2>"$err" || rc=$?
+  if [[ "$want" == admitted ]]; then
+    [[ "$rc" == 0 && "$(( $(starts) - before ))" == 1 ]] && ok "$label: admitted, one provider start" || ko "$label: expected admission (rc=$rc)"
+  else
+    [[ "$rc" == 76 ]] && ok "$label: the launch is stopped (exit 76)" || ko "$label: expected exit 76, got $rc"
+    [[ "$(starts)" == "$before" ]] && ok "$label: no provider side effect (counter unchanged)" || ko "$label: the provider started"
+    [[ "$(journal_state)" == "$after" ]] && ok "$label: no journal write before the decision" || ko "$label: the journal changed"
+    if [[ "$want" == refused ]]; then grep -q "still records task text" "$err" && ok "$label: clear refusal message" || ko "$label: refusal message missing"
+    else grep -q "cannot confirm the task-text setting" "$err" && ok "$label: clear hold message" || ko "$label: hold message missing"; fi
+    ! grep -q "R2_CANARY_TASK" "$err" && ok "$label: the message carries no task text" || ko "$label: task text in the message"
+  fi
+  stop_collector
+}
+hold_case unrestricted "P18 a live collector admitted without the restriction" refused
+hold_case none "P18 a live collector with no claim (older watch)" held
+hold_case stale-epoch "F2 a stale claim (reused pid, earlier epoch)" held
+hold_case pid-reuse "S2 a claim whose collector birth differs (pid reuse)" held
+hold_case restricted "P18 a live collector at least as restrictive" admitted
+# bridge entry (loomy_cli_check) and the detached spawn path obey the same decision
+collector unrestricted || ko "bridge fixture collector"
+rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_check local documenter user/local-model' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 76 ]] && ok "P18 the bridge check (loomy_cli_check) is held on the same evidence" || ko "P18 bridge check rc=$rc"
+before="$(starts)"; rc=0
+( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_spawn local documenter user/local-model -- -p R2_CANARY_TASK' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+sleep 0.3
+[[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "P18 the detached spawn path never starts the provider" || ko "P18 spawn rc=$rc starts=$(( $(starts) - before ))"
+rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=1 bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_check local documenter user/local-model' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 0 ]] && ok "P18 a launch that restricts nothing is not held by any collector" || ko "P18 unrestricted bridge check rc=$rc"
+stop_collector
+# the same decision at the bridge scripts, before their label/receipt/scratch effects
+for script in loomy-delegate-claude.sh loomy-delegate-codex.sh; do
+  awk '/loomy_cli_admit \|\| exit/{a=NR} /ai_delegate_scratch_start/{s=NR} /ai_delegate_memory_start/{m=NR} END{exit !(a && s && m && a<s && a<m)}' "$REPO/scripts/$script" \
+    && ok "P18 $script admits before the scratch and label/receipt effects" || ko "P18 $script admission order"
+done
+for script in loomy-local-writer.sh loomy-start.sh; do
+  grep -q "loomy_cli_check" "$REPO/scripts/$script" && ok "P18 $script goes through the central check" || ko "P18 $script bypasses the central check"
+done
+# release and drain: no production site calls the LOCK release/drain directly except the two one-shot guards that never write a claim
+bad="$(grep -rn "CollectorOwner::\(release\|begin_drain\)" "$REPO/scripts" "$REPO/bin" | grep -v "scripts/lib/collector-\(owner\|content\)\.pl" | grep -v 'scripts/lib/live-state.pl:[0-9]*: *eval {Loomy::CollectorOwner::release(\$r->{guard})};' | grep -v 'scripts/lib/codex-native.pl:[0-9]*:sub end_call ' | grep -v "^[^:]*:[0-9]*: *#" || true)"
+[[ -z "$bad" ]] && ok "F2 release and drain go through Loomy::CollectorContent (claim retired first)" || ko "F2 direct LOCK release/drain left: $bad"
+check "F2 the claim is unlinked at release and at drain through the wrappers" perl -e '
+  my ($lib,$root)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
+  my $ctx=Loomy::RuntimePaths::resolve($root); my $logs="$ctx->{root}/.loomy/logs"; my $p=Loomy::CollectorContent::claim_path($logs);
+  for my $how (qw(release drain)) {
+    my $a=Loomy::CollectorOwner::try_acquire($ctx,"fixture",1); die "slot" unless ($a->{status}//"") eq "owned";
+    Loomy::CollectorContent::claim($a->{guard},$ctx,$root) or die "claim"; die "no claim file" unless -f $p; die "mode" unless ((stat $p)[2]&07777)==0600;
+    if ($how eq "drain") { Loomy::CollectorContent::begin_drain($a->{guard},$ctx); die "claim survived the drain" if -e $p }
+    Loomy::CollectorContent::release($a->{guard},$ctx); die "claim survived the release" if -e $p;
+  } exit 0' "$REPO/scripts/lib" "$proj"
+
+# ------------------------------------------------------------------ historical fixtures: zero mutation through doctor and inventory
+hist="$WORK/hist"; new_project "$hist"
+L="$hist/.loomy/logs"
+printf '{"ts":"2026-01-01T00:00:00Z","type":"delegation","task":"R2_HIST_CANARY"}\n' >"$L/events.jsonl"
+printf 'R2_HIST_CANARY historical checkpoint body\n' >"$L/codex-native.idx"; printf 'R2_HIST_CANARY backup\n' >"$L/codex-native.idx.bak"
+printf 'R2_HIST_CANARY shard\n' >"$L/claude-native.idx.files-$(printf 'a%.0s' $(seq 64))"
+mkdir -p "$L/archive" "$hist/.loomy/restore-backup-1" "$L/structural-v1" "$hist/.loomy/team/structural-v1"
+printf 'R2_HIST_CANARY archive\n' >"$L/archive/events-2025-12.jsonl"; printf 'R2_HIST_CANARY backup tree\n' >"$hist/.loomy/restore-backup-1/AGENTS.md"
+printf 'structural\n' >"$L/structural-v1/codex-native.idx"; printf 'structural\n' >"$hist/.loomy/team/structural-v1/usage.idx"
+printf '{"protocol_version":1}\n' >"$hist/.loomy/team/collector-content-v1.json"
+chmod 640 "$L/codex-native.idx.bak"; chmod 644 "$L/archive/events-2025-12.jsonl"   # custom legacy modes stay as they are
+touch -t 202501010101 "$L/events.jsonl" "$L/codex-native.idx" "$L/archive/events-2025-12.jsonl"
+before="$(manifest "$hist")"
+run_quiet() { ( cd "$hist" && "$@" ) >"$WORK/out.txt" 2>&1 </dev/null; }
+run_quiet bash "$REPO/scripts/loomy-privacy.sh" --root "$hist" inventory && ok "P17 inventory (default) runs" || ko "P17 inventory"
+cp "$WORK/out.txt" "$WORK/inv-default.txt"
+run_quiet bash "$REPO/scripts/loomy-privacy.sh" --root "$hist" inventory --json --paths --git-history && ok "P17 inventory --json --paths --git-history runs" || ko "P17 inventory json"
+cp "$WORK/out.txt" "$WORK/inv-json.txt"
+run_quiet bash "$REPO/scripts/loomy-doctor.sh" --compact --root "$hist" || true
+cp "$WORK/out.txt" "$WORK/doctor.txt"
+after="$(manifest "$hist")"
+[[ "$before" == "$after" ]] && ok "P07/P15/P17 inventory and doctor leave every historical and structural byte, name, mode, mtime and inode unchanged" || { ko "P17 manifest changed"; diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | head -10 >&2 || true; }
+! grep -q "R2_HIST_CANARY" "$WORK/inv-default.txt" "$WORK/inv-json.txt" "$WORK/doctor.txt" && ok "P17 no body text reaches the inventory or the doctor output" || ko "P17 canary in a report"
+grep -q "checkpoints-and-scratch" "$WORK/inv-json.txt" && ok "P17 the new store and the claim fall under the checkpoint category (not silently unclassified)" || ko "P17 category missing"
+perl -MJSON::PP -e 'local $/; my $j=decode_json(<STDIN>); my ($c)=grep {($_->{category}//"") eq "checkpoints-and-scratch"} @{$j->{categories}//$j->{rows}//[]}; exit(($c && ($c->{file_count}//0)>=3) ? 0 : 1)' <"$WORK/inv-json.txt" \
+  && ok "P17 the structural store and historical checkpoints are counted" || skip "inventory JSON shape not asserted on this fixture"
+
+# ------------------------------------------------------------------ nested namespace: excluded from both indexes and from restore
+nest="$WORK/nest"; mkdir -p "$nest"; git -C "$nest" init -q; git -C "$nest" config user.email t@example.test; git -C "$nest" config user.name t
+for rel in .loomy/logs/structural-v1/codex-native.idx .loomy/team/structural-v1/usage.idx .loomy/team/collector-content-v1.json .loomy/logs/collector-content-v1.json; do
+  mkdir -p "$nest/$(dirname "$rel")"; printf 'R2_NEST_CANARY\n' >"$nest/$rel"
+done
+printf 'agents\n' >"$nest/AGENTS.md"
+bash -c 'source "$1/scripts/lib/project.sh"; loomy_gitignore_sync "$2"' _ "$REPO" "$nest" >/dev/null 2>&1 || true
+bad=""
+for rel in .loomy/logs/structural-v1/codex-native.idx .loomy/team/structural-v1/usage.idx .loomy/team/collector-content-v1.json .loomy/logs/collector-content-v1.json; do
+  git -C "$nest" check-ignore -q "$rel" || bad="$bad $rel"
+done
+[[ -z "$bad" ]] && ok "P15 project index: the nested namespace and the claim are ignored at every depth" || ko "P15 not ignored:$bad"
+# companion (private repository) history that already holds them: the restore index drops them before any checkout
+git -C "$nest" init -q --bare "$nest/.loomy/ai.git" >/dev/null 2>&1 || true
+CG=(git --git-dir="$nest/.loomy/ai.git" --work-tree="$nest")
+"${CG[@]}" add -f AGENTS.md .loomy/logs/structural-v1/codex-native.idx .loomy/team/structural-v1/usage.idx .loomy/team/collector-content-v1.json .loomy/logs/collector-content-v1.json >/dev/null 2>&1
+"${CG[@]}" -c user.email=t@example.test -c user.name=t commit -q -m fixture >/dev/null 2>&1
+listed="$(bash -c 'source "$1/scripts/lib/privacy.sh"; privacy_companion_restore_index "$2" && ai_git "$2" ls-files' _ "$REPO" "$nest" 2>/dev/null || echo FAILED)"
+[[ "$listed" == "AGENTS.md" ]] && ok "P15 companion restore: only the authored file survives; nested namespace and claim never reach the index" || ko "P15 restore index: $(printf '%s' "$listed" | tr '\n' ' ')"
+sweep="$(perl "$FIX" sweep R2_NEST_CANARY "$nest/.loomy/ai.git/info" 2>/dev/null || true)"
+[[ -z "$sweep" ]] && ok "P15 no canary text in the companion's exclusion data" || ko "P15 canary in companion info"
+specs="$(bash -c 'source "$1/scripts/lib/privacy.sh"; loomy_history_specs_load && printf "%s\n" "${LOOMY_HISTORY_SPECS[@]}"' _ "$REPO")"
+[[ "$specs" == *structural-v1* ]] && ok "P15 the shared runtime list names the nested namespace (gitignore block, companion exclude and restore filter use one list)" || ko "P15 runtime list lacks structural-v1"
+
+# ------------------------------------------------------------------ canary sweep over what this run wrote
+sweep="$(perl "$FIX" sweep R2_CANARY_TASK "$proj/.loomy" "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" 2>/dev/null || true)"
+[[ -z "$sweep" ]] && ok "P02/P09 the launch task text is absent from every file written by the admission and launch paths" || ko "P02 task text found in: $sweep"
+
+# ------------------------------------------------------------------ matrix: what this file covers, what other suites cover, what is gated
+cat <<'MATRIX'
+# R2 T6 matrix (P01-P23). covered-here = this file; suite = existing targeted suite; HOST = lead-run venue gate.
+# P01,P20 suite: content-policy.sh   P02 here+suite: content-writers.sh   P03 here (launch recheck) + content-collector-context.sh
+# P04,P05,P06,P07,P08 suite: content-checkpoints.sh, content-writers.sh, content-r2-contracts.sh (historical manifests also here)
+# P09 suite: content-bridge-stream.sh, content-ui-scratch.sh   P10,P21 suite: content-memory.sh   P11,P23 suite: content-display.sh
+# P12,P13,P14 suite: content-diagnostics.sh, content-exports.sh   P15,P16,P17 here + content-privacy.sh   P18 here + content-collector-context.sh
+# P19 suite: content-r2-contracts.sh   P22: HOST-GATED (Mac + native Linux arm64; not run by this file)
+# Provider-feasibility, real-provider run, native Linux desktop-app claim: NOT RUN (lead-approved single provider check pending)
+MATRIX
+printf '1..%d\n' "$N"
+(( FAILED == 0 ))

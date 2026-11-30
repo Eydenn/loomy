@@ -82,6 +82,9 @@ IFS= read -r -d '' LOOMY_HISTORY_LIST <<'LIST' || true
 .loomy/**/content-policy.lock/
 .loomy/**/content-prompt.lock
 .loomy/**/content-prompt.lock/
+.loomy/**/structural-v1
+.loomy/**/structural-v1/
+.loomy/**/collector-content-v1.json
 .loomy/**/*.tmp/
 .loomy/**/*.tmp.*/
 LIST

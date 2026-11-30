@@ -215,7 +215,7 @@ sub recheck {
 # Returns "<token> <reason>": admitted | skip | hold | refused. skip is explicit and only for a project that has no identity or
 # whose own policy disables the journal (no collector writes then); anything unexpected is the caller's hold.
 # A holder that is only passing through (another launcher's transient election, a one-shot collector, a bootstrap) lets go
-# within moments: a hold is retried a bounded number of times (3 x 150 ms) before it stands. A refusal is never retried.
+# within moments: a hold is retried a bounded number of times (6 tries, 100-250 ms jittered sleeps) before it stands. A refusal is never retried.
 sub _retrying {
     my ($code)=@_; require Time::HiRes; my $d;
     for my $try (0..5) {

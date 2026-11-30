@@ -156,7 +156,7 @@ rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scr
 
 # F3: a collector of an enclosing project owns a nested project's cwd by path prefix
 outer="$WORK/outer"; new_project "$outer"; nested="$outer/sub/inner"; new_project "$nested"
-nested_launch() { local rc=0; ( cd "$nested" && ROOT="$nested" LOOMY_JOURNAL_TASKS=0 STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" ) >/dev/null 2>"$WORK/nested.err" || rc=$?; echo "$rc"; }
+nested_launch() { local rc=0 at="${1:-$nested}"; ( cd "$at" && ROOT="$at" LOOMY_JOURNAL_TASKS=0 STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" ) >/dev/null 2>"$WORK/nested.err" || rc=$?; echo "$rc"; }
 before="$(starts)"; rc="$(nested_launch)"; [[ "$rc" == 0 && "$(( $(starts) - before ))" == 1 ]] && ok "F3 a nested project with no enclosing collector is admitted" || ko "F3 nested baseline (rc=$rc)"
 CROOT="$outer"; collector unrestricted || ko "F3 enclosing collector did not start"
 before="$(starts)"; rc="$(nested_launch)"
@@ -242,6 +242,22 @@ perl -e '
   exit 1 unless defined $rec->{birth} ? ($ao->{owner_scope} eq "unknown" && Loomy::CollectorContent::admit($other,$ao)->{decision} eq "hold") : 1;
   exit 2 unless $ao->{owner_scope} ne "requester";' "$REPO/scripts/lib" "$proj" \
   && ok "S2 the requester pid equal to the record pid but with another birth is not the requester (held)" || ko "S2 pid-equals-record-pid branch"
+
+# G1: the enclosing walk happens whatever the nearest decision was, and aliased ancestors resolve to their owner
+bare="$outer/sub/bare-wt"; mkdir -p "$bare/.loomy"; chmod 700 "$bare/.loomy"; printf -- '---\nai_mode: SOLO\n---\n' >"$bare/.loomy/brief.md"   # tracked brief, no project-id, no logs
+before="$(starts)"; rc="$(nested_launch "$bare")"; [[ "$rc" == 0 && "$(( $(starts) - before ))" == 1 ]] && ok "G1 a nested folder with no identity and no enclosing collector is admitted" || ko "G1 baseline (rc=$rc)"
+CROOT="$outer"; collector unrestricted || ko "G1 enclosing collector did not start"
+before="$(starts)"; rc="$(nested_launch "$bare")"
+[[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "G1 a nested worktree without project-id is still refused under the parent's TASKS=1 watch" || ko "G1 no-identity nested launch (rc=$rc)"
+stop_collector; unset CROOT
+aowner="$WORK/aowner"; new_project "$aowner"; git -C "$aowner" -c user.name=t -c user.email=t@example.test commit -q --allow-empty -m fixture
+awt="$WORK/awt"; git -C "$aowner" worktree add -q -b alias "$awt" >/dev/null 2>&1 && mkdir -p "$awt/inner" && new_project "$awt/inner" && ln -s "$aowner/.loomy" "$awt/.loomy"
+if [[ -L "$awt/.loomy" ]]; then
+  CROOT="$aowner"; collector unrestricted || ko "G1 alias owner collector did not start"
+  before="$(starts)"; rc="$(nested_launch "$awt/inner")"
+  [[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "G1 an aliased ancestor (worktree .loomy link) is resolved to its owner and refuses the launch" || ko "G1 aliased ancestor (rc=$rc)"
+  stop_collector; unset CROOT
+else ko "G1 alias fixture could not be built"; fi
 
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)

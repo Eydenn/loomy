@@ -248,13 +248,20 @@ sub _decide_ancestor {
     return {decision=>'admitted',reason=>'no-collector'} if ref($facts) eq 'HASH' && ($facts->{status}//'') eq 'unavailable' && ($facts->{reason}//'') =~ /\A(?:missing-runtime|free|disabled)\z/;
     return admit($request,eval {attest($request,$context)});
 }
+# Enclosing projects that have a runtime, resolved to their owner (a registered worktree's .loomy or .loomy/logs is a link to
+# the main project's). A link that cannot be resolved to an owner is returned as {unresolved=>1}: unknown, never skipped.
 sub _enclosing {
-    my ($root)=@_; my $home=$ENV{HOME}; $home=Cwd::abs_path($home)//$home if defined $home && length $home;
-    my @out; my $dir=$root;
+    my ($root,$own)=@_; my $home=$ENV{HOME}; $home=Cwd::abs_path($home)//$home if defined $home && length $home;
+    my (@out,%seen); my $dir=$root;
     for (1..32) {
         last if $dir eq '/' || (defined $home && $dir eq $home);
         $dir =~ s{/[^/]+\z}{}; $dir='/' if $dir eq '';
-        push @out,$dir if -d "$dir/.loomy/logs" && !-l "$dir/.loomy" && !-l "$dir/.loomy/logs";
+        if (lstat("$dir/.loomy")) {
+            my $ctx=eval {Loomy::RuntimePaths::resolve($dir)};
+            if (ref($ctx) eq 'HASH' && $ctx->{loomy} && $ctx->{logs} && defined $ctx->{root}) {
+                my $owner=$ctx->{root}; push @out,{root=>$owner} unless $seen{$owner}++ || (defined $own && $owner eq $own);
+            } elsif (-l "$dir/.loomy" || -l "$dir/.loomy/logs") { push @out,{unresolved=>1} }
+        }
         last if $dir eq '/';
     }
     return @out;
@@ -264,15 +271,22 @@ sub launch_gate {
     require Cwd; $root=Cwd::abs_path($root)//$root;
     # The requester's LOOMY_JOURNAL says nothing about the project's policy: inspect without it, never elect when it is off.
     local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
-    my $request=request_for($root) or return 'skip no-identity';
-    return 'skip journal-off' unless $request->{journal_enabled};
-    my @all=(_retrying(sub {_decide_nearest($root,$request)}));
-    for my $outer (_enclosing($root)) {
-        my $r=request_for($outer) or next;          # no identity there: no claim can exist for it
+    my @all; my $nearest;
+    my $request=request_for($root);
+    if (!$request) { $nearest={decision=>'skip',reason=>'no-identity'} }
+    elsif (!$request->{journal_enabled}) { $nearest={decision=>'skip',reason=>'journal-off'} }
+    else { $nearest=_retrying(sub {_decide_nearest($root,$request)}) }
+    push @all,$nearest;
+    # Whatever the nearest decision was (no identity or journal off included), a collector of an enclosing project can own
+    # this folder by path prefix.
+    my $own=eval {Loomy::RuntimePaths::resolve($root)}; $own=ref($own) eq 'HASH' ? $own->{root} : undef;
+    for my $outer (_enclosing($root,$own)) {
+        if ($outer->{unresolved}) { push @all,{decision=>'hold',reason=>'ancestor-unresolved'}; next }
+        my $r=request_for($outer->{root}) or next;      # no identity there: no claim can exist for it
         next unless $r->{journal_enabled};
-        push @all,_retrying(sub {_decide_ancestor($outer,$r)});
+        push @all,_retrying(sub {_decide_ancestor($outer->{root},$r)});
     }
-    my %rank=(admitted=>0,hold=>1,refused=>2);
+    my %rank=(skip=>0,admitted=>0,hold=>1,refused=>2);
     my ($worst)=sort {$rank{$b->{decision}}<=>$rank{$a->{decision}}} @all;
     return "$worst->{decision} $worst->{reason}";
 }

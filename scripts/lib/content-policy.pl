@@ -1210,7 +1210,15 @@ sub _checkpoint_context {
     }
     return \%out;
 }
+# Every scalar the projection emits is normalised by its schema type: numbers for uint/epoch/flag/versions, strings (never a
+# number that merely looks like one) for every other primitive. A type-only difference in the input therefore never changes
+# the projected output, the stored bytes or the in-process entry fingerprint (which may conflate 5 and "5").
 sub _checkpoint_primitive {
+    my $r=_checkpoint_primitive_raw(@_); my $t=$_[0];
+    return $r if !defined($r) || ref($r) || $t =~ /\A(?:uint|epoch|flag|container_version|protocol_two|reference_version)\z/;
+    return "$r";
+}
+sub _checkpoint_primitive_raw {
     my ($type,$v,$c,$key)=@_;
     _checkpoint_fail() if $key && (!defined($v) || ref($v) || $v eq '');
     return undef if !defined($v) && !$key && $type !~ /\A(?:project_id|scope_id|target_kind|reference_version|content_marker|container_version|protocol_two)\z/;

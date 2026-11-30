@@ -14,6 +14,7 @@ use Cwd qw(abs_path);
 use IO::Handle;
 use POSIX ();
 use Time::HiRes ();
+use Storable ();
 
 our ($CORE_MAX,$SHARD_MAX,$SHARDS_MAX,$TOTAL_MAX,$LEGACY_MAX)=(2097152,262144,64,16777216,33554432);
 # Test seam (set from Perl by tests only): {write=>'short'|'enospc'|'eio', flush=>1, sync=>1, rename=>1,
@@ -214,6 +215,12 @@ sub _reconstruct {
 
 # ---- projection ---------------------------------------------------------------------------------
 my (%SIG_MEMO,$SIG_N,%MAP_MEMO,$MAP_N,$MAP_CTX);
+# In-process entry fingerprint (never persisted): JSON::XS when present, else core XS Storable (canonical). The projection
+# normalises every scalar by schema type, so a type-only difference that either encoder might conflate cannot change output.
+sub _fp {
+    my ($js,$v)=@_; return $js->encode($v) if ref($js) eq 'JSON::XS';
+    local $Storable::canonical=1; return Storable::nfreeze($v);
+}
 my %PROJECT_MAPS=map {$_=>1} qw(files seen sessions owners owner_leads root_snapshots);   # sent is memoised after its digest conversion
 # Serialized signature bodies are replaced by their reviewed structural digest (memoised: the same
 # bodies recur on every save); locators outside the approved roots are dropped, never stored. The large
@@ -240,13 +247,13 @@ sub _seed_memo {
     (%MAP_MEMO,$MAP_N)=(); $MAP_CTX=$key; my $js=_json();
     for my $name (keys %PROJECT_MAPS,'sent') {
         next unless ref($s->{$name}) eq 'HASH';
-        for my $k (keys %{$s->{$name}}) {my $v=$s->{$name}{$k}; my $f=ref($v) ? $js->encode($v) : defined($v) ? do {my $c=$v; "s$c"} : 'u'; $MAP_MEMO{$name}{$k}=[$f,$v]; $MAP_N++}
+        for my $k (keys %{$s->{$name}}) {my $v=$s->{$name}{$k}; my $f=ref($v) ? _fp($js,$v) : defined($v) ? do {my $c=$v; "s$c"} : 'u'; $MAP_MEMO{$name}{$k}=[$f,$v]; $MAP_N++}
     }
 }
 sub _project_map {
     my ($name,$map,$ctx,$js)=@_; my (%out,%todo,%fp);
     for my $k (keys %$map) {
-        my $v=$map->{$k}; my $f=ref($v) ? $js->encode($v) : defined($v) ? do {my $c=$v; "s$c"} : 'u';   # never stringify the original: it would be encoded as a string
+        my $v=$map->{$k}; my $f=ref($v) ? _fp($js,$v) : defined($v) ? do {my $c=$v; "s$c"} : 'u';   # never stringify the original: it would be encoded as a string
         my $m=$MAP_MEMO{$name}{$k};
         if ($m && $m->[0] eq $f) {$out{$k}=$m->[1]; next}
         $todo{$k}=$name eq 'files' ? _sanitize_file($v,$ctx) : $name eq 'root_snapshots' ? _sanitize_snapshot($v) : $v; $fp{$k}=$f;

@@ -9,6 +9,8 @@ use JSON::PP ();
 use Test::More;
 
 my ($repo,$work)=@ARGV;
+# LOOMY_TEST_HIDE_XS=1 makes JSON::XS unloadable, exercising the pure-Perl JSON path of hosts that have no JSON::XS (Linux CI).
+BEGIN {unshift @INC,sub {die "JSON::XS hidden by LOOMY_TEST_HIDE_XS\n" if ($ENV{LOOMY_TEST_HIDE_XS}//'') eq '1' && $_[1] eq 'JSON/XS.pm'; return}}
 require "$repo/scripts/lib/live-state.pl";
 require "$repo/scripts/lib/content-checkpoint.pl";
 my $json=JSON::PP->new->utf8->canonical;
@@ -45,6 +47,32 @@ sub state {
 my $legacy=sub {"$_[0]/.loomy/logs/codex-native.idx"};
 my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
 
+# ---- R2 P22 fix: type-only input differences never change the projection or the stored bytes -------------------------
+{
+    diag('JSON::XS '.(eval {require JSON::XS; 1} ? 'present' : 'hidden'));
+    my $retype=sub {my ($v,$mode)=@_; my $go; $go=sub {my $x=shift; return {map {($_=>$go->($x->{$_}))} keys %$x} if ref($x) eq 'HASH'; return [map {$go->($_)} @$x] if ref($x) eq 'ARRAY';
+        return $x if !defined($x) || ref($x) || $x !~ /\A(?:0|[1-9][0-9]{0,15})(?:\.[0-9]+)?\z/; return $mode eq 'num' ? 0+$x : "$x"}; $go->($v)};
+    my $r=fresh(); my $c=ctx($r); my %files; my %seen;
+    for my $i (1..6) {$files{"$r/src/t$i.jsonl"}={key=>"1:$i",offset=>$i*10,read_sig=>"1:$i:".($i*10).":1795706632.5",at_eof=>1,activity=>'idle',source_mtime=>1795706632,
+        meta=>{id=>''.(100+$i),parent=>'77',role=>'default',cwd=>"$r/proj",metadata_protocol=>2,v2=>1}}}
+    $seen{sha256_hex("k$_")}=1795706632+$_ for 1..5;
+    my $base={version=>2,files=>\%files,seen=>\%seen,sent=>{'start:cl:s1:c1'=>'1','end:cl:s1:c1'=>'2026-10-27T12:00:00Z:ok'},journal=>{key=>'3:4',offset=>7,at_eof=>1},rotation=>2};
+    my $both=sub {my ($label)=@_; my @out;
+        for my $mode (qw(num str)) {
+            my $st=$retype->($base,$mode); my $proj=Loomy::ContentPolicy::project_checkpoint(Loomy::ContentCheckpoint::_project($st,$c),$c);
+            push @out,[$mode,$json->encode($proj)];
+        }
+        is($out[0][1],$out[1][1],"P22 $label projection output is identical for numbers and numeric strings");
+        # stored bytes: a first save with one typing, then a save with the other (the memo may conflate them) must write the same file
+        for my $mode (qw(num str)) {
+            my $rr=fresh(); my $cc=ctx($rr); my %f2; for my $k (keys %files) {(my $k2=$k)=~s/\Q$r\E/$rr/; my $f=$retype->($files{$k},$mode); $f->{meta}{cwd}="$rr/proj"; $f2{$k2}=$f}
+            my $st=$retype->({%$base,files=>\%f2},$mode);
+            Loomy::ContentCheckpoint::save($legacy->($rr),$st,$cc); my $first=bytes($structural->($rr));
+            my $other=$retype->({%$base,files=>\%f2},$mode eq 'num' ? 'str' : 'num'); Loomy::ContentCheckpoint::save($legacy->($rr),$other,$cc);
+            is(bytes($structural->($rr)),$first,"P22 $label $mode then the other typing stores identical bytes"); }
+    };
+    $both->('x');
+}
 # ---- fresh store layout, modes and closed content ------------------------------------------------
 {
     my $r=fresh(); my $c=ctx($r); my $s=state($r);

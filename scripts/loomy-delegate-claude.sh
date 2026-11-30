@@ -123,6 +123,8 @@ DFORMAT="$(ai_delegation_format "$ROOT")"
 $(ai_result_contract)"
 
 loomy_guard_real_cli claude claude || exit $?
+# Content admission before the label/receipt/scratch effects below (the pause check later stays where it was).
+loomy_cli_admit || exit $?
 DELEG_ID="$(ai_delegation_id)"
 # A same-second handover must have a distinct lifecycle ID.
 [[ -z "${LOOMY_FAILOVER_FROM:-}" ]] || DELEG_ID="$DELEG_ID-claude"

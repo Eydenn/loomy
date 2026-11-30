@@ -400,3 +400,19 @@ Accepted limits, recorded rather than fixed:
 - The structural namespace and the claim file are excluded at any depth under `.loomy` from the managed ignore block, the
   private companion's exclude data and its restore filter. Old objects stay in history; nothing on disk is deleted,
   chmodded or rewritten, and doctor and inventory remain read-only (asserted by manifests in `tests/content-r2-integration.sh`).
+
+### Admission fixes (R2 T6 review)
+
+- The helper is not spawned unless `LOOMY_JOURNAL_TASKS=0`; an admitted decision is cached per process (never exported or
+  inherited). A restricted launch is attested whatever `LOOMY_JOURNAL` says; only the project's own policy (journal off, or no
+  identity) yields an explicit `skip`. Every outcome is an explicit token; an empty, unknown, crashed or unreachable answer is a
+  hold.
+- Enclosing projects that have a `.loomy/logs` runtime are read (never elected) and must be at least as restrictive, because a
+  collector's roots prefix-match nested folders. A hold is retried 3 times at 150 ms (transient election, one-shot collector,
+  bootstrap); the final message names a watch only when a live collector exists that cannot attest.
+- `loomy start` hands the restriction explicitly to the watch script and the inner lead (a running tmux server, iTerm and
+  Terminal windows do not inherit it); app mode cannot, so it falls back to the terminal unless the project policy already
+  keeps task text out.
+- Residual, by design: admission is a point-in-time check. A collector started afterwards (`loomy tree`, a status-line
+  collect, a watch opened later) can still read a restricted session's transcripts.
+

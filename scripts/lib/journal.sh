@@ -102,7 +102,7 @@ sub load {
     # install would load the guard module twice and invalidate every guard it issues.
     require Cwd; $dir=Cwd::abs_path($dir)//$dir; $lib=$dir;
     require "$dir/live-state.pl"; require "$dir/codex-native.pl"; require "$dir/claude-native.pl";
-    require "$dir/runtime-paths.pl"; require "$dir/journal-gate.pl"; require "$dir/collector-owner.pl";
+    require "$dir/runtime-paths.pl"; require "$dir/journal-gate.pl"; require "$dir/collector-owner.pl"; require "$dir/collector-content.pl";
     Loomy::LiveState::require_owner(1);   # a lost election can never take the legacy unguarded path
     return 1;
 }
@@ -150,7 +150,7 @@ sub elect {
         # A first bootstrap created logs after the context was resolved: pin the new directory.
         $ctx=eval {Loomy::RuntimePaths::resolve($root)} unless ref($ctx) eq "HASH" && $ctx->{logs};
         if (ref($ctx) eq "HASH" && $ctx->{logs}) { @r{qw(role guard ctx)}=("owner",$f->{guard},$ctx); $r{scope}=$f->{scope_set} }
-        else { eval {Loomy::CollectorOwner::release($f->{guard})}; @r{qw(status reason)}=("unsafe","unsafe-runtime") }
+        else { eval {Loomy::CollectorContent::release($f->{guard},$ctx)}; @r{qw(status reason)}=("unsafe","unsafe-runtime") }
     }
     return \%r;
 }
@@ -176,7 +176,7 @@ sub collect {
                 if ($tool eq "codex") { $native=$s } else { $claude=$s }
             }
         } else { @$e{qw(status reason)}=("unsafe","unsafe-runtime") }
-        eval {Loomy::CollectorOwner::release($e->{guard})}; $e->{guard}=undef;
+        eval {Loomy::CollectorContent::release($e->{guard},$e->{ctx})}; $e->{guard}=undef;
     } elsif ($e->{role} eq "follower" && ref($e->{ctx}) eq "HASH" && $e->{ctx}{loomy}) {
         my $logs=($e->{ctx}{root}//$root)."/.loomy/logs";
         $native=peek_state($logs,"codex",$e); $claude=peek_state($logs,"claude",$e);

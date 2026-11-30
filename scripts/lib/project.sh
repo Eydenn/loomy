@@ -223,7 +223,7 @@ loomy_project_migrate_checkpoints() {
     my $r=eval {Loomy::LiveState::migrate_checkpoints($e->{ctx}{root},{owner=>$e->{guard},context=>$e->{ctx},adopt_only=>1})};
     my $error=$@;
     $r=$error =~ /\Aunsupported checkpoint format/ ? "refused" : $error =~ /\Acollector owner / ? "fenced" : "unavailable" if $error || !defined $r;
-    eval {Loomy::CollectorOwner::release($e->{guard})};
+    eval {Loomy::CollectorContent::release($e->{guard},$e->{ctx})};
     print "$r\n";
   ' "$lib" "$r" 2>/dev/null)" || LP_MIGRATE=unavailable
   return 0

@@ -413,10 +413,12 @@ loomy_watch_feed() {
             unless (main::journal_prepare("$canon/.loomy/logs",undef,1)) {   # elected: the gate already ran
                 # Lock won but the logs cannot be prepared: release, keep the message, and retry only
                 # when the logs directory changes or after 30 s (no election storm).
-                eval {Loomy::CollectorOwner::release($e->{guard})}; @fact{qw(status reason)}=("unsafe","unsafe-runtime"); $role="follower";
+                eval {Loomy::CollectorContent::release($e->{guard},$e->{ctx})}; @fact{qw(status reason)}=("unsafe","unsafe-runtime"); $role="follower";
                 $backoff_sig=Loomy::LiveState::file_signature("$canon/.loomy/logs"); $backoff_at=time; return;
             }
             $backoff_sig=undef;
+            # The long-lived owner records the restriction it was admitted under (tied to its LOCK record).
+            eval {Loomy::CollectorContent::claim($e->{guard},$e->{ctx},$canon)};
             ($role,$guard,$opt)=("owner",$e->{guard},{owner=>$e->{guard},context=>$e->{ctx}}); $scope_rev=ref($e->{scope}) eq "HASH" ? $e->{scope}{revision} : "";
             # A promoted owner reloads every generation-dependent cache from storage.
             Loomy::CodexNative::reset_caches(); $fenced=""; $enriched=0; $scope_at=0; $follow_sig=undef; %refusal=();
@@ -564,8 +566,8 @@ loomy_watch_feed() {
     # The lifetime descriptor is released last. A failure is reported through the exit status.
     my $drain=0;
     if ($role eq "owner" && $guard) {
-      eval {Loomy::CollectorOwner::begin_drain($guard); 1} or do {$fence->($@); $drain=3};
-      if ($guard) { eval {Loomy::CollectorOwner::release($guard); 1} or do {$fence->($@); $drain=3} }
+      eval {Loomy::CollectorContent::begin_drain($guard,$opt->{context}); 1} or do {$fence->($@); $drain=3};
+      if ($guard) { eval {Loomy::CollectorContent::release($guard,$opt->{context}); 1} or do {$fence->($@); $drain=3} }
       $guard=undef;
     }
     exit $drain;

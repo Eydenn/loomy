@@ -140,6 +140,11 @@ sub retire_claim {
     return 0 unless $claim->{collector_pid}==$$ || ($rec && $claim->{collector_epoch} eq $rec->{epoch});
     return unlink($p) ? 1 : 0;
 }
+# The long-lived owner records its own restriction right after it wins the election (never for a one-shot guard).
+sub claim {
+    my ($guard,$context,$root)=@_; my $request=request_for($root) or return 0;
+    return write_claim($guard,$context,$request);
+}
 # Release and drain go through the claim: it never outlives the lifetime lock or its collecting phase.
 sub release {
     my ($guard,$context)=@_; retire_claim($guard,$context); return Loomy::CollectorOwner::release($guard);

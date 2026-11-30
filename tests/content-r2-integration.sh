@@ -41,7 +41,7 @@ launch() {   # <TASKS 0|1> [tool role]: one launch through loomy_cli_run, stub p
 starts() { wc -l <"$STARTS" | tr -d ' '; }
 collector() {   # <mode>: a foreign live collector (separate process) holding the LOCK slot
   local ready="$WORK/ready.$$.$RANDOM"; rm -f "$WORK/hold"; mkfifo "$WORK/hold"
-  perl "$FIX" collector "$proj" "$1" "$ready" <"$WORK/hold" & CPID=$!
+  perl "$FIX" collector "${CROOT:-$proj}" "$1" "$ready" <"$WORK/hold" & CPID=$!
   exec 9>"$WORK/hold"
   local i=0; while [[ ! -e "$ready" ]] && (( i < 100 )); do sleep 0.1; i=$((i+1)); done
   [[ -e "$ready" ]]
@@ -153,6 +153,21 @@ rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scr
 [[ "$rc" == 76 ]] && ok "F5 a missing answer line holds" || ko "F5 missing line rc=$rc"
 rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scripts/lib/launch.sh"; cd() { return 1; }; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
 [[ "$rc" == 76 ]] && ok "V1 an unreachable library folder (cd failure) holds" || ko "V1 cd failure rc=$rc"
+
+# F3: a collector of an enclosing project owns a nested project's cwd by path prefix
+outer="$WORK/outer"; new_project "$outer"; nested="$outer/sub/inner"; new_project "$nested"
+nested_launch() { local rc=0; ( cd "$nested" && ROOT="$nested" LOOMY_JOURNAL_TASKS=0 STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" ) >/dev/null 2>"$WORK/nested.err" || rc=$?; echo "$rc"; }
+before="$(starts)"; rc="$(nested_launch)"; [[ "$rc" == 0 && "$(( $(starts) - before ))" == 1 ]] && ok "F3 a nested project with no enclosing collector is admitted" || ko "F3 nested baseline (rc=$rc)"
+CROOT="$outer"; collector unrestricted || ko "F3 enclosing collector did not start"
+before="$(starts)"; rc="$(nested_launch)"
+[[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "F3 an enclosing TASKS=1 collector refuses the nested restricted launch before any provider effect" || ko "F3 nested launch under an enclosing unrestricted watch (rc=$rc)"
+stop_collector
+CROOT="$outer"; collector none || ko "F3 enclosing preprotocol collector did not start"
+rc="$(nested_launch)"; [[ "$rc" == 76 ]] && ok "F3 an enclosing collector that cannot attest holds the nested launch" || ko "F3 nested under a claimless watch (rc=$rc)"
+stop_collector
+CROOT="$outer"; collector restricted || ko "F3 enclosing restricted collector did not start"
+rc="$(nested_launch)"; [[ "$rc" == 0 ]] && ok "F3 an enclosing collector at least as restrictive admits it" || ko "F3 nested under a restricted watch (rc=$rc)"
+stop_collector; unset CROOT
 
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)

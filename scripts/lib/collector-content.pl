@@ -214,13 +214,8 @@ sub recheck {
 # ---- the launcher's one decision (called by scripts/lib/launch.sh for a launch that restricts task text) ----------------
 # Returns "<token> <reason>": admitted | skip | hold | refused. skip is explicit and only for a project that has no identity or
 # whose own policy disables the journal (no collector writes then); anything unexpected is the caller's hold.
-sub launch_gate {
-    my ($root)=@_;
-    require Cwd; $root=Cwd::abs_path($root)//$root;
-    # The requester's LOOMY_JOURNAL says nothing about the project's policy: inspect without it, never elect when it is off.
-    local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
-    my $request=request_for($root) or return 'skip no-identity';
-    return 'skip journal-off' unless $request->{journal_enabled};
+sub _decide_nearest {
+    my ($root,$request)=@_;
     my $context=eval {Loomy::RuntimePaths::resolve($root)};
     my ($attestation,$guard);
     if (ref($context) eq 'HASH') {
@@ -231,6 +226,44 @@ sub launch_gate {
     }
     my $d=admit($request,$attestation);
     eval {release($guard,$context)} if $guard;
-    return "$d->{decision} $d->{reason}";
+    return $d;
+}
+# An enclosing project's collector can own this cwd by path prefix (its roots contain nested folders). It is only read, never
+# elected: no collector there (no lock yet, or free) is fine, a live one must carry a claim at least as restrictive.
+sub _decide_ancestor {
+    my ($root,$request)=@_;
+    my $context=eval {Loomy::RuntimePaths::resolve($root)};
+    return admit($request,undef) unless ref($context) eq 'HASH';
+    my $facts=eval {Loomy::CollectorOwner::inspect($context)};
+    return {decision=>'admitted',reason=>'no-collector'} if ref($facts) eq 'HASH' && ($facts->{status}//'') eq 'unavailable' && ($facts->{reason}//'') =~ /\A(?:missing-runtime|free|disabled)\z/;
+    return admit($request,eval {attest($request,$context)});
+}
+sub _enclosing {
+    my ($root)=@_; my $home=$ENV{HOME}; $home=Cwd::abs_path($home)//$home if defined $home && length $home;
+    my @out; my $dir=$root;
+    for (1..32) {
+        last if $dir eq '/' || (defined $home && $dir eq $home);
+        $dir =~ s{/[^/]+\z}{}; $dir='/' if $dir eq '';
+        push @out,$dir if -d "$dir/.loomy/logs" && !-l "$dir/.loomy" && !-l "$dir/.loomy/logs";
+        last if $dir eq '/';
+    }
+    return @out;
+}
+sub launch_gate {
+    my ($root)=@_;
+    require Cwd; $root=Cwd::abs_path($root)//$root;
+    # The requester's LOOMY_JOURNAL says nothing about the project's policy: inspect without it, never elect when it is off.
+    local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
+    my $request=request_for($root) or return 'skip no-identity';
+    return 'skip journal-off' unless $request->{journal_enabled};
+    my @all=(_decide_nearest($root,$request));
+    for my $outer (_enclosing($root)) {
+        my $r=request_for($outer) or next;          # no identity there: no claim can exist for it
+        next unless $r->{journal_enabled};
+        push @all,_decide_ancestor($outer,$r);
+    }
+    my %rank=(admitted=>0,hold=>1,refused=>2);
+    my ($worst)=sort {$rank{$b->{decision}}<=>$rank{$a->{decision}}} @all;
+    return "$worst->{decision} $worst->{reason}";
 }
 1;

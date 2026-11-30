@@ -143,6 +143,17 @@ perl -e '
   { local $ENV{LOOMY_JOURNAL}="0"; my $r=Loomy::CollectorContent::launch_gate($root); exit 1 unless $r =~ /^admitted/; }' "$REPO/scripts/lib" "$proj" \
   && ok "F2 the project's own journal setting, not the requester's LOOMY_JOURNAL, decides (journal on: attested, then admitted)" || ko "F2 gate under LOOMY_JOURNAL=0"
 
+# F5/V1: the helper fails closed
+: >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_CRASH=3)"; [[ "$rc" == 76 ]] && ok "V1 a crashing helper holds a restricted launch (exit 76)" || ko "V1 crashing helper rc=$rc"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY=garbage)"; [[ "$rc" == 76 ]] && ok "F5 an unknown helper answer holds" || ko "F5 unknown answer rc=$rc"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_CRASH=0)"; [[ "$rc" == 76 ]] && ok "F5 an empty helper answer (exit 0, no output) holds" || ko "F5 empty answer rc=$rc"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='skip journal-off')"; [[ "$rc" == 0 ]] && ok "F5 an explicit skip token is honoured" || ko "F5 skip token rc=$rc"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='admitted new-owned')"; [[ "$rc" == 0 ]] && ok "F5 an explicit admitted token proceeds" || ko "F5 admitted token rc=$rc"
+rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scripts/lib/launch.sh"; _loomy_cli_admission() { return 0; }; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 76 ]] && ok "F5 a missing answer line holds" || ko "F5 missing line rc=$rc"
+rc=0; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 bash -c 'source "$1/scripts/lib/launch.sh"; cd() { return 1; }; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 76 ]] && ok "V1 an unreachable library folder (cd failure) holds" || ko "V1 cd failure rc=$rc"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

@@ -86,16 +86,22 @@ loomy_cli_check_message() {
 # A launch that does not restrict task text needs no attestation and never spawns the helper. A decision of
 # "admitted" is remembered for this process only (plain, never exported or inherited variable).
 unset _LOOMY_CLI_ADMITTED
+# Prints one explicit "<token> <reason>" line for every outcome (admitted, skip, hold, refused). A missing line, an
+# unknown token, a crashed helper or an unreachable library folder is a hold: a restricted launch never fails open.
 _loomy_cli_admission() {
-  local lib root="${ROOT:-}"
-  lib="$(cd "${BASH_SOURCE[0]%/*}" && pwd -P)" || return 0
+  local lib answer root="${ROOT:-}"
   [[ -n "$root" ]] || root="$(ai_project_root 2>/dev/null || true)"
-  [[ -n "$root" && -d "$root/.loomy" ]] || return 0
-  perl -e '
+  [[ -n "$root" && -d "$root/.loomy" ]] || { echo "skip no-project"; return 0; }
+  lib="$(cd "${BASH_SOURCE[0]%/*}" 2>/dev/null && pwd -P)" || { echo "hold helper-unavailable"; return 0; }
+  answer="$(perl -e '
     my ($lib,$root)=@ARGV;
     require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
     print Loomy::CollectorContent::launch_gate($root),"\n";
-  ' "$lib" "$root" 2>/dev/null || true
+  ' "$lib" "$root" 2>/dev/null)" || answer=""
+  case "$answer" in
+    "admitted "*|"skip "*|"hold "*|"refused "*) printf '%s\n' "${answer%%$'\n'*}" ;;
+    *) echo "hold helper-failed" ;;
+  esac
 }
 loomy_cli_admit() {
   local answer decision root="${ROOT:-}"
@@ -106,7 +112,7 @@ loomy_cli_admit() {
   answer="$(_loomy_cli_admission)"
   decision="${answer%% *}"
   case "$decision" in
-    ""|admitted|skip) _LOOMY_CLI_ADMITTED="$root"; return 0 ;;
+    admitted|skip) _LOOMY_CLI_ADMITTED="$root"; return 0 ;;
     refused) t "Launch refused: a running watch still records task text. Close it, then retry." >&2; echo >&2; return 76 ;;
     *) t "Launch held: a running watch cannot confirm the task-text setting. Close it, then retry." >&2; echo >&2; return 76 ;;
   esac

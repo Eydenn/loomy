@@ -114,7 +114,13 @@ loomy_cli_admit() {
   case "$decision" in
     admitted|skip) _LOOMY_CLI_ADMITTED="$root"; return 0 ;;
     refused) t "Launch refused: a running watch still records task text. Close it, then retry." >&2; echo >&2; return 76 ;;
-    *) t "Launch held: a running watch cannot confirm the task-text setting. Close it, then retry." >&2; echo >&2; return 76 ;;
+    hold)
+      # A collector that exists but cannot attest is named; anything else (a transient holder, an unreadable lock, a helper
+      # failure) must not blame a watch that may not be running.
+      if [[ "${answer#hold }" == unsupported-collector ]]; then t "Launch held: a running watch cannot confirm the task-text setting. Close it, then retry." >&2
+      else t "Launch held: the task-text setting could not be confirmed. Retry in a moment." >&2; fi
+      echo >&2; return 76 ;;
+    *) t "Launch held: the task-text setting could not be confirmed. Retry in a moment." >&2; echo >&2; return 76 ;;
   esac
 }
 loomy_cli_check() {

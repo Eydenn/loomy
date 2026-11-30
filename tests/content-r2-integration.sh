@@ -169,6 +169,18 @@ CROOT="$outer"; collector restricted || ko "F3 enclosing restricted collector di
 rc="$(nested_launch)"; [[ "$rc" == 0 ]] && ok "F3 an enclosing collector at least as restrictive admits it" || ko "F3 nested under a restricted watch (rc=$rc)"
 stop_collector; unset CROOT
 
+# F4/V3: a holder that is only passing through does not stop a launch; no watch is blamed when none runs
+collector "none:350" || ko "F4 transient holder did not start"
+rc="$(gate LOOMY_JOURNAL_TASKS=0)"; [[ "$rc" == 0 ]] && ok "F4 a one-shot collector holding the slot for a moment is waited for (bounded retry), then admitted" || ko "F4 transient holder rc=$rc"
+stop_collector
+pids=(); for i in 1 2 3 4; do ( gate LOOMY_JOURNAL_TASKS=0 >"$WORK/par.$i" ) & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || true; done
+bad=0; for i in 1 2 3 4; do [[ "$(cat "$WORK/par.$i")" == 0 ]] || bad=$((bad+1)); done
+[[ "$bad" == 0 ]] && ok "V3 four parallel restricted bridges with no watch are all admitted" || ko "V3 $bad of 4 parallel launches were held"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='hold attestation-missing')"; grep -q "could not be confirmed" "$WORK/gate.err" && ! grep -qi "watch" "$WORK/gate.err" && [[ "$rc" == 76 ]] \
+  && ok "F4 a hold with no collector evidence says so without blaming a watch" || ko "F4 message (rc=$rc): $(cat "$WORK/gate.err")"
+rc="$(gate LOOMY_JOURNAL_TASKS=0 SHIM_SAY='hold unsupported-collector')"; grep -q "a running watch cannot confirm" "$WORK/gate.err" && ok "F4 a collector that cannot attest is still named" || ko "F4 named message"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

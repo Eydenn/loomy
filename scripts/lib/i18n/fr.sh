@@ -2703,5 +2703,6 @@ _t_fr() {
     'Launch refused: a running watch still records task text. Close it, then retry.') _T='Lancement refusé : une veille en cours enregistre encore le texte des tâches. Fermez-la, puis réessayez.' ;;
     'Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.') _T='Lancement suspendu : une veille en cours ne peut pas confirmer le réglage du texte des tâches. Fermez-la, puis réessayez.' ;;
     'The app cannot inherit LOOMY_JOURNAL_TASKS=0') _T='L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0' ;;
+    'Launch held: the task-text setting could not be confirmed. Retry in a moment.') _T='Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessayez dans un instant.' ;;
   esac
 }

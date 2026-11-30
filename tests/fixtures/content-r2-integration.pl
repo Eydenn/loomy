@@ -23,7 +23,7 @@ if ($cmd eq 'identity') {
     print "$s->{project_id}\n"; exit 0;
 }
 if ($cmd eq 'collector') {
-    my ($root,$mode,$ready)=@ARGV; $root=Cwd::abs_path($root);
+    my ($root,$mode,$ready)=@ARGV; $root=Cwd::abs_path($root); my $linger; ($mode,$linger)=($1,$2) if $mode =~ /\A([a-z-]+):([0-9]+)\z/;   # MODE:MS = release by itself after MS milliseconds
     require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
     my $ctx=Loomy::RuntimePaths::resolve($root); my $logs="$ctx->{root}/.loomy/logs";
     my $a=Loomy::CollectorOwner::try_acquire($ctx,'fixture-collector',1); die "collector slot not owned\n" unless ($a->{status}//'') eq 'owned';
@@ -39,7 +39,7 @@ if ($cmd eq 'collector') {
         claim_put($logs,\%c);
     } elsif ($mode ne 'none') { die "unknown mode\n" }
     open my $r,'>',$ready or die; print $r "ready\n"; close $r;
-    local $/; my $eof=<STDIN>;                      # the parent closes our stdin to end the collector
+    if (defined $linger) {select undef,undef,undef,$linger/1000} else {local $/; my $eof=<STDIN>}   # the parent closes our stdin to end the collector
     Loomy::CollectorContent::release($a->{guard},$ctx); exit 0;
 }
 if ($cmd eq 'manifest') {

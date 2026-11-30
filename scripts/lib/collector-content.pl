@@ -214,6 +214,16 @@ sub recheck {
 # ---- the launcher's one decision (called by scripts/lib/launch.sh for a launch that restricts task text) ----------------
 # Returns "<token> <reason>": admitted | skip | hold | refused. skip is explicit and only for a project that has no identity or
 # whose own policy disables the journal (no collector writes then); anything unexpected is the caller's hold.
+# A holder that is only passing through (another launcher's transient election, a one-shot collector, a bootstrap) lets go
+# within moments: a hold is retried a bounded number of times (3 x 150 ms) before it stands. A refusal is never retried.
+sub _retrying {
+    my ($code)=@_; require Time::HiRes; my $d;
+    for my $try (0..3) {
+        $d=$code->(); last unless ref($d) eq 'HASH' && $d->{decision} eq 'hold' && $try<3;
+        Time::HiRes::sleep(0.15);
+    }
+    return $d;
+}
 sub _decide_nearest {
     my ($root,$request)=@_;
     my $context=eval {Loomy::RuntimePaths::resolve($root)};
@@ -256,11 +266,11 @@ sub launch_gate {
     local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
     my $request=request_for($root) or return 'skip no-identity';
     return 'skip journal-off' unless $request->{journal_enabled};
-    my @all=(_decide_nearest($root,$request));
+    my @all=(_retrying(sub {_decide_nearest($root,$request)}));
     for my $outer (_enclosing($root)) {
         my $r=request_for($outer) or next;          # no identity there: no claim can exist for it
         next unless $r->{journal_enabled};
-        push @all,_decide_ancestor($outer,$r);
+        push @all,_retrying(sub {_decide_ancestor($outer,$r)});
     }
     my %rank=(admitted=>0,hold=>1,refused=>2);
     my ($worst)=sort {$rank{$b->{decision}}<=>$rank{$a->{decision}}} @all;

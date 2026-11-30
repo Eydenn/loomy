@@ -122,3 +122,17 @@ chmod 775 "$uproj/.loomy/logs/structural-v1"; line g2 >>"$gtr"; usage_for "$gtr"
 [[ "$(grep '"type":"usage"' "$uproj/.loomy/logs/events.jsonl" | tail -n 1)" == *'"messages":1,'* ]] || { echo "not ok - a group-writable store directory double counted the first message in the second batch"; exit 1; }
 usage_for "$gtr" >/dev/null; [[ "$(count_usage)" == "$(( base + 2 ))" ]] || { echo "not ok - nothing more is counted afterwards"; exit 1; }
 printf 'ok - a group-writable usage store directory never double counts\n'
+
+# R2 P22 fix: the pure-Perl JSON path (no JSON::XS, as on the Linux CI image) is exercised on every host. The whole Perl
+# fixture runs with JSON::XS hidden, and the stored bytes of four workloads are identical on both paths.
+HW="$(mktemp -d /tmp/loomy-content-checkpoints-pp.XXXXXX)"; HW="$(cd "$HW" && pwd -P)"; chmod 700 "$HW"
+LOOMY_TEST_HIDE_XS=1 perl "$REPO/tests/fixtures/content-checkpoints.pl" "$REPO" "$HW" >"$HW/pp-fixture.out" 2>&1 || { tail -20 "$HW/pp-fixture.out"; echo "not ok - checkpoint fixture with JSON::XS hidden"; exit 1; }
+grep -q 'JSON::XS hidden' "$HW/pp-fixture.out" || { echo "not ok - the fixture really ran with JSON::XS hidden"; exit 1; }
+printf 'ok - the checkpoint fixture passes with JSON::XS hidden (pure-Perl JSON path)\n'
+for wl in small calls-1k paginated-missing shards-64; do
+  perl "$REPO/tests/fixtures/content-checkpoints-parity.pl" "$REPO" "$HW" "$wl" >"$HW/xs-$wl.out" 2>&1 || { cat "$HW/xs-$wl.out"; echo "not ok - $wl workload (JSON::XS path)"; exit 1; }
+  LOOMY_TEST_HIDE_XS=1 perl "$REPO/tests/fixtures/content-checkpoints-parity.pl" "$REPO" "$HW" "$wl" >"$HW/pp-$wl.out" 2>&1 || { cat "$HW/pp-$wl.out"; echo "not ok - $wl workload (pure-Perl path)"; exit 1; }
+  cmp -s "$HW/xs-$wl.out" "$HW/pp-$wl.out" || { diff "$HW/xs-$wl.out" "$HW/pp-$wl.out" | head; echo "not ok - $wl stored bytes differ between the JSON::XS and pure-Perl paths"; exit 1; }
+  [[ "$(wc -l <"$HW/pp-$wl.out")" -ge 6 ]] || { echo "not ok - $wl produced no digests"; exit 1; }
+  printf 'ok - %s: stored bytes after adopt and four saves are identical with and without JSON::XS\n' "$wl"
+done

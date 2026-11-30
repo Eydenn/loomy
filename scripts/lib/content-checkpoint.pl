@@ -334,6 +334,10 @@ sub _read_raw {
     my ($p)=@_; my $f=_open_regular($p,$CORE_MAX+65536) or return;   # typed, non-blocking, size-bounded, one link, this user
     local $/; my $r=<$f>; return $r;
 }
+# Bytes this process just wrote: path => [raw, summary of their decode]. Only what the save logic reads back (version and shard
+# names) is kept, so the next save does not decode the primary and backup again.
+my %WROTE;
+sub _summary {my ($d)=@_; return {version=>$d->{version},(ref($d->{source_shards}) eq 'ARRAY' ? (source_shards=>[@{$d->{source_shards}}]) : ())}}
 # Save only after the matching journal batch is durable (the flush list syncs it first); any failure
 # dies before the caller acknowledges a cursor and the caller drops its warm cache.
 sub save {
@@ -349,7 +353,11 @@ sub save {
     # An unsupported (future) generation of ours is preserved, never replaced. Both files are read and decoded once.
     my ($prior,$bak)=(_read_raw($p),_read_raw("$p.bak")); my %dec;
     for my $pair ([$p,$prior],["$p.bak",$bak]) {
-        next unless defined $pair->[1]; my $d=eval {Loomy::LiveState::checkpoint_decode($pair->[1])}; $dec{$pair->[0]}=$d;
+        next unless defined $pair->[1];
+        # Bytes this process wrote itself and that are still byte-identical on disk decode to the known summary; any other
+        # content (replaced, rolled back, written by another process) is decoded as before.
+        my $w=$WROTE{$pair->[0]};
+        my $d=$w && $w->[0] eq $pair->[1] ? $w->[1] : eval {Loomy::LiveState::checkpoint_decode($pair->[1])}; $dec{$pair->[0]}=$d;
         my $k=ref($d) eq 'HASH' ? Loomy::LiveState::_checkpoint_kind($d) : 'invalid';
         die "unsupported checkpoint format: $k\n" if defined($k) && $k =~ /^unsupported-/;
     }
@@ -376,10 +384,10 @@ sub save {
         my $d=$dec{$p}; my $good=ref($d) eq 'HASH' && !defined(Loomy::LiveState::_checkpoint_kind($d));
         if ($good && ref($d->{source_shards}) eq 'ARRAY') {$good=0 if grep {!(-f "$p.$_" && _private_ok("$p.$_"))} @{$d->{source_shards}}}
         $unchanged=$good && $prior eq $raw;
-        _atomic("$p.bak",$prior) if $good && !$unchanged;
+        if ($good && !$unchanged) {_atomic("$p.bak",$prior); $WROTE{"$p.bak"}=[$prior,_summary($d)]}
         $bak=$prior if $good && !$unchanged; $dec{"$p.bak"}=$d if $good && !$unchanged;
     }
-    _atomic($p,$raw) unless $unchanged;
+    unless ($unchanged) {_atomic($p,$raw); $WROTE{$p}=[$raw,_summary({version=>2,(@shards ? (source_shards=>[@shards]) : ())})]}
     # Keep only shards referenced by the primary or its backup, after both are durable.
     my %keep=map {$_=>1} @shards;
     if (defined $bak) {

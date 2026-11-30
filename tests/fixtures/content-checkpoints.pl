@@ -73,6 +73,29 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     };
     $both->('x');
 }
+# ---- R2 P22 fix: a save does not decode the bytes this process just wrote, but still decodes anything else -----------
+{
+    my $r=fresh(); my $c=ctx($r); my $s=state($r); my $calls=0;
+    no warnings 'redefine'; my $orig=\&Loomy::LiveState::checkpoint_decode;
+    local *Loomy::LiveState::checkpoint_decode=sub {$calls++; goto &$orig};
+    Loomy::ContentCheckpoint::save($legacy->($r),$s,$c); $s->{rotation}=3; Loomy::ContentCheckpoint::save($legacy->($r),$s,$c);
+    my $before=$calls; $s->{rotation}=4; Loomy::ContentCheckpoint::save($legacy->($r),$s,$c); $s->{rotation}=5; Loomy::ContentCheckpoint::save($legacy->($r),$s,$c);
+    is($calls,$before,'P22 saves after the first two re-decode neither the primary nor the backup this process wrote');
+    # same bytes written by another writer (replace the file with a copy): still handled, and decoded when its bytes differ from ours
+    my $own=bytes($structural->($r)); unlink $structural->($r); put($structural->($r),$own); $s->{rotation}=6;
+    ok(eval {Loomy::ContentCheckpoint::save($legacy->($r),$s,$c)},'P22 a primary replaced by identical bytes is saved over normally');
+    my $future=$own; $future=~s/"version":2/"version":9/; put($structural->($r),$future); $s->{rotation}=7;
+    my $c0=$calls; ok(!eval {Loomy::ContentCheckpoint::save($legacy->($r),$s,$c); 1} && $@ =~ /unsupported checkpoint format/,'P22 externally replaced bytes (a future version) are decoded and refused, never overwritten'); ok($calls>$c0,'P22 and they were decoded');
+    is(bytes($structural->($r)),$future,'P22 the unsupported primary is preserved');
+    put($structural->($r),"not json{"); $s->{rotation}=8; ok(eval {Loomy::ContentCheckpoint::save($legacy->($r),$s,$c)},'P22 externally corrupted bytes are decoded as invalid and replaced without becoming the backup');
+    my ($k)=Loomy::LiveState::_checkpoint_read($structural->($r)); is($k,'valid','P22 and the new primary reads back valid');
+    # a source shard removed by someone else: the primary is no longer trustworthy as a backup
+    my $r2=fresh(); my $c2=ctx($r2); my %f; $f{"$r2/src/s-$_-".('x'x120).".jsonl"}={key=>"1:$_",offset=>$_,meta=>{id=>"a$_",cwd=>"$r2/proj"}} for 1..9000;
+    my $big={version=>2,files=>\%f,seen=>{}}; Loomy::ContentCheckpoint::save($legacy->($r2),$big,$c2); Loomy::ContentCheckpoint::save($legacy->($r2),$big,$c2);
+    my ($shard)=glob("$r2/.loomy/logs/structural-v1/codex-native.idx.files-*"); unlink $shard;
+    $big->{rotation}=2; ok(eval {Loomy::ContentCheckpoint::save($legacy->($r2),$big,$c2)},'P22 a shard deleted by another process is rewritten on the next save');
+    my ($k2)=Loomy::LiveState::_checkpoint_read($structural->($r2)); is($k2,'valid','P22 and the sharded primary reads back valid');
+}
 # ---- fresh store layout, modes and closed content ------------------------------------------------
 {
     my $r=fresh(); my $c=ctx($r); my $s=state($r);

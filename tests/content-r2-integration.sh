@@ -214,6 +214,35 @@ else skip "F7 fr_FR.UTF-8 is not installed on this host (environment unit test a
 : >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 PATH="$WORK/shim:$PATH" STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; LOOMY_CLI_PROBE=1 loomy_cli_run local probe user/local-model -- -p ping </dev/null' _ "$REPO" ) >/dev/null 2>&1 || true
 [[ "$(gate_calls)" == 0 ]] && ok "F8 loomy_cli_run's own model probe stays outside the gate (no content, no side effect)" || ko "F8 probe went through the gate (calls=$(gate_calls))"
 
+# V4: the real bridge scripts, stub providers, a foreign collector that records task text, TASKS=0
+printf -- '---\nai_mode: SOLO\nai_lead: codex\nbudget: equilibre\n---\n' >"$proj/.loomy/brief.md"
+for tool in claude codex; do
+  collector unrestricted || { ko "V4 $tool: fixture collector"; continue; }
+  btmp="$WORK/bridge-tmp-$tool"; rm -rf "$btmp"; mkdir "$btmp"; chmod 700 "$btmp"
+  before_files="$(manifest "$proj/.loomy")"; before="$(starts)"; rc=0
+  ( cd "$proj" && env LOOMY_PROJECT_ROOT="$proj" LOOMY_BRIDGE_OK=1 LOOMY_JOURNAL_TASKS=0 TMPDIR="$btmp" STUB_START_FILE="$STARTS" \
+      bash "$REPO/scripts/loomy-delegate-$tool.sh" architect --effort low "R2_CANARY_TASK $tool" </dev/null ) >"$WORK/bridge-out.txt" 2>&1 || rc=$?
+  [[ "$rc" == 76 ]] && ok "V4 loomy-delegate-$tool.sh stops with 76 under an unrestricted live collector" || ko "V4 $tool exit $rc: $(tail -3 "$WORK/bridge-out.txt")"
+  [[ "$(starts)" == "$before" ]] && ok "V4 $tool: the provider counter stays at zero" || ko "V4 $tool: the provider started"
+  [[ "$(manifest "$proj/.loomy")" == "$before_files" ]] && ok "V4 $tool: no file or byte under .loomy changed (no label, receipt, journal row, scratch)" || ko "V4 $tool: .loomy changed"
+  [[ -z "$(ls -A "$btmp")" ]] && ok "V4 $tool: the scratch base is empty (nothing was created before the decision)" || ko "V4 $tool: scratch left: $(ls -A "$btmp")"
+  ! grep -q R2_CANARY_TASK "$WORK/bridge-out.txt" && ok "V4 $tool: the refusal text carries no task text" || ko "V4 $tool: task text in the refusal"
+  stop_collector
+done
+# the pid == record pid branch: the requester is the live record's pid but with another birth (pid reuse): not the requester
+perl -e '
+  my ($lib,$root)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
+  pipe(my $r,my $w); my $kid=fork(); die unless defined $kid;
+  if (!$kid) { close $r; my $ctx=Loomy::RuntimePaths::resolve($root); my $a=Loomy::CollectorOwner::try_acquire($ctx,"fixture",1); syswrite $w,"ok\n"; close $w; sleep 5; exit 0 }
+  close $w; <$r>; my $ctx=Loomy::RuntimePaths::resolve($root); my $f=Loomy::CollectorOwner::inspect($ctx); my $rec=$f->{record}//{};
+  my $req=Loomy::CollectorContent::request_for($root); $req->{requester_pid}=0+$rec->{pid}; $req->{tasks_restricted}=1;
+  my ($same,$other)=({%$req,requester_birth=>$rec->{birth}//"x"},{%$req,requester_birth=>"darwin-lstart:a reused pid"});
+  my $as=Loomy::CollectorContent::attest($same,$ctx); my $ao=Loomy::CollectorContent::attest($other,$ctx);
+  kill "TERM",$kid; waitpid($kid,0);
+  exit 1 unless defined $rec->{birth} ? ($ao->{owner_scope} eq "unknown" && Loomy::CollectorContent::admit($other,$ao)->{decision} eq "hold") : 1;
+  exit 2 unless $ao->{owner_scope} ne "requester";' "$REPO/scripts/lib" "$proj" \
+  && ok "S2 the requester pid equal to the record pid but with another birth is not the requester (held)" || ko "S2 pid-equals-record-pid branch"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

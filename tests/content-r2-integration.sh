@@ -195,6 +195,25 @@ i=0; while (( i < 150 )); do [[ -f "$wproj/.loomy/logs/collector-content-v1.json
 printf 'q\n' >&8; exec 8>&-; i=0; while kill -0 "$WPID" 2>/dev/null && (( i < 100 )); do sleep 0.1; i=$((i+1)); done; kill "$WPID" 2>/dev/null || true; wait "$WPID" 2>/dev/null || true
 [[ ! -e "$wproj/.loomy/logs/collector-content-v1.json" ]] && ok "F6 and the claim is retired when the watch drains" || ko "F6 claim left after the watch ended"
 
+# F7: the process-birth probe is locale independent
+LANG=fr_FR.UTF-8 LC_ALL=fr_FR.UTF-8 LC_TIME=fr_FR.UTF-8 LANGUAGE=fr perl -e '
+  my ($lib)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/collector-owner.pl";
+  my $p=sub {my $v=Loomy::CollectorOwner::_command_probe("/usr/bin/printenv",$_[0]); defined $v ? do {chomp $v; $v} : "(unset)"};
+  exit 1 unless $p->("LC_ALL") eq "C" && $p->("LANG") eq "C" && $p->("LANGUAGE") eq "(unset)" && $p->("LC_TIME") eq "(unset)";' "$REPO/scripts/lib" \
+  && ok "F7 the ps/sysctl probe child runs under LC_ALL=C LANG=C (LANGUAGE and LC_TIME dropped)" || ko "F7 probe locale environment"
+if locale -a 2>/dev/null | grep -qi '^fr_FR\.utf-\?8$'; then
+  b1="$(LANG=fr_FR.UTF-8 LC_ALL=fr_FR.UTF-8 perl -e 'my ($lib)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/collector-owner.pl"; print Loomy::CollectorOwner::_probe_identity($$,0)->{birth}//"none"' "$REPO/scripts/lib")"
+  b2="$(LANG=C LC_ALL=C perl -e 'my ($lib)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/collector-owner.pl"; print Loomy::CollectorOwner::_probe_identity($$,0)->{birth}//"none"' "$REPO/scripts/lib")"
+  [[ "$b1" == "$b2" && "$b1" != none ]] && ok "F7 the birth string is identical under fr_FR.UTF-8 and C" || ko "F7 birth differs by locale: [$b1] [$b2]"
+else skip "F7 fr_FR.UTF-8 is not installed on this host (environment unit test above covers it)"; fi
+
+# F8: an inherited LOOMY_CLI_PROBE=1 no longer switches the gate off; the library's own probe still skips it
+: >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=0 LOOMY_CLI_PROBE=1)"; [[ "$(gate_calls)" == 1 ]] && ok "F8 an inherited LOOMY_CLI_PROBE=1 still attests a restricted launch" || ko "F8 inherited probe flag skipped the gate (calls=$(gate_calls))"
+: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 _loomy_cli_probing=1 PATH="$WORK/shim:$PATH" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1
+[[ "$(gate_calls)" == 1 ]] && ok "F8 an inherited internal flag is discarded at load" || ko "F8 inherited internal flag honoured"
+: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 PATH="$WORK/shim:$PATH" STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; LOOMY_CLI_PROBE=1 loomy_cli_run local probe user/local-model -- -p ping </dev/null' _ "$REPO" ) >/dev/null 2>&1 || true
+[[ "$(gate_calls)" == 0 ]] && ok "F8 loomy_cli_run's own model probe stays outside the gate (no content, no side effect)" || ko "F8 probe went through the gate (calls=$(gate_calls))"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

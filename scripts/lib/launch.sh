@@ -85,7 +85,7 @@ loomy_cli_check_message() {
 # (LOOMY_JOURNAL_TASKS=0) asks the supported collector evidence whether a live collector honours that restriction.
 # A launch that does not restrict task text needs no attestation and never spawns the helper. A decision of
 # "admitted" is remembered for this process only (plain, never exported or inherited variable).
-unset _LOOMY_CLI_ADMITTED
+unset _LOOMY_CLI_ADMITTED _loomy_cli_probing
 # Prints one explicit "<token> <reason>" line for every outcome (admitted, skip, hold, refused). A missing line, an
 # unknown token, a crashed helper or an unreachable library folder is a hold: a restricted launch never fails open.
 _loomy_cli_admission() {
@@ -106,7 +106,9 @@ _loomy_cli_admission() {
 loomy_cli_admit() {
   local answer decision root="${ROOT:-}"
   [[ "${LOOMY_JOURNAL_TASKS:-1}" == 0 ]] || return 0
-  [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]] || return 0
+  # Only loomy_cli_run, for its own bounded model probe, sets this plain (never exported or inherited) flag: an inherited
+  # LOOMY_CLI_PROBE=1 must not switch the gate off for a real bridge launch.
+  [[ "${_loomy_cli_probing:-0}" != 1 ]] || return 0
   [[ -n "$root" ]] || root="$(ai_project_root 2>/dev/null || true)"
   [[ "${_LOOMY_CLI_ADMITTED:-}" != "$root" || -z "$root" ]] || return 0
   answer="$(_loomy_cli_admission)"
@@ -249,6 +251,7 @@ _loomy_cli_exec() {
 loomy_cli_run() (
   local tool="$1" role="$2" model="$3" rc=0 root id body started child="" stream_file=""
   shift 3; [[ "${1:-}" == -- ]] || return 2; shift
+  local _loomy_cli_probing=0; [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]] || _loomy_cli_probing=1
   loomy_cli_check "$tool" "$role" "$model" || return $?
   if [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]]; then
     local arg pending=0 found=0 desktop=0

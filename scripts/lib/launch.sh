@@ -252,7 +252,7 @@ _loomy_cli_exec() {
 loomy_cli_run() (
   local tool="$1" role="$2" model="$3" rc=0 root id body started child="" stream_file=""
   shift 3; [[ "${1:-}" == -- ]] || return 2; shift
-  local _loomy_cli_probing=0; [[ "${LOOMY_CLI_PROBE:-0}" != 1 ]] || _loomy_cli_probing=1
+  local _loomy_cli_probing="${_loomy_cli_probing:-0}"   # set only by _ai_probe_run; never derived from the environment
   # An admission holds for one launch: a chained session (relay, handover) or a later launch from the same shell is attested
   # again, because a watch may have been opened in between.
   _LOOMY_CLI_ADMITTED=""

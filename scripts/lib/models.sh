@@ -844,6 +844,9 @@ _ai_probe_run() {
   local tool="$1"
   shift
   _loomy_launch_load
+  # The one place that may mark a launch as a bounded model probe (no content, no side effect): a plain function-scoped
+  # variable, never the inherited LOOMY_CLI_PROBE, so an environment cannot switch the content admission off.
+  local _loomy_cli_probing=1
   LOOMY_CLI_PROBE=1 loomy_cli_run "$tool" probe "" -- "$@"
 }
 

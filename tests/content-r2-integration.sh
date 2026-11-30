@@ -211,8 +211,14 @@ else skip "F7 fr_FR.UTF-8 is not installed on this host (environment unit test a
 : >"$SHIM_LOG"; rc="$(gate LOOMY_JOURNAL_TASKS=0 LOOMY_CLI_PROBE=1)"; [[ "$(gate_calls)" == 1 ]] && ok "F8 an inherited LOOMY_CLI_PROBE=1 still attests a restricted launch" || ko "F8 inherited probe flag skipped the gate (calls=$(gate_calls))"
 : >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 _loomy_cli_probing=1 PATH="$WORK/shim:$PATH" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_admit' _ "$REPO" ) >/dev/null 2>&1
 [[ "$(gate_calls)" == 1 ]] && ok "F8 an inherited internal flag is discarded at load" || ko "F8 inherited internal flag honoured"
-: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 PATH="$WORK/shim:$PATH" STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; LOOMY_CLI_PROBE=1 loomy_cli_run local probe user/local-model -- -p ping </dev/null' _ "$REPO" ) >/dev/null 2>&1 || true
-[[ "$(gate_calls)" == 0 ]] && ok "F8 loomy_cli_run's own model probe stays outside the gate (no content, no side effect)" || ko "F8 probe went through the gate (calls=$(gate_calls))"
+# the library's own probe (_ai_probe_run) stays outside the gate; the same call with only the environment variable does not
+: >"$SHIM_LOG"; ( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 PATH="$WORK/shim:$PATH" STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/models.sh"; _ai_probe_run local -p ping </dev/null' _ "$REPO" ) >/dev/null 2>&1 || true
+[[ "$(gate_calls)" == 0 ]] && ok "F8 the library's own model probe (_ai_probe_run) stays outside the gate (no content, no side effect)" || ko "F8 probe went through the gate (calls=$(gate_calls))"
+collector unrestricted || ko "G5 fixture collector"
+before="$(starts)"; rc=0
+( cd "$proj" && ROOT="$proj" LOOMY_JOURNAL_TASKS=0 LOOMY_CLI_PROBE=1 _loomy_cli_probing=1 STUB_START_FILE="$STARTS" bash -c 'source "$1/scripts/lib/launch.sh"; loomy_cli_run local documenter user/local-model -- -p R2_CANARY_TASK </dev/null' _ "$REPO" ) >/dev/null 2>&1 || rc=$?
+[[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "G5/W1 an inherited LOOMY_CLI_PROBE=1 (and an inherited internal flag) through loomy_cli_run is refused under a live unrestricted collector, provider counter unchanged" || ko "G5/W1 inherited probe flag bypassed the gate (rc=$rc starts+=$(( $(starts) - before )))"
+stop_collector
 
 # V4: the real bridge scripts, stub providers, a foreign collector that records task text, TASKS=0
 printf -- '---\nai_mode: SOLO\nai_lead: codex\nbudget: equilibre\n---\n' >"$proj/.loomy/brief.md"

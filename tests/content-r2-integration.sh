@@ -279,6 +279,14 @@ rc=0; wait "$G2" || rc=$?
 [[ "$rc" == 76 && "$(starts)" == "$before" ]] && ok "G2 the second chained launch is refused once a TASKS=1 watch opened after the first admission" || ko "G2 chained launch (rc=$rc starts+=$(( $(starts) - before )))"
 stop_collector
 
+# G4: a requester with LOOMY_JOURNAL=0 only inspects: no election, no record or lock file written
+g4="$WORK/g4"; new_project "$g4"; before="$(manifest "$g4")"
+r="$(LOOMY_JOURNAL=0 perl -e '
+  my ($lib,$root)=@ARGV; require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
+  print Loomy::CollectorContent::launch_gate($root)' "$REPO/scripts/lib" "$g4")"
+[[ "$(manifest "$g4")" == "$before" ]] && ok "G4 with the requester's journal off the gate writes nothing under .loomy (inspect only)" || ko "G4 files written under LOOMY_JOURNAL=0"
+[[ "$r" == admitted* ]] && ok "G4 and still decides (admitted: nobody collects here)" || ko "G4 decision under LOOMY_JOURNAL=0: $r"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

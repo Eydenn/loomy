@@ -270,11 +270,14 @@ sub launch_gate {
     my ($root)=@_;
     require Cwd; $root=Cwd::abs_path($root)//$root;
     # The requester's LOOMY_JOURNAL says nothing about the project's policy: inspect without it, never elect when it is off.
+    my $requester_off=(($ENV{LOOMY_JOURNAL}//'1') eq '0') ? 1 : 0;
     local $ENV{LOOMY_JOURNAL}; delete $ENV{LOOMY_JOURNAL};
     my @all; my $nearest;
     my $request=request_for($root);
     if (!$request) { $nearest={decision=>'skip',reason=>'no-identity'} }
     elsif (!$request->{journal_enabled}) { $nearest={decision=>'skip',reason=>'journal-off'} }
+    # A requester that turned its own journal off writes nothing: it only reads the evidence (no election, no record write).
+    elsif ($requester_off) { $nearest=_retrying(sub {_decide_ancestor($root,$request)}) }
     else { $nearest=_retrying(sub {_decide_nearest($root,$request)}) }
     push @all,$nearest;
     # Whatever the nearest decision was (no identity or journal off included), a collector of an enclosing project can own

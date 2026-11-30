@@ -212,6 +212,8 @@ sub _command_probe {
         after_fork_child();
         require POSIX;
         open STDERR,'>','/dev/null' or POSIX::_exit(1);
+        # Month and day names must not depend on the user's locale: a localized lstart would change the birth string.
+        $ENV{LC_ALL}='C'; $ENV{LANG}='C'; delete @ENV{qw(LANGUAGE LC_TIME LC_CTYPE)};
         exec {$command[0]} @command or POSIX::_exit(1);
     }
     _cloexec($h);

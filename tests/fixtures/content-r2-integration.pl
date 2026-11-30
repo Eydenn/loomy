@@ -26,7 +26,7 @@ if ($cmd eq 'collector') {
     my ($root,$mode,$ready)=@ARGV; $root=Cwd::abs_path($root); my $linger; ($mode,$linger)=($1,$2) if $mode =~ /\A([a-z-]+):([0-9]+)\z/;   # MODE:MS = release by itself after MS milliseconds
     require "$lib/runtime-paths.pl"; require "$lib/content-policy.pl"; require "$lib/collector-owner.pl"; require "$lib/collector-content.pl";
     my $ctx=Loomy::RuntimePaths::resolve($root); my $logs="$ctx->{root}/.loomy/logs";
-    my $a=Loomy::CollectorOwner::try_acquire($ctx,'fixture-collector',1); die "collector slot not owned\n" unless ($a->{status}//'') eq 'owned';
+    my $a=Loomy::CollectorOwner::try_acquire($ctx,$ENV{FIX_BUILD}//'fixture-collector',1); die "collector slot not owned\n" unless ($a->{status}//'') eq 'owned';
     my $request=Loomy::CollectorContent::request_for($root) or die "no request\n";
     my $facts=Loomy::CollectorOwner::inspect($ctx); my $rec=$facts->{record} // {};
     if ($mode eq 'restricted' || $mode eq 'unrestricted') {

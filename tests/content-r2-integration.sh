@@ -287,6 +287,22 @@ r="$(LOOMY_JOURNAL=0 perl -e '
 [[ "$(manifest "$g4")" == "$before" ]] && ok "G4 with the requester's journal off the gate writes nothing under .loomy (inspect only)" || ko "G4 files written under LOOMY_JOURNAL=0"
 [[ "$r" == admitted* ]] && ok "G4 and still decides (admitted: nobody collects here)" || ko "G4 decision under LOOMY_JOURNAL=0: $r"
 
+# G6/W2: ancestor holds name the enclosing project; a launcher's transient holder never reads as a watch; 8 parallel launches
+CROOT="$outer"; collector none || ko "G6 enclosing claimless collector did not start"
+rc="$(nested_launch)"; err="$(cat "$WORK/nested.err")"
+{ [[ "$rc" == 76 ]] && [[ "$err" == *"enclosing project outer has a collector that cannot confirm"* ]]; } && ok "G6 an enclosing project's claimless collector holds the launch and the message names that project" || ko "G6 enclosing message (rc=$rc): $err"
+stop_collector; unset CROOT
+FIX_BUILD=launch-admission collector none || ko "W2 transient-build holder did not start"
+rc="$(gate LOOMY_JOURNAL_TASKS=0)"
+{ [[ "$rc" == 76 ]] && grep -q "could not be confirmed" "$WORK/gate.err" && ! grep -qi "watch" "$WORK/gate.err"; } && ok "W2 a holder whose record is another launcher's election gets the generic wording, never a watch" || ko "W2 transient wording (rc=$rc): $(cat "$WORK/gate.err")"
+stop_collector
+pids=()
+for i in 1 2 3 4 5 6 7 8; do ( s0="$(perl -MTime::HiRes=time -e 'print time')"; r="$(gate LOOMY_JOURNAL_TASKS=0)"; perl -MTime::HiRes=time -e 'printf "%s %.3f\n",$ARGV[0],time-$ARGV[1]' "$r" "$s0" >"$WORK/par8.$i" ) & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || true; done
+bad=0; max=0; for i in 1 2 3 4 5 6 7 8; do read -r r lat <"$WORK/par8.$i"; [[ "$r" == 0 ]] || bad=$((bad+1)); max="$(perl -e 'print $ARGV[0]>$ARGV[1]?$ARGV[0]:$ARGV[1]' "$max" "$lat")"; done
+[[ "$bad" == 0 ]] && ok "W2 eight parallel restricted launches with no watch are all admitted (max latency ${max}s)" || ko "W2 $bad of 8 parallel launches were held"
+echo "# W2 max latency of 8 parallel restricted launches: ${max}s"
+
 # ------------------------------------------------------------------ F1: the restriction reaches every spawned watch and inner lead
 start_lib() {   # <code>: runs code with the start library loaded (no app, no provider)
   ( cd "$proj" && bash -c 'source "$1/scripts/lib/models.sh"; source "$1/scripts/lib/config.sh"; source "$1/scripts/lib/ui.sh"; ROOT="$2"; SCRIPT_DIR="$1/scripts"; source "$1/scripts/loomy-start.sh" --open-library; eval "$3"' _ "$REPO" "$proj" "$1" )

@@ -218,11 +218,16 @@ sub recheck {
 # within moments: a hold is retried a bounded number of times (3 x 150 ms) before it stands. A refusal is never retried.
 sub _retrying {
     my ($code)=@_; require Time::HiRes; my $d;
-    for my $try (0..3) {
-        $d=$code->(); last unless ref($d) eq 'HASH' && $d->{decision} eq 'hold' && $try<3;
-        Time::HiRes::sleep(0.15);
+    for my $try (0..5) {
+        $d=$code->(); last unless ref($d) eq 'HASH' && $d->{decision} eq 'hold' && $try<5;
+        Time::HiRes::sleep(0.10+rand(0.15));    # jitter: parallel launchers must not collide again in lockstep
     }
     return $d;
+}
+# A holder whose LOCK record names another launcher's transient election is passing through, not a watch.
+sub _transient_holder {
+    my ($context)=@_; my $f=eval {Loomy::CollectorOwner::inspect($context)};
+    return ref($f) eq 'HASH' && ref($f->{record}) eq 'HASH' && ($f->{record}{build}//'') eq 'launch-admission' ? 1 : 0;
 }
 sub _decide_nearest {
     my ($root,$request)=@_;
@@ -236,20 +241,29 @@ sub _decide_nearest {
     }
     my $d=admit($request,$attestation);
     eval {release($guard,$context)} if $guard;
+    $d={%$d,reason=>'transient-holder'} if $d->{decision} eq 'hold' && ref($context) eq 'HASH' && _transient_holder($context);
     return $d;
 }
 # An enclosing project's collector can own this cwd by path prefix (its roots contain nested folders). It is only read, never
-# elected: no collector there (no lock yet, or free) is fine, a live one must carry a claim at least as restrictive.
+# elected: no collector there (no lock yet, or free) is fine, a live one must carry a claim at least as restrictive. A hold
+# carries its own reason ("enclosing:...") and the project's folder name, so the message can name it.
 sub _decide_ancestor {
-    my ($root,$request)=@_;
+    my ($root,$request,$nearest)=@_;
     my $context=eval {Loomy::RuntimePaths::resolve($root)};
-    return admit($request,undef) unless ref($context) eq 'HASH';
-    my $facts=eval {Loomy::CollectorOwner::inspect($context)};
-    return {decision=>'admitted',reason=>'no-collector'} if ref($facts) eq 'HASH' && ($facts->{status}//'') eq 'unavailable' && ($facts->{reason}//'') =~ /\A(?:missing-runtime|free|disabled)\z/;
-    return admit($request,eval {attest($request,$context)});
+    my $d;
+    if (ref($context) ne 'HASH') { $d=admit($request,undef) }
+    else {
+        my $facts=eval {Loomy::CollectorOwner::inspect($context)};
+        if (ref($facts) eq 'HASH' && ($facts->{status}//'') eq 'unavailable' && ($facts->{reason}//'') =~ /\A(?:missing-runtime|free|disabled)\z/) { $d={decision=>'admitted',reason=>'no-collector'} }
+        else { $d=admit($request,eval {attest($request,$context)}) }
+        if ($d->{decision} eq 'hold') { $d={%$d,reason=>'transient-holder'} if _transient_holder($context) }
+    }
+    if (!$nearest && $d->{decision} ne 'admitted' && $d->{reason} ne 'transient-holder') {
+        my ($name)=$root =~ m{([^/]+)\z}; $name=undef unless defined $name && $name =~ /\A[A-Za-z0-9._-]{1,60}\z/;
+        $d={%$d,reason=>"enclosing:$d->{reason}",(defined $name ? (name=>$name) : ())};
+    }
+    return $d;
 }
-# Enclosing projects that have a runtime, resolved to their owner (a registered worktree's .loomy or .loomy/logs is a link to
-# the main project's). A link that cannot be resolved to an owner is returned as {unresolved=>1}: unknown, never skipped.
 sub _enclosing {
     my ($root,$own)=@_; my $home=$ENV{HOME}; $home=Cwd::abs_path($home)//$home if defined $home && length $home;
     my (@out,%seen); my $dir=$root;
@@ -277,20 +291,20 @@ sub launch_gate {
     if (!$request) { $nearest={decision=>'skip',reason=>'no-identity'} }
     elsif (!$request->{journal_enabled}) { $nearest={decision=>'skip',reason=>'journal-off'} }
     # A requester that turned its own journal off writes nothing: it only reads the evidence (no election, no record write).
-    elsif ($requester_off) { $nearest=_retrying(sub {_decide_ancestor($root,$request)}) }
+    elsif ($requester_off) { $nearest=_retrying(sub {_decide_ancestor($root,$request,1)}) }
     else { $nearest=_retrying(sub {_decide_nearest($root,$request)}) }
     push @all,$nearest;
     # Whatever the nearest decision was (no identity or journal off included), a collector of an enclosing project can own
     # this folder by path prefix.
     my $own=eval {Loomy::RuntimePaths::resolve($root)}; $own=ref($own) eq 'HASH' ? $own->{root} : undef;
     for my $outer (_enclosing($root,$own)) {
-        if ($outer->{unresolved}) { push @all,{decision=>'hold',reason=>'ancestor-unresolved'}; next }
+        if ($outer->{unresolved}) { push @all,{decision=>'hold',reason=>'enclosing:unresolved'}; next }
         my $r=request_for($outer->{root}) or next;      # no identity there: no claim can exist for it
         next unless $r->{journal_enabled};
         push @all,_retrying(sub {_decide_ancestor($outer->{root},$r)});
     }
     my %rank=(skip=>0,admitted=>0,hold=>1,refused=>2);
     my ($worst)=sort {$rank{$b->{decision}}<=>$rank{$a->{decision}}} @all;
-    return "$worst->{decision} $worst->{reason}";
+    return "$worst->{decision} $worst->{reason}".(defined $worst->{name} ? " $worst->{name}" : "");
 }
 1;

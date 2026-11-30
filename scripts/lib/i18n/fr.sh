@@ -2704,5 +2704,6 @@ _t_fr() {
     'Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.') _T='Lancement suspendu : une veille en cours ne peut pas confirmer le réglage du texte des tâches. Fermez-la, puis réessayez.' ;;
     'The app cannot inherit LOOMY_JOURNAL_TASKS=0') _T='L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0' ;;
     'Launch held: the task-text setting could not be confirmed. Retry in a moment.') _T='Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessayez dans un instant.' ;;
+    'Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.') _T='Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Fermez sa veille, puis réessayez.' ;;
   esac
 }

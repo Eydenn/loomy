@@ -2,7 +2,7 @@
 # R2 real-check regression: a provider authentication failure (the Claude envelope with is_error true,
 # subtype "success", terminal_reason api_error) and a non-ASCII success, through the bridge with a stub
 # claude, in English and French, with and without a .loomy folder. No provider, no quota.
-# shellcheck disable=SC2016
+# shellcheck disable=SC2016,SC1112
 set -uo pipefail
 umask 077
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -54,7 +54,7 @@ for mode in bare loomy; do
     label="auth failure $lang/$mode"
     project "auth-$lang-$mode" "$mode"
     [[ "$mode" != loomy ]] || test_content_grant "$REPO" "$P" >/dev/null
-    export STUB_CLAUDE_RAW="$(cat "$ENVELOPE")" STUB_CLAUDE_RAW_EXIT=1
+    STUB_CLAUDE_RAW="$(cat "$ENVELOPE")"; export STUB_CLAUDE_RAW; export STUB_CLAUDE_RAW_EXIT=1
     run "$lang"
     unset STUB_CLAUDE_RAW STUB_CLAUDE_RAW_EXIT
     expect "$label: exit status as on main" 1 "$RC"

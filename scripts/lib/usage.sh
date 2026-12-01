@@ -557,6 +557,8 @@ ai_delegate_memory_record() {
 }
 ai_delegate_memory_record_stdin() {
   local state="$1" reset="${2:-0}" input="${3:-stdin}" argument="${4:-}" metadata ref format="${FORMAT_JSON:-}" ended
+  # A folder without .loomy has no private store to record into: drain the capture silently, never report a content failure.
+  local sink=save; [[ -d "$ROOT/.loomy" ]] || sink=discard
   ended="$(date +%s)"; [[ "$state" != running ]] || ended=0
   metadata="$(printf '%s\0' "$DELEG_ID" "$ROLE" "$MODEL" "$EFFORT" "$SANDBOX" "$state" "$STARTED" "$ended" "$reset" "${CHANGED:-0}" "$format" "${LABEL_JSON:-}${TASK_REF_JSON:-}" \
     | perl -MJSON::PP -0777 -ne '
@@ -581,7 +583,7 @@ ai_delegate_memory_record_stdin() {
         ' "$argument" || exit 1
       else cat || exit 1; fi
       printf '\0%s\0' "${RESUME_DESCRIPTOR:-}"
-    } | _lm_backend save "$ROOT" "$$")"; then
+    } | if [[ "$sink" == save ]]; then _lm_backend save "$ROOT" "$$"; else cat >/dev/null; fi)"; then
     MEMORY_RESULT_REF="$ref"
   else
     MEMORY_RESULT_REF=""

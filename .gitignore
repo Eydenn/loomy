@@ -81,3 +81,4 @@ node_modules/
 .loomy/**/*.tmp/
 .loomy/**/*.tmp.*/
 # <<< Loomy
+__pycache__/

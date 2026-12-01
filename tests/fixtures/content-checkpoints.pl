@@ -414,4 +414,18 @@ my $structural=sub {"$_[0]/.loomy/logs/structural-v1/codex-native.idx"};
     my %sig=map {($_->{emitted_activity}=>1)} grep {defined $_->{emitted_activity}} values %{$l->{files}};
     ok((grep {/:done:a2\z/} keys %sig) && (grep {/:interrupted:a2\z/} keys %sig),'activity: and in the emitted-activity signature');
 }
+{
+    # The checkpoint-context memo never accepts an invalid context because a valid one was seen just before.
+    my $pid='p'.('a' x 64);
+    my $try=sub { eval {Loomy::ContentPolicy::_checkpoint_context($_[0]);1} ? 1 : 0 };
+    for my $case (
+        [{policy_generation=>undef},'an undef policy generation'],
+        [{policy_generation=>'-'},'a "-" policy generation'],
+    ) {
+        ok($try->({project_id=>$pid,source_roots=>[],workspace_roots=>[]}),'context memo: the valid context is accepted');
+        ok(!$try->({project_id=>$pid,source_roots=>[],workspace_roots=>[],%{$case->[0]}}),"context memo: $case->[1] is still refused after a valid context");
+    }
+    ok($try->({project_id=>$pid,source_roots=>['/a'],workspace_roots=>['/b']}),'context memo: valid roots accepted');
+    ok(!$try->({project_id=>$pid,source_roots=>["/a\0/b"],workspace_roots=>[]}),'context memo: a root holding NUL is refused, never matched to /a + /b');
+}
 done_testing();

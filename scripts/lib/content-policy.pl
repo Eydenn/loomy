@@ -1202,8 +1202,11 @@ my ($CKPT_CTX_KEY,$CKPT_CTX_OUT);
 sub _checkpoint_context {
     my ($c)=@_;
     if (ref($c) eq 'HASH' && !grep({!/\A(?:project_id|source_roots|workspace_roots|policy_generation)\z/} keys %$c) && defined($c->{project_id}) && !ref($c->{project_id}) && ref($c->{source_roots}) eq 'ARRAY' && ref($c->{workspace_roots}) eq 'ARRAY'
-        && !grep {!defined($_) || ref($_)} @{$c->{source_roots}},@{$c->{workspace_roots}}) {
-        my $key=join("\0",$c->{project_id},$c->{policy_generation}//'-',scalar(@{$c->{source_roots}}),@{$c->{source_roots}},@{$c->{workspace_roots}});
+        && !grep({!defined($_) || ref($_)} @{$c->{source_roots}},@{$c->{workspace_roots}})
+        && (!exists($c->{policy_generation}) || (defined($c->{policy_generation}) && !ref($c->{policy_generation})))) {
+        # Length-prefixed parts: no two different contexts share a key (a root holding NUL, an absent vs '-' generation).
+        my $key=join('',map {length($_).':'.$_.';'} $c->{project_id},(exists($c->{policy_generation}) ? 'g'.$c->{policy_generation} : 'none'),
+            scalar(@{$c->{source_roots}}),@{$c->{source_roots}},@{$c->{workspace_roots}});
         return $CKPT_CTX_OUT if defined($CKPT_CTX_KEY) && $CKPT_CTX_KEY eq $key;
         my $out=_checkpoint_context_validated($c); ($CKPT_CTX_KEY,$CKPT_CTX_OUT)=($key,$out); return $out;
     }

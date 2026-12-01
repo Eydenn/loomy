@@ -97,6 +97,9 @@ sub content_input {
 }
 sub content_signature {
     my ($w,$type,$value)=@_;
+    # A start flag or a stored digest is already its own signature (ContentPolicy::_signature returns it unchanged): skip the
+    # decode attempt that can only fail.
+    return $value if defined($value) && !ref($value) && ($value eq '1' || $value =~ /\Asha256:[0-9a-f]{64}\z/);
     my $body=ref($value) eq 'HASH' ? $value : eval {decode_fast($value)};
     $value=content_input($body) if ref($body) eq 'HASH';
     return Loomy::ContentPolicy::_signature($type,$value,$w->{policy}{project_id});

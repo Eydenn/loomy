@@ -1196,7 +1196,20 @@ sub _checkpoint_decode_path {
     return $decoded;
 }
 sub _checkpoint_path {return _checkpoint_decode_path($_[0]) ? 1 : 0}
+# The validated context of the last call is reused while its content is unchanged (a save signs and projects many entries
+# under one context); the cached result is read-only for every caller.
+my ($CKPT_CTX_KEY,$CKPT_CTX_OUT);
 sub _checkpoint_context {
+    my ($c)=@_;
+    if (ref($c) eq 'HASH' && !grep({!/\A(?:project_id|source_roots|workspace_roots|policy_generation)\z/} keys %$c) && defined($c->{project_id}) && !ref($c->{project_id}) && ref($c->{source_roots}) eq 'ARRAY' && ref($c->{workspace_roots}) eq 'ARRAY'
+        && !grep {!defined($_) || ref($_)} @{$c->{source_roots}},@{$c->{workspace_roots}}) {
+        my $key=join("\0",$c->{project_id},$c->{policy_generation}//'-',scalar(@{$c->{source_roots}}),@{$c->{source_roots}},@{$c->{workspace_roots}});
+        return $CKPT_CTX_OUT if defined($CKPT_CTX_KEY) && $CKPT_CTX_KEY eq $key;
+        my $out=_checkpoint_context_validated($c); ($CKPT_CTX_KEY,$CKPT_CTX_OUT)=($key,$out); return $out;
+    }
+    return _checkpoint_context_validated($c);
+}
+sub _checkpoint_context_validated {
     my ($c)=@_; _checkpoint_fail() unless ref($c) eq 'HASH'
         && !grep {!/\A(?:project_id|source_roots|workspace_roots|policy_generation)\z/} keys %$c;
     _checkpoint_fail() unless _scalar($c->{project_id}) && $c->{project_id} =~ /\Ap[0-9a-f]{64}\z/;
@@ -1216,13 +1229,14 @@ sub _checkpoint_context {
 # Every scalar the projection emits is normalised by its schema type: numbers for uint/epoch/flag/versions, strings (never a
 # number that merely looks like one) for every other primitive. A type-only difference in the input therefore never changes
 # the projected output, the stored bytes or the in-process entry fingerprint (which may conflate 5 and "5").
+my %CHECKPOINT_NUMERIC=map {$_=>1} qw(uint epoch flag container_version protocol_two reference_version);
 sub _checkpoint_primitive {
-    my $r=_checkpoint_primitive_raw(@_); my $t=$_[0];
+    my $r=&_checkpoint_primitive_raw; my $t=$_[0];   # &-call: the argument list is passed on, not copied
     return $r if !defined($r) || ref($r);
     # A fresh scalar: a number that was ever interpolated into a string would otherwise be encoded as a string by JSON::XS.
     # '' is the raw primitive's 'unknown' for epoch: keep it, never turn it into 0.
     return $r if $r eq '';
-    return 0+$r if $t =~ /\A(?:uint|epoch|flag|container_version|protocol_two|reference_version)\z/;
+    return 0+$r if $CHECKPOINT_NUMERIC{$t};
     return "$r";
 }
 sub _checkpoint_primitive_raw {

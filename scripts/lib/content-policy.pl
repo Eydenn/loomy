@@ -32,6 +32,9 @@ my $MAX_GENERATION = 9007199254740991;
 # Structural hooks usually handle ASCII identities and no display text. Load the
 # Unicode codec only for labels, legacy excerpts, UI or Unicode project names.
 sub _encode_utf8 { require Encode; return Encode::encode('UTF-8',$_[0]) }
+# The UTF-8 bytes of a string for hashing/measuring. A character string that is pure ASCII (every decoded JSON value is flagged,
+# whatever it holds) is its own byte string: the codec (about 2 ms of CPU to load) is needed only for real non-ASCII text.
+sub _bytes { return $_[0] unless utf8::is_utf8($_[0]) && $_[0] =~ /[^\x00-\x7f]/; return _encode_utf8($_[0]) }
 sub _decode_utf8 {
     my ($bytes,$strict)=@_; require Encode;
     return Encode::decode('UTF-8',$bytes,$strict ? Encode::FB_CROAK() : 0);
@@ -177,7 +180,7 @@ sub _identity_ignorable {
 # The identity a reader or writer would derive while no project-id file exists.
 sub _derived_id {
     my ($root)=@_;
-    my $id='p'.sha256_hex(utf8::is_utf8($root) ? _encode_utf8($root) : $root);
+    my $id='p'.sha256_hex(_bytes($root));
     # A project may already have moved since the path-based writer ran.
     # Only a private, schema-valid local label record can supply its old ID.
     my $old=eval {(sub {
@@ -1002,7 +1005,7 @@ sub _value {
         # tokens (including Explore) and opaque IDs stable on a second projection.
         # Unvalidated custom names get a project-scoped identity, never prose.
         return $v if _id($v) || $v =~ /\Asha256:[0-9a-f]{64}\z/;
-        return 'sha256:'.sha256_hex($project."\0".(utf8::is_utf8($v) ? _encode_utf8($v) : $v));
+        return 'sha256:'.sha256_hex($project."\0"._bytes($v));
     }
     if ($kind==10) {
         die "invalid structural value\n" unless $v eq '' || $v =~ /\A(?:model|effort|sandbox|family|tool|profile)(?:,(?:model|effort|sandbox|family|tool|profile))*\z/;
@@ -1304,7 +1307,7 @@ sub _checkpoint_structural_signature {
     _checkpoint_fail() if $strict || $depth>16;
     my $body=$v;
     if (_scalar($v)) {
-        _checkpoint_fail() if length(utf8::is_utf8($v) ? _encode_utf8($v) : $v)>65536;
+        _checkpoint_fail() if length(_bytes($v))>65536;
         $body=eval {$JSON->decode($v)}; _checkpoint_fail() if $@;
     }
     my $fields=_allow()->{"$type/checkpoint_value"};

@@ -14,7 +14,6 @@ use Cwd qw(abs_path);
 use IO::Handle;
 use POSIX ();
 use Time::HiRes ();
-use Storable ();
 
 our ($CORE_MAX,$SHARD_MAX,$SHARDS_MAX,$TOTAL_MAX,$LEGACY_MAX)=(2097152,262144,64,16777216,33554432);
 # Test seam (set from Perl by tests only): {write=>'short'|'enospc'|'eio', flush=>1, sync=>1, rename=>1,
@@ -219,6 +218,7 @@ my (%SIG_MEMO,$SIG_N,%MAP_MEMO,$MAP_N,$MAP_CTX);
 # normalises every scalar by schema type, so a type-only difference that either encoder might conflate cannot change output.
 sub _fp {
     my ($js,$v)=@_; return $js->encode($v) if ref($js) eq 'JSON::XS';
+    require Storable;   # loaded only on hosts without JSON::XS (about 2 ms of CPU a process otherwise)
     local $Storable::canonical=1; return Storable::nfreeze($v);
 }
 my %PROJECT_MAPS=map {$_=>1} qw(files seen sessions owners owner_leads root_snapshots);   # sent is memoised after its digest conversion
@@ -247,7 +247,12 @@ sub _seed_memo {
     (%MAP_MEMO,$MAP_N)=(); $MAP_CTX=$key; my $js=_json();
     for my $name (keys %PROJECT_MAPS,'sent') {
         next unless ref($s->{$name}) eq 'HASH';
-        for my $k (keys %{$s->{$name}}) {my $v=$s->{$name}{$k}; my $f=ref($v) ? _fp($js,$v) : defined($v) ? do {my $c=$v; "s$c"} : 'u'; $MAP_MEMO{$name}{$k}=[$f,$v]; $MAP_N++}
+        for my $k (keys %{$s->{$name}}) {
+            my $v=$s->{$name}{$k}; my $f=ref($v) ? _fp($js,$v) : defined($v) ? do {my $c=$v; "s$c"} : 'u'; $MAP_MEMO{$name}{$k}=[$f,$v]; $MAP_N++;
+            # A loaded sent value is already a projected signature (a digest, the start flag or "<time>:<status>"); the projection is
+            # idempotent on them, so a fresh process need not sign every one of them again at its first save.
+            if ($name eq 'sent' && defined($v) && !ref($v) && ($SIG_N//0)<32768) {$SIG_MEMO{"$k\0$v"}=$v; $SIG_N++}
+        }
     }
 }
 sub _project_map {

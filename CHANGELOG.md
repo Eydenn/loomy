@@ -2,7 +2,7 @@
 
 Loomy stays at 0.x until the whole thing has been validated in real conditions. 1.0.0 will come after that validation.
 
-## Unreleased
+## 0.17.11 — 2026-12-01
 
 - Fixed `loomy watch` exiting mid-frame with `bad array subscript` on macOS `/bin/bash` 3.2 when a title has accents or other non-ASCII text (the canvas measurement cache slot could go negative).
 - Per-user folders (consent, private-history companion, caches, quarantine) are now only used under an absolute `XDG_*_HOME`, else `$HOME/.config`, `.cache` or `.local/state`; with neither, nothing is saved and `loomy doctor` names the variable to set. A relative `XDG_CONFIG_HOME` no longer makes Loomy read `./loomy/config` from a project.

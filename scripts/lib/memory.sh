@@ -154,6 +154,7 @@ use strict;
 use warnings;
 use utf8;
 binmode STDOUT, ':encoding(UTF-8)';
+binmode STDERR, ':encoding(UTF-8)';
 use Fcntl qw(:DEFAULT :mode O_NOFOLLOW O_NONBLOCK);
 use JSON::PP ();
 use POSIX qw(strftime);
@@ -636,7 +637,7 @@ if (!$ok) {
     # An unsafe directory is named (absolute path, with the remedy), never reported as a generic failure.
     my ($bad)=$err =~ /\Aunsafe directory: (.+) \(group\/world writable\)\n\z/s;
     if (defined $bad) {
-        my $shown=Loomy::ContentPolicy::display_path($bad); $shown=Loomy::ContentPolicy::_encode_utf8($shown) if utf8::is_utf8($shown);
+        my $shown=Loomy::ContentPolicy::display_path($bad); utf8::decode($shown) unless utf8::is_utf8($shown);
         (my $quoted=$shown) =~ s/'/'\\''/g;
         print STDERR sprintf($message{LM_UNSAFE},$shown,"'$quoted'"),"\n";
     } else {print STDERR "$message{LM_ERROR}\n"}

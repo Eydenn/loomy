@@ -2708,11 +2708,11 @@ Display refused: input exceeds 1 MiB.	Affichage refusé : l’entrée dépasse 1
 Feedback refused: the text could not be escaped safely (over 1 MiB).	Retour refusé : le texte n’a pas pu être échappé de façon sûre (plus de 1 Mio).
 Markdown report refused: existing report has unsafe permissions; fix: chmod g-w,o-w %s	Rapport Markdown refusé : le rapport existant a des permissions non sûres ; correction : chmod g-w,o-w %s
 Existing report permissions tightened to 0600.	Permissions du rapport existant restreintes à 0600.
-Launch refused: a running watch still records task text. Close it, then retry.	Lancement refusé : une veille en cours enregistre encore le texte des tâches. Fermez-la, puis réessayez.
-Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.	Lancement suspendu : une veille en cours ne peut pas confirmer le réglage du texte des tâches. Fermez-la, puis réessayez.
+Launch refused: a running watch still records task text. Close it, then retry.	Lancement refusé : un suivi en direct ouvert enregistre encore le texte des tâches. Ferme-le, puis réessaie.
+Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.	Lancement suspendu : un suivi en direct ouvert ne peut pas confirmer le réglage du texte des tâches. Ferme-le, puis réessaie.
 The app cannot inherit LOOMY_JOURNAL_TASKS=0	L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0
-Launch held: the task-text setting could not be confirmed. Retry in a moment.	Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessayez dans un instant.
-Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.	Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Fermez sa veille, puis réessayez.
+Launch held: the task-text setting could not be confirmed. Retry in a moment.	Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessaie dans un instant.
+Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.	Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Ferme son suivi en direct, puis réessaie.
 private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix	résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor --fix
 Private results not kept: .loomy/logs is not ignored by Git	Résultats privés non conservés : .loomy/logs n’est pas ignoré par Git
 no project identity can be stored yet	aucune identité de projet ne peut encore être enregistrée

@@ -2700,11 +2700,11 @@ _t_fr() {
     'Feedback refused: the text could not be escaped safely (over 1 MiB).') _T='Retour refusé : le texte n’a pas pu être échappé de façon sûre (plus de 1 Mio).' ;;
     'Markdown report refused: existing report has unsafe permissions; fix: chmod g-w,o-w %s') _T='Rapport Markdown refusé : le rapport existant a des permissions non sûres ; correction : chmod g-w,o-w %s' ;;
     'Existing report permissions tightened to 0600.') _T='Permissions du rapport existant restreintes à 0600.' ;;
-    'Launch refused: a running watch still records task text. Close it, then retry.') _T='Lancement refusé : une veille en cours enregistre encore le texte des tâches. Fermez-la, puis réessayez.' ;;
-    'Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.') _T='Lancement suspendu : une veille en cours ne peut pas confirmer le réglage du texte des tâches. Fermez-la, puis réessayez.' ;;
+    'Launch refused: a running watch still records task text. Close it, then retry.') _T='Lancement refusé : un suivi en direct ouvert enregistre encore le texte des tâches. Ferme-le, puis réessaie.' ;;
+    'Launch held: a running watch cannot confirm the task-text setting. Close it, then retry.') _T='Lancement suspendu : un suivi en direct ouvert ne peut pas confirmer le réglage du texte des tâches. Ferme-le, puis réessaie.' ;;
     'The app cannot inherit LOOMY_JOURNAL_TASKS=0') _T='L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0' ;;
-    'Launch held: the task-text setting could not be confirmed. Retry in a moment.') _T='Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessayez dans un instant.' ;;
-    'Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.') _T='Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Fermez sa veille, puis réessayez.' ;;
+    'Launch held: the task-text setting could not be confirmed. Retry in a moment.') _T='Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessaie dans un instant.' ;;
+    'Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.') _T='Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Ferme son suivi en direct, puis réessaie.' ;;
     'private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix') _T='résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor --fix' ;;
     'Private results not kept: .loomy/logs is not ignored by Git') _T='Résultats privés non conservés : .loomy/logs n’est pas ignoré par Git' ;;
     'no project identity can be stored yet') _T='aucune identité de projet ne peut encore être enregistrée' ;;

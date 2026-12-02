@@ -609,7 +609,8 @@ ai_delegate_deliver() {
   DELEGATE_CRITICAL=1
   # FD 4 is the caller's real stdout (saved as FD 3 outside the pipeline); the
   # pipe carries only the bounded ok/size/capture frame.
-  local retain_notice; retain_notice="$(t "private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix")"
+  # Said once per logical delegation: only on the final delivery, never on a handover, pause or credits stop.
+  local retain_notice=""; [[ "$state" != ok ]] || retain_notice="$(t "private result not kept: .loomy/logs is not ignored by Git · run loomy doctor")"
   { LOOMY_RETAIN_NOTICE="$retain_notice" ai_bridge_stream finish "$TMP" "$member" "$option" "$trailer" 4>&3 | ai_delegate_memory_commit_stdin "$state" "$reset" 3>&-
     statuses=("${PIPESTATUS[@]}"); } 3>&1
   (( statuses[0] == 0 && statuses[1] == 0 )) || return 1

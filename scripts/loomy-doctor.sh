@@ -601,6 +601,13 @@ if (( ! COMPACT )) && [[ -f "$ROOT/.loomy/brief.md" ]]; then
       missing_ideal "$(t "history files out of Git")"; p_gaps=$(( p_gaps + 1 ))
     fi
   fi
+  # Private results need a project identity, which is only stored where Git cannot see it as an untracked file: name that
+  # condition (the managed ignore block, written by --fix, is its remedy) instead of leaving results silently unkept.
+  if [[ "$(perl "$SCRIPT_DIR/lib/content-policy.pl" retention "$ROOT" 2>/dev/null </dev/null)" == blocked ]]; then
+    ui_warn "$(t "Private results not kept: .loomy/logs is not ignored by Git")" "$(t "no project identity can be stored yet")"
+    if (( FIX )); then p_gaps=$(( p_gaps + 1 ))
+    else ui_info "$(t "fix: %s" "loomy doctor --fix")"; missing_ideal "$(t "private results kept")"; p_gaps=$(( p_gaps + 1 )); fi
+  fi
   # --fix: what Loomy owns is completed right away (routing documents, role subagents, orchestration rule).
   if (( FIX && (p_gaps || ${#DOCTOR_HOOKS_DONE[@]}) )); then
     # shellcheck source=lib/project.sh

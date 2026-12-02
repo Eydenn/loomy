@@ -2,6 +2,11 @@
 
 Loomy stays at 0.x until the whole thing has been validated in real conditions. 1.0.0 will come after that validation.
 
+## Unreleased
+
+- When a delegation's private result cannot be kept because `.loomy/logs` is not ignored by Git, the bridge now says so once (`private result not kept … · run loomy doctor`) instead of dropping it silently; nothing else changes in what is kept. `loomy doctor` names the cause (no ignore rule, a `!` rule that re-includes `.loomy`, a `.loomy/.gitignore`, an intermediate `.gitignore`, or a linked `.gitignore`), and `loomy doctor --fix` now only writes Loomy's ignore block to `.gitignore`, then re-checks and says what is left to change.
+- French messages for held or refused launches now use the same wording as the rest of Loomy (`suivi en direct`, informal form).
+
 ## 0.17.12 — 2026-12-02
 
 - Native checkpoints and usage cursors now live in a new private folder, `.loomy/logs/structural-v1/`, and hold identities, cursors and approved local locators only (no task or title text). Older checkpoint files are read once and never rewritten. **Downgrading limit:** an older Loomy never reads that folder. After a downgrade it re-reads the cost cursors it knows (`.loomy/logs/usage.idx`, which this build no longer advances), so Claude Code transcripts already counted by this build are counted a second time in `loomy stats` and `loomy report`; upgrading again does not count anything twice. Native session cursors survive a downgrade and the next upgrade without duplicate events. Delete nothing: the old files stay valid for the older version.

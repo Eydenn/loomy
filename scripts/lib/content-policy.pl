@@ -511,7 +511,7 @@ sub policy_snapshot {return _snapshot_read($_[0],$_[1]//'strict')->{policy}}
 # created. Never exposes content.
 sub retention_blocked {
     my ($root)=@_; return '' unless defined $root;
-    my $r=eval {Loomy::RuntimePaths::resolve($root,\&_private_group)->{root}}; $r//=abs_path($root);
+    my $r=eval {Loomy::RuntimePaths::resolve($root,\&_private_group)->{root}}; $r//=abs_path($root) unless -l "$root/.loomy";  # an unresolvable linked .loomy is never judged through the link
     return '' unless defined $r && -d "$r/.loomy";
     return '' if -e "$r/.loomy/project-id" || -l "$r/.loomy/project-id";
     return _identity_blocker($r)//'';

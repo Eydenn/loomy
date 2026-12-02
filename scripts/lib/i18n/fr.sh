@@ -2705,5 +2705,9 @@ _t_fr() {
     'The app cannot inherit LOOMY_JOURNAL_TASKS=0') _T='L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0' ;;
     'Launch held: the task-text setting could not be confirmed. Retry in a moment.') _T='Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessayez dans un instant.' ;;
     'Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.') _T='Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Fermez sa veille, puis réessayez.' ;;
+    'private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix') _T='résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor --fix' ;;
+    'Private results not kept: .loomy/logs is not ignored by Git') _T='Résultats privés non conservés : .loomy/logs n’est pas ignoré par Git' ;;
+    'no project identity can be stored yet') _T='aucune identité de projet ne peut encore être enregistrée' ;;
+    'private results kept') _T='résultats privés conservés' ;;
   esac
 }

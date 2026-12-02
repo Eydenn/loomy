@@ -566,8 +566,8 @@ cat >>"$WORK/provider-env.sh" <<'ENVHOOK'
 _t3_provider_env() {
 _test_core_enter "$@"
 case "$0" in
-  */tests/stubs/codex) [[ "${1:-}" != exec ]] || printf '%s|%s\n' "${LOOMY_RESUME_DESCRIPTOR+set}" "${LOOMY_FAILOVER_FROM+set}" >>"$STUB_ENV_FILE" ;;
-  */tests/stubs/claude) case " $* " in *' -p '*) printf '%s|%s\n' "${LOOMY_RESUME_DESCRIPTOR+set}" "${LOOMY_FAILOVER_FROM+set}" >>"$STUB_ENV_FILE" ;; esac ;;
+  */tests/stubs/codex) [[ "${1:-}" != exec ]] || printf '%s|%s\n' "${LOOMY_RESUME_DESCRIPTOR+set}" "${LOOMY_FAILOVER_FROM+set}" >>"$T3_PROVIDER_ENV_FILE" ;;
+  */tests/stubs/claude) case " $* " in *' -p '*) printf '%s|%s\n' "${LOOMY_RESUME_DESCRIPTOR+set}" "${LOOMY_FAILOVER_FROM+set}" >>"$T3_PROVIDER_ENV_FILE" ;; esac ;;
 esac
 }
 trap 'trap - DEBUG; _t3_provider_env "$@"; unset -f _t3_provider_env _test_core_enter' DEBUG
@@ -575,8 +575,8 @@ ENVHOOK
 for family in codex claude; do
   project "environment-$family"; policy
   from=codex; [[ "$family" != codex ]] || from=claude
-  (cd "$P" && BASH_ENV="$WORK/provider-env.sh" STUB_ENV_FILE="$WORK/env-$family" LOOMY_RESUME_DESCRIPTOR="$valid" LOOMY_FAILOVER_FROM="$from" bash "$REPO/scripts/loomy-delegate-$family.sh" reviewer 'environment fixture') >"$OUT" 2>&1
-  check "$family provider exec does not inherit resume/failover environment" bash -c '[[ -s "$1" ]] && ! grep -q set "$1"' _ "$WORK/env-$family"
+  (cd "$P" && BASH_ENV="$WORK/provider-env.sh" T3_PROVIDER_ENV_FILE="$WORK/env-$family" LOOMY_RESUME_DESCRIPTOR="$valid" LOOMY_FAILOVER_FROM="$from" bash "$REPO/scripts/loomy-delegate-$family.sh" reviewer 'environment fixture') >"$OUT" 2>&1
+  check "$family provider exec does not inherit resume/failover environment" bash -c '[[ -s "$1" ]] && ! grep -qvx "|" "$1"' _ "$WORK/env-$family"
 done
 # The body accounting path must not decode unrelated full bodies.
 project stat-only; policy results_max_records=1

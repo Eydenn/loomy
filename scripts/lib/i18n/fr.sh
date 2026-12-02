@@ -2711,9 +2711,9 @@ _t_fr() {
     'private result not kept: .loomy/logs is not ignored by Git · run loomy doctor') _T='résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor' ;;
     'Still not ignored by Git') _T='Toujours pas ignoré par Git' ;;
     'Private results can now be kept') _T='Les résultats privés pourront être conservés' ;;
-    'managed ignore block written') _T='bloc d’ignore géré écrit' ;;
+    'managed ignore block written') _T='bloc Loomy ajouté au .gitignore' ;;
     'A ! rule in .gitignore re-includes .loomy: remove it') _T='Une règle ! de .gitignore réinclut .loomy : supprime-la' ;;
-    '.loomy/.gitignore overrides the ignore block: remove it') _T='.loomy/.gitignore prend le pas sur le bloc d’ignore : supprime-le' ;;
+    '.loomy/.gitignore overrides the ignore block: remove it') _T='.loomy/.gitignore annule le bloc Loomy du .gitignore : supprime-le' ;;
     'A nested .gitignore may re-include .loomy: remove it or ignore .loomy there') _T='Un .gitignore intermédiaire peut réinclure .loomy : supprime-le ou ignore .loomy dedans' ;;
     '.gitignore is a symlink, Loomy does not edit it: add .loomy/ to its target') _T='.gitignore est un lien symbolique, Loomy ne le modifie pas : ajoute .loomy/ à sa cible' ;;
     'Add .loomy/ to .gitignore') _T='Ajoute .loomy/ au .gitignore' ;;

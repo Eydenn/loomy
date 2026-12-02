@@ -21,6 +21,16 @@ source "$SCRIPT_DIR/lib/repair.sh"
 source "$SCRIPT_DIR/lib/hooks.sh"
 # shellcheck source=lib/project.sh
 source "$SCRIPT_DIR/lib/project.sh"
+# What stops the managed ignore block from being enough (reason from content-policy.pl retention).
+doctor_retention_why() {
+  case "$1" in
+    negation) t "A ! rule in .gitignore re-includes .loomy: remove it" ;;
+    loomy-gitignore) t ".loomy/.gitignore overrides the ignore block: remove it" ;;
+    nested) t "A nested .gitignore may re-include .loomy: remove it or ignore .loomy there" ;;
+    linked) t ".gitignore is a symlink, Loomy does not edit it: add .loomy/ to its target" ;;
+    *) t "Add .loomy/ to .gitignore" ;;
+  esac
+}
 # shellcheck source=lib/privacy.sh
 source "$SCRIPT_DIR/lib/privacy.sh"
 
@@ -602,11 +612,19 @@ if (( ! COMPACT )) && [[ -f "$ROOT/.loomy/brief.md" ]]; then
     fi
   fi
   # Private results need a project identity, which is only stored where Git cannot see it as an untracked file: name that
-  # condition (the managed ignore block, written by --fix, is its remedy) instead of leaving results silently unkept.
-  if [[ "$(perl "$SCRIPT_DIR/lib/content-policy.pl" retention "$ROOT" 2>/dev/null </dev/null)" == blocked ]]; then
+  # condition (only when a private-results grant is on) and what to change, instead of leaving results silently unkept.
+  p_ret="$(perl "$SCRIPT_DIR/lib/content-policy.pl" retention "$ROOT" 2>/dev/null </dev/null)"
+  if [[ "$p_ret" == "blocked "* ]]; then
     ui_warn "$(t "Private results not kept: .loomy/logs is not ignored by Git")" "$(t "no project identity can be stored yet")"
-    if (( FIX )); then p_gaps=$(( p_gaps + 1 ))
-    else ui_info "$(t "fix: %s" "loomy doctor --fix")"; missing_ideal "$(t "private results kept")"; p_gaps=$(( p_gaps + 1 )); fi
+    if (( FIX )); then
+      loomy_gitignore_sync "$ROOT"   # only the managed ignore block, not the whole project repair
+      p_ret="$(perl "$SCRIPT_DIR/lib/content-policy.pl" retention "$ROOT" 2>/dev/null </dev/null)"
+      if [[ "$p_ret" == "blocked "* ]]; then ui_warn "$(t "Still not ignored by Git")" "$(doctor_retention_why "${p_ret#blocked }")"
+      else ui_ok "$(t "Private results can now be kept")" "$(t "managed ignore block written")"; fi
+    else
+      [[ "${p_ret#blocked }" == missing ]] || ui_info "$(doctor_retention_why "${p_ret#blocked }")"
+      ui_info "$(t "fix: %s" "loomy doctor --fix")"; missing_ideal "$(t "private results kept")"
+    fi
   fi
   # --fix: what Loomy owns is completed right away (routing documents, role subagents, orchestration rule).
   if (( FIX && (p_gaps || ${#DOCTOR_HOOKS_DONE[@]}) )); then

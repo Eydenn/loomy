@@ -1029,7 +1029,9 @@ sub finish {
     _fail() if $member ne 'none' && !$envelope && $status->{provider_status}!=0;
     my $lib=abs_path(__FILE__); $lib =~ s{/[^/]+$}{/content-policy.pl}; require $lib;
     my $p=Loomy::ContentPolicy::policy_snapshot($ctx->{meta}{root}); my $capture='';
+    my $capture_kept=0;
     if (($p->{identity_state}//'') eq 'present' && $p->{valid} && ($p->{private_results}//'off') eq 'on') {
+        $capture_kept=1;
         my $limit=$p->{results_max_record_bytes};
         _fail() unless defined($limit) && $limit =~ /\A[1-9][0-9]*\z/ && $limit<=$CAPTURE_LIMIT;
         my $h=_open_member($ctx,'result',0); my $left=$limit+1;
@@ -1052,6 +1054,15 @@ sub finish {
     if (defined($trailer) && length($trailer)) {
         # Diagnostics that follow the answer on stderr (e.g. the changed-file list), after checked delivery.
         my $h=_open_member($ctx,$trailer,0); _read_stream($h,0,\*STDERR); _finish_member($ctx,$trailer,$h);
+    }
+    # The private result was wanted (grant on) but cannot be kept because the runtime folder is not ignored by Git, so no
+    # project identity can be pinned: say so once, with the remedy. Retention itself is unchanged; no content is shown.
+    if (!$capture_kept && length($ENV{LOOMY_RETAIN_NOTICE}//'')) {
+        my $notice=eval {
+            my $root=$ctx->{meta}{root}; my $e=Loomy::ContentPolicy::effective_policy($root);
+            ($e->{private_results}//'off') eq 'on' && Loomy::ContentPolicy::retention_blocked($root) ? $ENV{LOOMY_RETAIN_NOTICE} : '';
+        } // '';
+        print STDERR "$notice\n" if length $notice;
     }
     # Delivery is done: from here a signal waits until the scratch is gone and the frame is written.
     my $old=_block_signals();

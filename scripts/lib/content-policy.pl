@@ -501,6 +501,15 @@ sub _snapshot_read {
     return {policy=>$p,stored=>$stored,value=>$value};
 }
 sub policy_snapshot {return _snapshot_read($_[0],$_[1]//'strict')->{policy}}
+# True when this project's private results cannot be retained only because the runtime folder is not ignored by Git:
+# no project identity is pinned yet and none can be (a writer pins it only where it cannot show up as an untracked
+# file). Read-only: no identity, lock or store is created. Never exposes content.
+sub retention_blocked {
+    my ($root)=@_; return 0 unless defined $root;
+    my $r=abs_path($root); return 0 unless defined $r && -d "$r/.loomy" && !-l "$r/.loomy";
+    return 0 if -e "$r/.loomy/project-id" || -l "$r/.loomy/project-id";
+    return _identity_ignorable($r) ? 0 : 1;
+}
 
 # Explicit output selection is narrower than journal compatibility. Consume an
 # existing same-project grant only; a flag/environment never persists consent.
@@ -1479,6 +1488,7 @@ sub _cli {
         if ($p->{unverified}) {_say('UNVERIFIED'); return}
         _say('HINT') if !$p->{grant_prompt_version} || $p->{label_sources} eq 'none'; return;
     }
+    if ($cmd eq 'retention') {print retention_blocked($root) ? "blocked\n" : "ok\n"; return}
     if ($cmd eq 'show') {
         my $p=effective_policy($root); print $JSON->encode($p),"\n"; return;
     }

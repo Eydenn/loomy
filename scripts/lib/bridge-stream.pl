@@ -1058,10 +1058,7 @@ sub finish {
     # The private result was wanted (grant on) but cannot be kept because the runtime folder is not ignored by Git, so no
     # project identity can be pinned: say so once, with the remedy. Retention itself is unchanged; no content is shown.
     if (!$capture_kept && length($ENV{LOOMY_RETAIN_NOTICE}//'')) {
-        my $notice=eval {
-            my $root=$ctx->{meta}{root}; my $e=Loomy::ContentPolicy::effective_policy($root);
-            ($e->{private_results}//'off') eq 'on' && Loomy::ContentPolicy::retention_blocked($root) ? $ENV{LOOMY_RETAIN_NOTICE} : '';
-        } // '';
+        my $notice=eval {length(Loomy::ContentPolicy::retention_notice_reason($ctx->{meta}{root})) ? $ENV{LOOMY_RETAIN_NOTICE} : ''} // '';
         print STDERR "$notice\n" if length $notice;
     }
     # Delivery is done: from here a signal waits until the scratch is gone and the frame is written.

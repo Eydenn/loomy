@@ -145,11 +145,14 @@ sub _git_exclude_file {
     $gd=$common =~ m{\A/} ? $common : "$gd/$common" if length $common;
     return "$gd/info/exclude";
 }
-sub _identity_ignorable {
+# Why an identity cannot be pinned here, or undef when it can: 'loomy-gitignore' (a .loomy/.gitignore), 'nested' (an
+# intermediate .gitignore, or a parent rule Loomy cannot judge), 'negation' (a "!" rule), 'linked' (the .gitignore is a
+# symlink, which Loomy never edits) or 'missing' (nothing ignores .loomy: the managed block fixes that).
+sub _identity_blocker {
     my ($root)=@_;
-    return 0 if -e "$root/.loomy/.gitignore" || -l "$root/.loomy/.gitignore";
+    return 'loomy-gitignore' if -e "$root/.loomy/.gitignore" || -l "$root/.loomy/.gitignore";
     my $top=$root; $top =~ s{/[^/]*\z}{} until $top eq '' || -e "$top/.git";
-    return 1 if $top eq ''; # No owning Git work tree (the filesystem root itself is not one).
+    return undef if $top eq ''; # No owning Git work tree (the filesystem root itself is not one).
     my $rel=substr($root,length $top); $rel =~ s{\A/}{};
     my $q=quotemeta($rel); my $ignore=qr{\.loomy(?:/(?:project-id)?)?};
     # Conservative on purpose: an unpinned (path-derived) identity is the safe fallback. A nested .gitignore between the
@@ -157,7 +160,7 @@ sub _identity_ignorable {
     # carries no pattern metacharacter or comment marker.
     if ($top ne $root) {
         my $d=$root; while (($d =~ s{/[^/]*\z}{}) && length($d) > length($top)) {
-            return 0 if -e "$d/.gitignore" || -l "$d/.gitignore";
+            return 'nested' if -e "$d/.gitignore" || -l "$d/.gitignore";
         }
     }
     my $anchored=length($rel) ? qr{\A(?:/?$q/$ignore|\.loomy/?)\z} : qr{\A/?$ignore\z};
@@ -168,15 +171,16 @@ sub _identity_ignorable {
     for my $src (@sources) {
         my ($f,$re,$parent)=@$src; my $t=_ignore_text($f); next unless length $t;
         for my $line (split /\n/,$t) {
-            return 0 if $line =~ /\A!/; # Any negation, whatever it names (globs such as !* included).
+            return 'negation' if $line =~ /\A!/; # Any negation, whatever it names (globs such as !* included).
             my $l=$line; $l =~ s/ +\z//;
             if ($l =~ $re) {$found=1; $parent_found=1 if $parent}
         }
     }
-    return 0 unless $found;
-    return 0 if $parent_found && ($rel !~ m{\A[A-Za-z0-9._/-]+\z} || grep {/\A#/} split m{/},$rel);
-    return 1;
+    unless ($found) {return -l "$root/.gitignore" || ($top ne $root && -l "$top/.gitignore") ? 'linked' : 'missing'}
+    return 'nested' if $parent_found && ($rel !~ m{\A[A-Za-z0-9._/-]+\z} || grep {/\A#/} split m{/},$rel);
+    return undef;
 }
+sub _identity_ignorable {return defined(_identity_blocker($_[0])) ? 0 : 1}
 # The identity a reader or writer would derive while no project-id file exists.
 sub _derived_id {
     my ($root)=@_;
@@ -501,14 +505,21 @@ sub _snapshot_read {
     return {policy=>$p,stored=>$stored,value=>$value};
 }
 sub policy_snapshot {return _snapshot_read($_[0],$_[1]//'strict')->{policy}}
-# True when this project's private results cannot be retained only because the runtime folder is not ignored by Git:
-# no project identity is pinned yet and none can be (a writer pins it only where it cannot show up as an untracked
-# file). Read-only: no identity, lock or store is created. Never exposes content.
+# The reason private results cannot be retained only because the runtime folder is not ignored by Git (see
+# _identity_blocker), or '' when nothing blocks: no project identity is pinned yet and none can be. Judged on the owner
+# project (a linked .loomy or an aliased worktree logs resolves to its owner). Read-only: no identity, lock or store is
+# created. Never exposes content.
 sub retention_blocked {
-    my ($root)=@_; return 0 unless defined $root;
-    my $r=abs_path($root); return 0 unless defined $r && -d "$r/.loomy" && !-l "$r/.loomy";
-    return 0 if -e "$r/.loomy/project-id" || -l "$r/.loomy/project-id";
-    return _identity_ignorable($r) ? 0 : 1;
+    my ($root)=@_; return '' unless defined $root;
+    my $r=eval {Loomy::RuntimePaths::resolve($root,\&_private_group)->{root}}; $r//=abs_path($root);
+    return '' unless defined $r && -d "$r/.loomy";
+    return '' if -e "$r/.loomy/project-id" || -l "$r/.loomy/project-id";
+    return _identity_blocker($r)//'';
+}
+# The same, only when a private-results grant is on (otherwise nothing is lost, so nothing is said).
+sub retention_notice_reason {
+    my ($root)=@_; my $e=eval {effective_policy($root)}; return '' unless $e && ($e->{private_results}//'off') eq 'on';
+    return retention_blocked($root);
 }
 
 # Explicit output selection is narrower than journal compatibility. Consume an
@@ -1488,7 +1499,8 @@ sub _cli {
         if ($p->{unverified}) {_say('UNVERIFIED'); return}
         _say('HINT') if !$p->{grant_prompt_version} || $p->{label_sources} eq 'none'; return;
     }
-    if ($cmd eq 'retention') {print retention_blocked($root) ? "blocked\n" : "ok\n"; return}
+    if ($cmd eq 'retention') {my $why=retention_notice_reason($root); print length($why) ? "blocked $why\n" : "ok\n"; return}
+    if ($cmd eq 'retention-cause') {my $why=retention_blocked($root); print length($why) ? "blocked $why\n" : "ok\n"; return}
     if ($cmd eq 'show') {
         my $p=effective_policy($root); print $JSON->encode($p),"\n"; return;
     }

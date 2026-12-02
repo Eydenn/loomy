@@ -46,8 +46,8 @@ run() { # <lang> : the bridge in $P; results in $WORK/out and $WORK/err
 stored() { cat "$P"/.loomy/memory/private-results-v1/[!.]*.json 2>/dev/null | perl -MJSON::PP -MEncode=encode -ne 'print encode("UTF-8",decode_json($_)->{result}//"")'; }
 printf 'STATUS: done\nSUMMARY: kept answer\nFINDINGS:\n- none\nNEXT: rien' >"$WORK/answer.txt"
 export STUB_RESULT_FILE="$WORK/answer.txt"
-notice_en='private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix'
-notice_fr='résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor --fix'
+notice_en='private result not kept: .loomy/logs is not ignored by Git · run loomy doctor'
+notice_fr='résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor'
 for lang in en fr; do
   notice="$notice_en"; [[ "$lang" == en ]] || notice="$notice_fr"
   # Not ignored: the notice, once, no content; retention unchanged (the result stays empty, as before).
@@ -76,12 +76,57 @@ for lang in en fr; do
   expect "bare/$lang: no notice" 0 "$(count_of "$WORK/err" "$notice")"
   expect "bare/$lang: no .loomy created" 0 "$([[ -e "$P/.loomy" ]] && echo 1 || echo 0)"
 done
-# --fix writes the managed ignore block: the remedy the notice names works.
+# --fix writes only the managed ignore block: the remedy the notice names works, without the whole project repair.
 project fix open; test_content_grant "$REPO" "$P" >/dev/null
+mkdir -p "$P/.loomy/docs"   # no other project gap: the repair would not run, so any repair artefact is this fix's doing
 export LOOMY_LANG=en LOOMY_UI_LANG=en
 ( cd "$P" && bash "$REPO/scripts/loomy-doctor.sh" --fix --root "$P" >"$WORK/doc" 2>&1 ) || true
 if grep -q '\.loomy/logs' "$P/.gitignore" 2>/dev/null; then ok "fix: managed ignore block written"; else ko "fix: managed ignore block written"; fi
+expect "fix: says private results can now be kept" 1 "$(count_of "$WORK/doc" 'Private results can now be kept')"
+expect "fix: no project repair artefact (STATE.md)" 0 "$([[ -e "$P/.loomy/memory/STATE.md" ]] && echo 1 || echo 0)"
 ( cd "$P" && bash "$REPO/scripts/loomy-doctor.sh" --root "$P" >"$WORK/doc" 2>&1 ) || true
 expect "fix: doctor no longer names it" 0 "$(count_of "$WORK/doc" 'Private results not kept')"
+# Causes the managed block cannot clear: --fix must say what remains, never claim success; the bridge says "run loomy doctor".
+check_cause() { # <name> <text expected in doctor after --fix>
+  run en
+  expect "$1: bridge notice once (run loomy doctor)" 1 "$(count_of "$WORK/err" 'not ignored by Git · run loomy doctor$')"
+  ( cd "$P" && bash "$REPO/scripts/loomy-doctor.sh" --fix --root "$P" >"$WORK/doc" 2>&1 ) || true
+  expect "$1: --fix names what remains" 1 "$(count_of "$WORK/doc" "$2")"
+  expect "$1: --fix does not claim success" 0 "$(count_of "$WORK/doc" 'Private results can now be kept')"
+}
+project neg open; printf '!keep.txt\n' >"$P/.gitignore"; test_content_grant "$REPO" "$P" >/dev/null
+check_cause negation 'A ! rule in .gitignore re-includes .loomy: remove it'
+project loomyig open; test_content_grant "$REPO" "$P" >/dev/null; printf '*\n' >"$P/.loomy/.gitignore"
+check_cause ".loomy/.gitignore" '.loomy/.gitignore overrides the ignore block: remove it'
+N="$WORK/nest"; mkdir -p "$N/sub"; git -C "$N" init -q .; printf 'x\n' >"$N/sub/.gitignore"
+P="$N/sub/proj"; mkdir -p "$P/.loomy/logs"; chmod 0755 "$P/.loomy"; chmod 0700 "$P/.loomy/logs"
+printf '%s\n' '---' 'ai_mode: SOLO' 'ai_lead: codex' 'budget: equilibre' '---' >"$P/.loomy/brief.md"; test_content_grant "$REPO" "$P" >/dev/null
+check_cause "nested .gitignore" 'A nested .gitignore may re-include .loomy: remove it or ignore .loomy there'
+project linked open; test_content_grant "$REPO" "$P" >/dev/null; printf '.loomy/\n' >"$WORK/real-ignore"; ln -s "$WORK/real-ignore" "$P/.gitignore"
+check_cause "symlinked .gitignore" '.gitignore is a symlink, Loomy does not edit it: add .loomy/ to its target'
+# Without a private-results grant nothing is lost: no doctor warning, no notice.
+project nogrant open
+run en
+expect "no grant: no notice" 0 "$(count_of "$WORK/err" 'not ignored by Git')"
+( cd "$P" && bash "$REPO/scripts/loomy-doctor.sh" --root "$P" >"$WORK/doc" 2>&1 ) || true
+expect "no grant: no doctor warning" 0 "$(count_of "$WORK/doc" 'Private results not kept')"
+# A failover (handed_over then the destination's final delivery) says it once.
+project failover open; test_content_grant "$REPO" "$P" >/dev/null
+mkdir -p "$CODEX_HOME/sessions"
+printf '{"type":"event_msg","payload":{"rate_limits":{"primary":{"used_percent":20,"window_minutes":10080,"resets_at":%s},"rate_limit_reached_type":null}}}\n' "$(( $(date +%s) + 3600 ))" >"$CODEX_HOME/sessions/r.jsonl"
+printf 'five_hour_pct=100\nfive_hour_reset=%s\n' "$(( $(date +%s) + 3600 ))" >"$XDG_CONFIG_HOME/loomy/claude-limits"
+export LOOMY_LANG=en LOOMY_UI_LANG=en
+( cd "$P" && bash "$REPO/scripts/loomy-delegate-claude.sh" reviewer --model claude-opus-5-5 "model-only request" >"$WORK/out" 2>"$WORK/err" ) || true
+expect "failover: handed over" 1 "$(count_of "$WORK/err" 'handed to codex once')"
+expect "failover: one notice only" 1 "$(count_of "$WORK/err" 'not ignored by Git · run loomy doctor$')"
+rm -f "$XDG_CONFIG_HOME/loomy/claude-limits" "$CODEX_HOME/sessions/r.jsonl"
+# A linked worktree whose .loomy is a link to the owner's: the owner's runtime folder is judged.
+O="$WORK/owner"; mkdir -p "$O"; git -C "$O" init -q . ; git -C "$O" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+mkdir -p "$O/.loomy/logs"; chmod 0755 "$O/.loomy"; chmod 0700 "$O/.loomy/logs"
+printf '%s\n' '---' 'ai_mode: SOLO' 'ai_lead: codex' 'budget: equilibre' '---' >"$O/.loomy/brief.md"
+test_content_grant "$REPO" "$O" >/dev/null
+git -C "$O" worktree add -q "$WORK/wt" -b wt >/dev/null 2>&1; ln -s "$O/.loomy" "$WORK/wt/.loomy"
+verdict="$(perl -e 'require shift; print Loomy::ContentPolicy::retention_blocked(shift),"\n"' "$REPO/scripts/lib/content-policy.pl" "$WORK/wt" 2>&1)"
+expect "linked .loomy: the owner's not-ignored folder is judged" missing "$verdict"
 printf '# Retain hint cases: %s passed, %s failed\n' "$PASS" "$FAIL"
 (( FAIL == 0 ))

@@ -2713,7 +2713,15 @@ Launch held: a running watch cannot confirm the task-text setting. Close it, the
 The app cannot inherit LOOMY_JOURNAL_TASKS=0	L’app ne peut pas hériter de LOOMY_JOURNAL_TASKS=0
 Launch held: the task-text setting could not be confirmed. Retry in a moment.	Lancement suspendu : le réglage du texte des tâches n’a pas pu être confirmé. Réessaie dans un instant.
 Launch held: the enclosing project %s has a collector that cannot confirm the task-text setting. Close its watch, then retry.	Lancement suspendu : le projet englobant %s a un collecteur qui ne peut pas confirmer le réglage du texte des tâches. Ferme son suivi en direct, puis réessaie.
-private result not kept: .loomy/logs is not ignored by Git · run loomy doctor --fix	résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor --fix
 Private results not kept: .loomy/logs is not ignored by Git	Résultats privés non conservés : .loomy/logs n’est pas ignoré par Git
 no project identity can be stored yet	aucune identité de projet ne peut encore être enregistrée
 private results kept	résultats privés conservés
+private result not kept: .loomy/logs is not ignored by Git · run loomy doctor	résultat privé non conservé : .loomy/logs n’est pas ignoré par Git · lance loomy doctor
+Still not ignored by Git	Toujours pas ignoré par Git
+Private results can now be kept	Les résultats privés pourront être conservés
+managed ignore block written	bloc d’ignore géré écrit
+A ! rule in .gitignore re-includes .loomy: remove it	Une règle ! de .gitignore réinclut .loomy : supprime-la
+.loomy/.gitignore overrides the ignore block: remove it	.loomy/.gitignore prend le pas sur le bloc d’ignore : supprime-le
+A nested .gitignore may re-include .loomy: remove it or ignore .loomy there	Un .gitignore intermédiaire peut réinclure .loomy : supprime-le ou ignore .loomy dedans
+.gitignore is a symlink, Loomy does not edit it: add .loomy/ to its target	.gitignore est un lien symbolique, Loomy ne le modifie pas : ajoute .loomy/ à sa cible
+Add .loomy/ to .gitignore	Ajoute .loomy/ au .gitignore

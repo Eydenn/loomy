@@ -4,6 +4,7 @@ Loomy stays at 0.x until the whole thing has been validated in real conditions. 
 
 ## Unreleased
 
+- Fixed a doubled space after the folder name in the `loomy report` and `loomy stats` banners when the project has no name in its brief (`Report  proj  ·` is `Report  proj ·` again).
 - When a delegation's private result cannot be kept because `.loomy/logs` is not ignored by Git, the bridge now says so once (`private result not kept … · run loomy doctor`) instead of dropping it silently; nothing else changes in what is kept. `loomy doctor` names the cause (no ignore rule, a `!` rule that re-includes `.loomy`, a `.loomy/.gitignore`, an intermediate `.gitignore`, or a linked `.gitignore`), and `loomy doctor --fix` now only writes Loomy's ignore block to `.gitignore`, then re-checks and says what is left to change.
 - French messages for held or refused launches now use the same wording as the rest of Loomy (`suivi en direct`, informal form).
 

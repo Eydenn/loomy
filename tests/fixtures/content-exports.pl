@@ -400,6 +400,21 @@ for my $identity (qw(missing invalid unsafe)) {
   }
 }
 
+# C2: a project without a brief name shows its folder name with a single space on each side, not the trailing LF of
+# basename turned into a second space.
+for my $nameless ('no brief','brief without name') {
+  (my $slug=$nameless)=~s/\W+/-/g; my $r=project("c2-$slug",1); my $dir="c2-$slug";
+  put("$r/.loomy/logs/events.jsonl",lines($legacy));
+  if ($nameless eq 'no brief') {unlink("$r/.loomy/brief.md") or die}
+  else {put("$r/.loomy/brief.md","---\ntype: cli\n---\n")}
+  for my $view (['stats','Statistics'],['report','Report']) {
+    my ($cmd,$title)=@$view; my ($s,$out,$e)=cli($cmd,$r); $out.=$e;   # the human view writes to stderr
+    is($s,0,"$nameless: loomy $cmd runs") or diag $e;
+    like($out,qr/\Q$title\E  \Q$dir\E \xc2\xb7 /,"$nameless: loomy $cmd shows the folder name with a single space before the separator");
+    unlike($out,qr/\Q$dir\E  /,"$nameless: loomy $cmd has no doubled space after the folder name");
+  }
+}
+
 # One-off consent is in memory and pinned to this identity and generation.
 # The production guard/confirmation are replaced only in this fixture scope.
 require $helper;

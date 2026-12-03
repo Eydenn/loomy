@@ -57,7 +57,7 @@ report_field() {
 project_name() {
   local name
   name="$(report_field "$1/.loomy/brief.md" name 2>/dev/null | safe_display)" || name=""
-  if [[ -n "$name" ]]; then printf '%s' "$name"; else basename "$1" | safe_display; fi
+  if [[ -n "$name" ]]; then printf '%s' "$name"; else printf '%s' "$(basename "$1")" | safe_display; fi   # no trailing LF: display would turn it into a space
 }
 report_phase() {
   case "$1" in

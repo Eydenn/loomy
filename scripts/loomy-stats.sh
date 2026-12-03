@@ -178,7 +178,7 @@ money() {   # money <amount> <on plan: 0|1|2>: real cost, or "≈ API value" whe
 }
 dur_label() { _ui_dur $(( ${1:-0} * 1000 )); printf '%s' "$UI_DUR"; }
 
-[[ -n "$NAME" ]] || NAME="$(basename "$ROOT" | perl "$SCRIPT_DIR/lib/content-export.pl" display)"
+[[ -n "$NAME" ]] || NAME="$(printf '%s' "$(basename "$ROOT")" | perl "$SCRIPT_DIR/lib/content-export.pl" display)"
 ui_banner "$(t "Statistics")" "$NAME · ${SINCE:+$(t "since %s" "$SINCE") · }$DISPLAY_ROOT"
 (( NATIVE == 0 )) || ui_info "$(t 'native usage unknown') · $(t '%s finished' "$NATIVE")"
 

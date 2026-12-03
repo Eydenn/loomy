@@ -400,6 +400,43 @@ for my $identity (qw(missing invalid unsafe)) {
   }
 }
 
+# C1: the terminal views of a fresh project (no identity and/or no journal yet) print the empty report and exit 0, as before
+# the export identity existed, and write nothing. The identity is still required by every export form and whenever a
+# journal exists; --md keeps refusing fail-closed.
+{
+  for my $state (['no identity, no logs',0,0],['identity, no logs',1,0],['no identity, empty logs',0,1],['identity, empty logs',1,1]) {
+    my ($name,$identity,$empty_logs)=@$state; (my $slug=$name)=~s/\W+/-/g; my $r=project("fresh-$slug",$identity);
+    File::Path::remove_tree("$r/.loomy/logs"); make_path("$r/.loomy/logs",{mode=>0700}) if $empty_logs;
+    for my $view (['report','Report','Rapport'],['stats','Statistics','Statistiques']) {
+      my ($cmd,$en,$fr)=@$view;
+      my ($s,$out,$e)=readonly("$name: loomy $cmd",$r,sub {cli($cmd,$r)}); $out.=$e;
+      is($s,0,"$name: loomy $cmd exits 0") or diag $e;
+      like($out,qr/\Q$en\E  PRIVATE_NAME_CANARY \xc2\xb7 /,"$name: loomy $cmd prints its banner");
+      unlike($out,qr/Read-only policy unavailable|Export failed/,"$name: loomy $cmd shows no identity or journal refusal");
+      ($s,$out,$e)=readonly("$name: French loomy $cmd",$r,sub {command('',{LOOMY_LANG=>'fr',LOOMY_UI_LANG=>'fr'},'/bin/bash',"$repo/scripts/loomy-$cmd.sh",'--root',$r)}); $out.=$e;
+      is($s,0,"$name: French loomy $cmd exits 0") or diag $e;
+      like($out,qr/\Q$fr\E  PRIVATE_NAME_CANARY \xc2\xb7 /,"$name: French loomy $cmd prints its banner");
+    }
+    ok(!-e "$r/.loomy/project-id" || $identity,"$name: no identity is created") ;
+    ok(!-e "$r/.loomy/logs/content-policy.conf" && !-e "$r/docs","$name: no policy and no Markdown are created");
+    # The Markdown export needs the identity and a readable journal: unchanged refusals (an identity with an empty
+    # logs folder was always exported, so it is not part of this check).
+    next if $identity && $empty_logs;
+    my ($ms,$mo,$me)=readonly("$name: Markdown",$r,sub {cli('report',$r,'--md',"$r/docs/reports")});
+    is($ms>>8,1,"$name: Markdown export still refuses");
+    like($me,$identity ? qr/\AExport failed: journal could not be read safely\.\n\z/
+      : qr/\ARead-only policy unavailable: missing or invalid project identity\.\n\z/,"$name: Markdown export keeps its own refusal");
+    ok(!-e "$r/docs","$name: Markdown export writes nothing");
+  }
+  # A journal that exists is never read without a valid identity.
+  my $journal=project('fresh-journal-no-identity',0); put("$journal/.loomy/logs/events.jsonl",lines($legacy));
+  for my $cmd (qw(report stats)) {
+    my ($s,$out,$e)=cli($cmd,$journal);
+    is($s>>8,1,"journal without identity: loomy $cmd still refuses");
+    like($e,qr/Read-only policy unavailable/,"journal without identity: loomy $cmd keeps its message");
+  }
+}
+
 # C2: a project without a brief name shows its folder name with a single space on each side, not the trailing LF of
 # basename turned into a second space.
 for my $nameless ('no brief','brief without name') {

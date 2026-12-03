@@ -8,6 +8,15 @@
 
 ai_journal_file() { echo "$1/.loomy/logs/events.jsonl"; }
 
+# ai_journal_unwritten <root>: true when no journal can exist yet (no .loomy/logs, or an empty real folder). The terminal
+# views have nothing to read then, so they need no project identity; a journal that exists is always read through the
+# identity-checked projection.
+ai_journal_unwritten() {
+  local d="$1/.loomy/logs"
+  [[ ! -e "$d" && ! -L "$d" ]] && return 0
+  [[ -d "$d" && ! -L "$d" && -z "$(ls -A "$d" 2>/dev/null)" ]]
+}
+
 ai_journal_enabled() {
   [[ "${LOOMY_JOURNAL:-1}" != "0" && -d "$1/.loomy" ]]
 }

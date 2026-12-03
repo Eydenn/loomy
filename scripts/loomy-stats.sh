@@ -54,7 +54,8 @@ DISPLAY_ROOT="$(printf '%s' "${ROOT/#$HOME/~}" | perl "$SCRIPT_DIR/lib/content-e
 # Aggregate the same canonical lifecycle as before, after validating every old
 # or new record through the independent structural export boundary.
 stats_events() {
-  perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT" | ai_journal_canonical
+  # No journal yet (fresh project): nothing to read, so no identity is needed for this terminal view.
+  if ai_journal_unwritten "$ROOT"; then :; else perl "$SCRIPT_DIR/lib/content-export.pl" history "$ROOT"; fi | ai_journal_canonical
 }
 
 # One pass over the log: every figure the report needs, as tagged lines.

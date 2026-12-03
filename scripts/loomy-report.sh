@@ -73,7 +73,8 @@ report_project_id() { perl "$SCRIPT_DIR/lib/content-export.pl" report-id "$1" ||
 # forcing validation/projection, independently of any legacy journal grant.
 metrics() {
   local r="$1" project_id phase tasks=0 tdone=0 audits=0 reviews=0 f st
-  project_id="$(report_project_id "$r")" || return 1
+  # The derived project label is only used by --md and --all. The plain terminal view of one project needs no identity.
+  if (( ALL || MD )); then project_id="$(report_project_id "$r")" || return 1; fi
   phase="$(report_field "$r/.loomy/state" phase)" || return 1
   phase="$(report_phase "$phase")"
   for f in "$r"/.loomy/tasks/*.md; do
@@ -83,7 +84,7 @@ metrics() {
   done
   for f in "$r"/.loomy/audits/*/; do [[ -d "$f" ]] && audits=$(( audits + 1 )); done
   for f in "$r"/.loomy/reviews/*.md; do [[ -f "$f" ]] && reviews=$(( reviews + 1 )); done
-  perl "$SCRIPT_DIR/lib/content-export.pl" history "$r" | ai_journal_canonical | awk -v project_id="$project_id" -v phase="$phase" -v tasks="$tasks" -v tdone="$tdone" -v audits="$audits" -v reviews="$reviews" '
+  { if (( ! ALL && ! MD )) && ai_journal_unwritten "$r"; then :; else perl "$SCRIPT_DIR/lib/content-export.pl" history "$r"; fi; } | ai_journal_canonical | awk -v project_id="$project_id" -v phase="$phase" -v tasks="$tasks" -v tdone="$tdone" -v audits="$audits" -v reviews="$reviews" '
     function field(k,   v) { if (match($0, "\"" k "\":\"[^\"]*\"")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", v); sub("\"$", "", v); return v } return "" }
     function num(k,   v) { if (match($0, "\"" k "\":[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?")) { v = substr($0, RSTART, RLENGTH); sub("^\"" k "\":", "", v); return v + 0 } return 0 }
     { ts = field("ts"); if (ts != "") { if (first == "") first = ts; last = ts } }

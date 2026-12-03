@@ -441,6 +441,28 @@ for my $identity (qw(missing invalid unsafe)) {
     }
     chmod(0700,"$r/.loomy/logs") or die;
   }
+  # An unsafe or unreachable .loomy is never taken for a fresh project; fresh cases (absent, empty 0700/0500 logs) stay exit 0.
+  for my $case (['unsafe .loomy 0777 without logs',0777,1],['unsearchable .loomy 0600',0600,0]) {
+    my ($name,$mode,$unsafe)=@$case; (my $slug=$name)=~s/\W+/-/g; my $r=project("fresh-$slug",1);
+    File::Path::remove_tree("$r/.loomy/logs") if $unsafe; chmod($mode,"$r/.loomy") or die;
+    for my $cmd (qw(report stats)) {
+      my ($s,$out,$e)=cli($cmd,$r);
+      is($s>>8,1,"$name: loomy $cmd refuses with exit 1");
+      like($e,$unsafe ? qr/\Aunsafe directory: .+ \(group\/world writable\)\nFix: chmod g-w,o-w /
+        : $cmd eq 'stats' ? qr/\ANo Loomy project here: run loomy init\.\n\z/
+        : qr/\ARead-only policy unavailable: missing or invalid project identity\.\n\z/,"$name: loomy $cmd keeps its refusal");
+      is($out,'',"$name: loomy $cmd prints no report");
+    }
+    chmod(0700,"$r/.loomy") or die;
+  }
+  for my $mode (0700,0500) {
+    my $r=project(sprintf("fresh-empty-logs-%04o",$mode),1); File::Path::remove_tree("$r/.loomy/logs"); make_path("$r/.loomy/logs",{mode=>0700});
+    chmod($mode,"$r/.loomy/logs") or die;
+    for my $cmd (qw(report stats)) {
+      my ($s,undef,$e)=cli($cmd,$r); is($s,0,sprintf("empty logs mode %04o: loomy %s exits 0",$mode,$cmd)) or diag $e;
+    }
+    chmod(0700,"$r/.loomy/logs") or die;
+  }
   # A journal that exists is never read without a valid identity.
   my $journal=project('fresh-journal-no-identity',0); put("$journal/.loomy/logs/events.jsonl",lines($legacy));
   for my $cmd (qw(report stats)) {

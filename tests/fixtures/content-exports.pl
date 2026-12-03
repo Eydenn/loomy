@@ -368,6 +368,38 @@ for my $identity (qw(missing invalid unsafe)) {
   ok(!-e "$r/docs" && !-e "$r/.loomy/logs/content-policy.conf","$identity plain report creates neither Markdown nor policy");
 }
 
+# C3: every invalid-identity state ends with the same explicit exit status (1, as every other Loomy refusal), never a
+# leaked errno (25, 60 or 255); the messages are unchanged, in English and in French.
+{
+  my $fr_message="Politique en lecture seule indisponible : identité du projet absente ou invalide.";
+  my %make=(
+    missing=>sub {},
+    empty=>sub {put("$_[0]/.loomy/project-id","")},
+    short=>sub {put("$_[0]/.loomy/project-id","pabc\n")},
+    'no newline'=>sub {put("$_[0]/.loomy/project-id",$project_id)},
+    'mode 0644'=>sub {put("$_[0]/.loomy/project-id","$project_id\n",0644)},
+    symlink=>sub {put("$_[0]-real-id","$project_id\n"); symlink("$_[0]-real-id","$_[0]/.loomy/project-id") or die},
+    hardlink=>sub {put("$_[0]/.loomy/project-id","$project_id\n"); link("$_[0]/.loomy/project-id","$_[0]-second-link") or die},
+    directory=>sub {mkdir("$_[0]/.loomy/project-id") or die},
+    'unsafe .loomy'=>sub {put("$_[0]/.loomy/project-id","$project_id\n"); chmod(0777,"$_[0]/.loomy") or die},
+  );
+  for my $state (sort keys %make) {
+    (my $slug=$state)=~s/\W+/-/g; my $r=project("exit-identity-$slug",0);
+    put("$r/.loomy/logs/events.jsonl",lines($legacy)); $make{$state}->($r);
+    for my $view (['log','--raw'],['log','--csv'],['stats'],['report'],['report','--md',"$work/exit-md-$slug"]) {
+      my ($s,$out,$e)=cli($view->[0],$r,@{$view}[1..$#$view]);
+      is($s>>8,1,"$state identity: loomy @{[join ' ',@$view]} exits 1 (explicit status, no leaked errno)");
+      like($e,$state eq 'unsafe .loomy' ? qr/\Aunsafe directory: .+ \(group\/world writable\)\n/
+        : qr/\ARead-only policy unavailable: missing or invalid project identity\.\n\z/,"$state identity: message kept");
+      is($out,'',"$state identity: nothing on stdout");
+    }
+    next if $state eq 'unsafe .loomy';
+    my ($s,undef,$e)=command('',{LOOMY_LANG=>'fr',LOOMY_UI_LANG=>'fr'},'/bin/bash',"$repo/scripts/loomy-log.sh",'--root',$r,'--raw');
+    is($s>>8,1,"$state identity: French refusal exits 1");
+    is($e,encode("UTF-8","$fr_message\n"),"$state identity: French message kept");
+  }
+}
+
 # One-off consent is in memory and pinned to this identity and generation.
 # The production guard/confirmation are replaced only in this fixture scope.
 require $helper;

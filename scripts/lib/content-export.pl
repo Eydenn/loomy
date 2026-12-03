@@ -23,8 +23,9 @@ my $INPUT_LIMIT=1048576;  # display/escape/preview stdin cap
 sub message {
     my ($key,$fallback)=@_; return ($ENV{"LOOMY_EXPORT_$key"}//$fallback)."\n";
 }
+our $IDENTITY_REFUSED=0;   # set when the refusal is the identity one: the command line then exits 1, never a leaked errno
 sub unavailable {
-    my ($root)=@_;
+    my ($root)=@_; $IDENTITY_REFUSED=1;
     # An unsafe (e.g. group-writable legacy) directory reads as a missing identity: name it with its remedy instead.
     if (defined $root) {
         my $probe=eval {Loomy::ContentPolicy::_context($root,0); 1} ? '' : $@;
@@ -508,5 +509,15 @@ sub main {
     else {die "invalid content export command\n"}
     close STDOUT or read_failed(); return 0;
 }
-unless (caller) {exit(main(@ARGV))}
+unless (caller) {
+    # Every invalid-identity state (missing, empty, short, unsafe, linked, unsafe .loomy) exits 1, the status of
+    # every other Loomy refusal. Any other failure keeps perl's own status.
+    my $rc=eval {main(@ARGV)};
+    if (!defined $rc) {
+        my $error=$@; $error='' unless defined $error;
+        if ($IDENTITY_REFUSED) {print STDERR $error; exit 1}
+        die $error;
+    }
+    exit($rc);
+}
 1;

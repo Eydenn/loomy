@@ -417,7 +417,7 @@ for my $identity (qw(missing invalid unsafe)) {
       is($s,0,"$name: French loomy $cmd exits 0") or diag $e;
       like($out,qr/\Q$fr\E  PRIVATE_NAME_CANARY \xc2\xb7 /,"$name: French loomy $cmd prints its banner");
     }
-    ok(!-e "$r/.loomy/project-id" || $identity,"$name: no identity is created") ;
+    is(-e "$r/.loomy/project-id" ? 1 : 0,$identity ? 1 : 0,"$name: no identity is created or removed");
     ok(!-e "$r/.loomy/logs/content-policy.conf" && !-e "$r/docs","$name: no policy and no Markdown are created");
     # The Markdown export needs the identity and a readable journal: unchanged refusals (an identity with an empty
     # logs folder was always exported, so it is not part of this check).
@@ -427,6 +427,19 @@ for my $identity (qw(missing invalid unsafe)) {
     like($me,$identity ? qr/\AExport failed: journal could not be read safely\.\n\z/
       : qr/\ARead-only policy unavailable: missing or invalid project identity\.\n\z/,"$name: Markdown export keeps its own refusal");
     ok(!-e "$r/docs","$name: Markdown export writes nothing");
+  }
+  # An unlistable logs folder holding a journal is never taken for an empty one (fail closed).
+  for my $mode (0300,0000) {
+    my $identity=$mode==0000; my $r=project(sprintf("fresh-unlistable-%04o",$mode),$identity);
+    put("$r/.loomy/logs/events.jsonl",lines($legacy)); chmod($mode,"$r/.loomy/logs") or die;
+    for my $cmd (qw(report stats)) {
+      my ($s,$out,$e)=cli($cmd,$r);
+      is($s>>8,1,sprintf("logs mode %04o: loomy %s refuses with exit 1",$mode,$cmd));
+      # The policy snapshot cannot list the folder, so even a valid identity ends in the identity refusal.
+      like($e,qr/\ARead-only policy unavailable: missing or invalid project identity\.\n\z/,sprintf("logs mode %04o: loomy %s keeps its refusal",$mode,$cmd));
+      is($out,'',sprintf("logs mode %04o: loomy %s prints no report",$mode,$cmd));
+    }
+    chmod(0700,"$r/.loomy/logs") or die;
   }
   # A journal that exists is never read without a valid identity.
   my $journal=project('fresh-journal-no-identity',0); put("$journal/.loomy/logs/events.jsonl",lines($legacy));

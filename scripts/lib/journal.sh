@@ -12,9 +12,12 @@ ai_journal_file() { echo "$1/.loomy/logs/events.jsonl"; }
 # views have nothing to read then, so they need no project identity; a journal that exists is always read through the
 # identity-checked projection.
 ai_journal_unwritten() {
-  local d="$1/.loomy/logs"
+  local d="$1/.loomy/logs" listing
   [[ ! -e "$d" && ! -L "$d" ]] && return 0
-  [[ -d "$d" && ! -L "$d" && -z "$(ls -A "$d" 2>/dev/null)" ]]
+  # Any doubt (link, foreign owner, unreadable, unlistable) is not "unwritten": the identity-checked read decides.
+  [[ -d "$d" && ! -L "$d" && -O "$d" && -r "$d" && -x "$d" ]] || return 1
+  listing="$(ls -A "$d" 2>/dev/null)" || return 1
+  [[ -z "$listing" ]]
 }
 
 ai_journal_enabled() {

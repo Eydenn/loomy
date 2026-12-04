@@ -304,7 +304,7 @@ sub display_projections {
   return map {/^N\|A\|([^|]+)/ ? $_."|".($live->{agents}{$1}{display_fallback}//0) : $_} $live->projections($now);
 }
 sub snapshot {
-  my ($s,$preferred,$native,$force_logs)=@_; my @out;
+  my ($s,$preferred,$native,$force_logs,$omit_logs)=@_; my @out;
   if (delete $s->{dirty}) {
     push @out,"K|reset";
     for my $ph (sort keys %{$s->{phase}}) {my @v=@{$s->{phase}{$ph}}; $v[3]=sprintf "%.2f",$v[3]; s/\s/_/g for @v[0,1]; push @out,wire("K","B",$ph,join(" ",@v))}
@@ -327,9 +327,9 @@ sub snapshot {
     my $digest=Digest::MD5::md5_hex(Encode::encode("UTF-8",join("\n",@out)));
     if (($s->{agg_digest}//"") eq $digest) { @out=() } else { $s->{agg_digest}=$digest }
   }
-  # The bounded logs feed the status and log views only: coalesce bursts to one batch per second, at once on l/t.
+  # Coalesce log bursts while visible and flush on entry into a view that needs them.
   my $now=Time::HiRes::time();
-  if ($s->{log_dirty} && ($force_logs || $now-($s->{log_sent}//0)>=1)) {
+  if (!$omit_logs && $s->{log_dirty} && ($force_logs || $now-($s->{log_sent}//0)>=1)) {
     push @out,"K|logreset";
     for my $d (@{$s->{log}}) {
       {local $ENV{LOOMY_DISPLAY_FORMAT}="pretty"; push @out,"K|L|".JSON::PP->new->canonical->encode(Loomy::DisplayContext::prepare($d))}
@@ -365,7 +365,8 @@ loomy_watch_feed() {
   ! ai_journal_enabled "$ROOT" || errors="$ROOT/.loomy/logs/watch-errors.log"
   exec perl -MIO::Select -MTime::HiRes=time,stat -MFcntl=O_RDONLY,O_RDWR,O_APPEND,O_CREAT,O_NOFOLLOW -e "$LOOMY_WATCH_LEGACY_PERL$AI_JOURNAL_PREPARE_PL$AI_NATIVE_COLLECT_PL"'
     binmode STDOUT, ":encoding(UTF-8)";
-    my ($root,$cfg,$terminal,$native,$sessions,$reducer,$claude,$projects,$owner,$until,$errors,$pc,$px,$preferred)=@ARGV; $|=1;
+    my ($root,$cfg,$terminal,$native,$sessions,$reducer,$claude,$projects,$owner,$until,$errors,$pc,$px,$preferred,$view)=@ARGV; $|=1;
+    my %view_keys=(a=>"list",l=>"log",t=>"tree");
     # One canonical spelling for every library: a symlinked install must not load a module twice.
     require Cwd; $_=Cwd::abs_path($_)//$_ for ($native,$reducer,$claude);
     my %reported;
@@ -467,6 +468,10 @@ loomy_watch_feed() {
       if ($buf =~ s/^\e\[A//) { $key="up" }
       elsif ($buf =~ s/^\e\[B//) { $key="down" }
       elsif ($buf ne "" && $buf !~ /^\e(?:\[)?$/) { $key=substr($buf,0,1,""); $key="" if $key =~ /[\x00-\x1f|]/ }
+      # Decide the new view before sending the key so the first frame can use its log.
+      my $target=$view_keys{lc $key};
+      $view=$view eq $target ? "status" : $target if defined $target;
+      my $show_logs=$view eq "status" || $view eq "log";
       my $wall=time; my $now=int($ENV{LOOMY_NATIVE_NOW}//$wall);
       $attempt->("initialize",sub {require $native; require $reducer; require $claude; $live=Loomy::LiveState->new}) unless $live;
       # Followers retry the nonblocking election at the maintenance cadence (at most once a second).
@@ -532,8 +537,11 @@ loomy_watch_feed() {
         my $display_now=$display_signature->();
         if ($display_now ne $display_sig) {Loomy::DisplayContext::refresh(); $legacy->display_refresh($live); $display_sig=$display_now}
         $live->read_journal("$root/.loomy/logs/events.jsonl"); $live->source_evidence($state);
-        $live->claude_evidence($claude_state); @deltas=($legacy->snapshot($preferred,$live->{native},$key =~ /^[ltLT]$/),$legacy->display_projections($live,$now));
+        $live->claude_evidence($claude_state);
+        @deltas=($legacy->snapshot($preferred,$live->{native},defined($target),$live->{native} && !$show_logs),
+          $legacy->display_projections($live,$now));
       });
+      push @deltas,"K|view|$view" if defined $target;
       # Owner facts are sent only on a state transition (never every frame); a normal owner is silent.
       {
         my $rf=$refusal{codex}//$refusal{claude}//"";
@@ -576,7 +584,7 @@ loomy_watch_feed() {
       $guard=undef;
     }
     exit $drain;
-  ' "$ROOT" "$(loomy_xdg_path config "loomy")" "$1" "$AI_CODEX_NATIVE_LIB" "${CODEX_HOME:-$HOME/.codex}/sessions" "$AI_LIVE_STATE_LIB" "$AI_CLAUDE_NATIVE_LIB" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" "$$" "$UNTIL" "$errors" "$PLAN_C" "$PLAN_X" "${AI_LEAD:-}" 2>/dev/null
+  ' "$ROOT" "$(loomy_xdg_path config "loomy")" "$1" "$AI_CODEX_NATIVE_LIB" "${CODEX_HOME:-$HOME/.codex}/sessions" "$AI_LIVE_STATE_LIB" "$AI_CLAUDE_NATIVE_LIB" "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" "$$" "$UNTIL" "$errors" "$PLAN_C" "$PLAN_X" "${AI_LEAD:-}" "${2:-log}" 2>/dev/null
 }
 
 # A slow frame must not queue old clocks ahead of input. Read no further than the first key.
@@ -777,6 +785,7 @@ loomy_watch_legacy_accept() {
   esac
   loomy_native_read "${1#K|}" item value tail
   case "$item" in
+    view) watch_next_view="$value" ;;
     reset) LEGACY_SEQ=$(( ${LEGACY_SEQ:-0} + 1 )); LEGACY_SUMMARY=""; LEGACY_LAST=""; LEGACY_RUNNING=""; LEGACY_MONTH=(); LEGACY_PHASE=(); LEGACY_SESSIONS=(); LEGACY_VISIBLE=1 ;;
     logreset) LEGACY_LOG_JSON=""; LEGACY_SESSION_ROWS=""; LEGACY_LOG_ARR=(); LEGACY_SESSION_ARR=() ;;
     B) LEGACY_PHASE+=("$value|$tail") ;;
@@ -1388,7 +1397,11 @@ if (( WATCH )); then
   # Process substitutions replace stdin with /dev/null; preserve the controller input explicitly.
   exec 7<&0
   ai_detect_env "$ROOT"
-  exec 8< <(LOOMY_CONTENT_HINT_SIGNATURE="$LOOMY_CONTENT_HINT_SIGNATURE" loomy_watch_feed "$terminal")
+  watch_pref="$(loomy_config_get watch_view tree)"
+  view=tree
+  if [[ "$watch_pref" == list || "$COMPACT" == 1 ]] || (( IN_PANE )); then view=list; fi
+  watch_next_view="$view"
+  exec 8< <(LOOMY_CONTENT_HINT_SIGNATURE="$LOOMY_CONTENT_HINT_SIGNATURE" loomy_watch_feed "$terminal" "$view")
   KEY_READER=$!
   WATCH_PIPE="$(mktemp -d "${TMPDIR:-/tmp}/loomy-watch-feed.XXXXXX")"
   mkfifo "$WATCH_PIPE/request"
@@ -1445,10 +1458,8 @@ if (( WATCH )); then
     fi
     UI_HDR_LINES[$(( ${#UI_HDR_LINES[@]} - 1 ))]="${C_RAIL}┌${C_RESET}  ${C_TITLE}${UI_HDR_TITLE:-loomy}${C_RESET}${UI_HDR_SUB:+  ${C_DIM}${UI_HDR_SUB}${C_RESET}}"
   }
-  watch_pref="$(loomy_config_get watch_view tree)"
-  native_dirty=0; state_tick=0; tick=0; wtop=0; view="tree"; tree_mode=auto; tree_layout=list; first=1; hl_phase=0; hl_deleg_until=0; hl_deleg_n=0; last_frame=""; force_frame=1
+  native_dirty=0; state_tick=0; tick=0; wtop=0; tree_mode=auto; tree_layout=list; first=1; hl_phase=0; hl_deleg_until=0; hl_deleg_n=0; last_frame=""; force_frame=1
   tree_mode="${LOOMY_TREE:-$(loomy_config_get tree_view auto)}"
-  if [[ "$watch_pref" == list || "$COMPACT" == 1 ]] || (( IN_PANE )); then view=list; fi
   watch_note=""; note_until=0
   p_relay=0; p_phase=""; p_done=0; p_err=0; p_sess=""; q_next=0; first_q=1
   scroll_word=""
@@ -1575,11 +1586,9 @@ if (( WATCH )); then
     (( wtop >= 0 )) || wtop=0
     case "$key" in
       c|C) [[ "$view" == "status" ]] && { if [[ "$size" == "--compact" ]]; then COMPACT=0; else COMPACT=1; fi; } ;;
-      l|L) if [[ "$view" == log ]]; then view=status; else view=log; fi; wtop=0 ;;
-      t|T) if [[ "$view" == tree ]]; then view=status
-        else view=tree; loomy_config_set watch_view tree; fi; wtop=0 ;;
-      a|A) if [[ "$view" == list ]]; then view=status
-        else view=list; loomy_config_set watch_view list; fi; wtop=0 ;;
+      a|A|l|L|t|T)
+        view="$watch_next_view"; wtop=0
+        case "$view" in tree|list) loomy_config_set watch_view "$view" ;; esac ;;
       v|V)
         if [[ "$view" == tree ]]; then
           if [[ "$tree_layout" == list ]]; then

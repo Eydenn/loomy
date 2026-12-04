@@ -219,6 +219,19 @@ check 'a running native turn counts as native; native activity alone resends no 
   my @c=$s->snapshot("codex",1,1);
   die "key l did not flush the log" unless grep {$_ eq "K|logreset"} @c;
 ' "$WORK/legacy-sampler.pl"
+check 'native views omit the log feed until a view needs the current snapshot' env REPO="$REPO" perl -MJSON::PP -MTime::HiRes=time -e '
+  require "$ENV{REPO}/scripts/lib/live-state.pl"; require $ARGV[0]; my $s=Loomy::WatchLegacy->new;
+  for my $i (1..2) {
+    $s->consume({type=>"delegation_start",id=>"n$i",bridge=>"codex-native",tool=>"codex",ts=>"2026-01-01T00:00:00Z",role=>"developer",model=>"m"},0,0);
+    my @hidden=$s->snapshot("codex",1,0,1);
+    die "invisible view received log rows" if grep {/^K\|(?:logreset|logend|L\||J\|)/} @hidden;
+    die "initial aggregates suppressed" if $i==1 && !grep {$_ eq "K|reset"} @hidden;
+  }
+  $s->{log_sent}=time;   # reopening must flush even when the ordinary throttle would defer it
+  my @visible=$s->snapshot("codex",1,1,0);
+  die "reopened view missed the bounded log" unless grep({/^K\|L\|.*"id":"n1"/} @visible) && grep({/^K\|L\|.*"id":"n2"/} @visible);
+  die "unchanged log resent" if grep {$_ eq "K|logreset"} $s->snapshot("codex",1,1,0);
+' "$WORK/legacy-sampler.pl"
 check 'file mtime alone never reopens a closed session, a new record does' perl -e '
   require "$ARGV[0]/scripts/lib/live-state.pl"; my $v=Loomy::LiveState->new;
   $v->{sessions}{"codex:s1"}={closed=>1,closed_at=>100,pid=>0,seen=>100};

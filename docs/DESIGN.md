@@ -183,7 +183,10 @@ refitted; timer frames redraw both through the same fitted-row inputs.
 The viewport reuses them rather than splitting the entire frame again;
 state counts are reused until the projection sequence changes. Config/brief/models
 are loaded at startup or when their signatures change, not on native timer frames.
-Status/log bodies are reused for unchanged timer frames. Legacy hook-only rendering
+The sampler retains a bounded log and skips sending it while the native tree or
+live list is visible. Entering status or log flushes any pending log updates in
+the same batch as the view-changing key. Status/log bodies are reused for
+unchanged timer frames. Legacy hook-only rendering
 still parses history on changed frames and needs further integration before claiming
 that every view is history-free. Codex discovery caches every date directory, queues
 new/replaced metadata only, and prioritizes changed directories over initial backlog.

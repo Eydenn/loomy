@@ -2,9 +2,10 @@
 
 Loomy stays at 0.x until the whole thing has been validated in real conditions. 1.0.0 will come after that validation.
 
-## Unreleased
+## 0.17.13 — 2026-12-05
 
 - Kept new agent activity responsive in the native `loomy watch` tree and live list by sending the bounded journal snapshot only when opening or updating the status or log view.
+- Clipped only the visible recap rows in the interactive native tree and list, and reduced the cost of catching up on Claude transcripts by skipping unused per-line positions.
 - Fixed `loomy report` and `loomy stats` refusing a fresh project: with no `.loomy/project-id`, or no journal yet (no `.loomy/logs`, or an empty one), they print the empty report and exit 0 again, as in 0.17.10, and write nothing. The project identity is only required by the exports (`loomy report --md`, `loomy report --all`, `loomy log --raw/--csv`) and whenever a journal exists; those keep refusing exactly as before.
 - The "Read-only policy unavailable: missing or invalid project identity." refusal of `loomy report`, `stats` and `log` now exits 1 in every invalid-identity state (missing, empty, malformed, unsafe permissions, linked, unsafe `.loomy`) instead of a leaked system code (25, 60 or 255). Messages are unchanged.
 - Fixed a doubled space after the folder name in the `loomy report` and `loomy stats` banners when the project has no name in its brief (`Report  proj  ·` is `Report  proj ·` again).

@@ -44,7 +44,8 @@ test_content_decline() (
       die "unexpected human question" unless $_[0]==1 && $_[1]=~/\AKEEP_(?:LABELS|RESULTS)\z/;
       return 0;
     };
-    Loomy::ContentPolicy::first_use($root) or die "first-use screen not completed";
+    # Interactive init may already have recorded both No answers.
+    Loomy::ContentPolicy::first_use($root);
     my $p=Loomy::ContentPolicy::effective_policy($root);
     die "first-use decline missing" unless $p->{private_results} eq "off"
       && $p->{label_sources} eq "none" && $p->{grant_prompt_version};

@@ -3052,13 +3052,22 @@ if [[ -n "$TMUX_BIN" && -d "${PARD:-}/sous-projet" ]]; then
   tmux_prompt_ready() { tmux_capture_has "$1" 'bash-[0-9.]+\$'; }
 
   tmux -L loomy-test kill-server 2>/dev/null || true
+  # In a plain terminal the first-use prompt would consume q. Record both No answers before launching watch.
   # Keep the pane alive after watch exits so its restored-screen marker can be captured.
-  tmux -L loomy-test new-session -d -s w -x 100 -y 30 -c "$PARD/sous-projet" "bash '$HERE/fixtures/pane-watchdog.sh' 120 bash '$LOOMY' watch 1; echo SORTIE_OK; sleep 30"
-  # Several redraws are needed before checking that watch left no scrollback history.
-  sleep 4
-  [[ "$(tmux -L loomy-test display -p -t w '#{history_size}')" == "0" ]] && ok "watch: nothing piles up in the history" || ko "watch: history $(tmux -L loomy-test display -p -t w '#{history_size}')"
-  tmux -L loomy-test send-keys -t w q
-  if wait_for 20 tmux_capture_has w SORTIE_OK; then ok "watch: q quits and restores the normal screen"; else ko "watch: q doesn't quit"; fi
+  if ! test_content_decline "$REPO" "$PARD/sous-projet" >"$OUT" 2>&1; then
+    ko "watch: could not decline first-use consent" 40
+  elif tmux -L loomy-test new-session -d -s w -x 100 -y 30 -c "$PARD/sous-projet" "bash '$HERE/fixtures/pane-watchdog.sh' 120 bash '$LOOMY' watch 1; echo SORTIE_OK; sleep 30" >"$OUT" 2>&1 &&
+    wait_for 20 tmux_capture_has w '\[q\] quit'; then
+    # Several redraws are needed before checking that watch left no scrollback history.
+    sleep 4
+    [[ "$(tmux -L loomy-test display -p -t w '#{history_size}')" == "0" ]] && ok "watch: nothing piles up in the history" || ko "watch: history $(tmux -L loomy-test display -p -t w '#{history_size}')"
+    if tmux_capture_has w '\[q\] quit' && tmux -L loomy-test send-keys -t w q && wait_for 20 tmux_capture_has w SORTIE_OK; then
+      ok "watch: q quits and restores the normal screen"
+    else ko "watch: q doesn't quit"; fi
+  else
+    tmux -L loomy-test capture-pane -t w -p >>"$OUT" 2>&1
+    ko "watch: full-screen frame did not open" 40
+  fi
   tmux -L loomy-test kill-server 2>/dev/null || true
   # Home: full-screen app with a fixed frame; views open inside the frame, q quits leaving nothing behind.
   # Active wait (slower continuous integration machines): up to 20 s for the expected text to show up.

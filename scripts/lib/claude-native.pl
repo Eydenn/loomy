@@ -162,7 +162,7 @@ sub metadata {
     $$bytes+=$n if $bytes;
     $buf =~ s/^[^\n]*\n// if $start;
     for my $line (reverse split /\n/,$buf) {
-        my $e=eval {decode_json($line)}; next unless ref($e) eq 'HASH' && id($e->{sessionId}) eq $sid;
+        my $e=eval {Loomy::LiveState::decode_fast($line)}; next unless ref($e) eq 'HASH' && id($e->{sessionId}) eq $sid;
         next unless text($e->{cwd}) ne '';
         my $cwd=abs_path(text($e->{cwd}))//'';
         return {invalid=>1} unless $cwd && Loomy::CodexNative::scope_match($roots,$cwd) ne '';
@@ -220,14 +220,11 @@ sub discover {
     return $bytes;
 }
 sub transcript_record {
-    my ($s,$f,$e)=@_; return unless ref($e) eq 'HASH';
-    my $m=$f->{meta}; my $sid=id($e->{sessionId}); return if $sid && $sid ne $m->{id};
-    my $ts=text($e->{timestamp}); return unless epoch($ts);
-    return if epoch($ts)<=($f->{replay_fence}//0);
-    return if epoch($ts)<=($s->{fences}{$m->{id}}//0);
+    my ($lead,$f,$e,$ts,$at)=@_;
+    return if !$at || $at<=($f->{replay_fence}//0);
     my $type=text($e->{type}); return unless $type =~ /^(user|assistant|system|progress|queue-operation)$/;
-    my $lead=session($s,$m->{id}); touch($lead,$ts); $f->{last_evidence_ts}=$ts;
-    my $aid=$m->{agent}; my $cid=$aid ? ($lead->{aliases}{$aid}//"agent:$aid") : '';
+    touch($lead,$ts); $f->{last_evidence_ts}=$ts;
+    my $aid=$f->{meta}{agent}; my $cid=$aid ? ($lead->{aliases}{$aid}//"agent:$aid") : '';
     my $msg=ref($e->{message}) eq 'HASH' ? $e->{message} : {};
     my $content=ref($msg->{content}) eq 'ARRAY' ? $msg->{content} : [];
     if (!$aid && $type eq 'queue-operation' && text($e->{operation}) eq 'enqueue') {
@@ -292,15 +289,14 @@ sub transcript_record {
 sub transcript {
     my ($s,$f,$e)=@_; return unless ref($e) eq 'HASH';
     my $sid=id($e->{sessionId}); return if $sid && $sid ne $f->{meta}{id};
-    my $ts=text($e->{timestamp});
-    return if epoch($ts)<=($s->{fences}{$f->{meta}{id}}//0);
+    my $ts=text($e->{timestamp}); my $at=epoch($ts);
+    return if $at<=($s->{fences}{$f->{meta}{id}}//0);
     my $lead=session($s,$f->{meta}{id});
     my %prior=map {$_=>$lead->{$_}} qw(state model effort);
-    return if epoch($ts)<=($s->{fences}{$f->{meta}{id}}//0);
-    my $old=epoch($ts)<epoch($lead->{state_ts});
-    transcript_record($s,$f,$e);
+    my $old=$at<epoch($lead->{state_ts});
+    transcript_record($lead,$f,$e,$ts,$at);
     if ($old) {$lead->{$_}=$prior{$_} for keys %prior}
-    elsif (epoch($ts)) {$lead->{state_ts}=$ts}
+    elsif ($at) {$lead->{state_ts}=$ts}
 }
 sub notify {
     my ($lead,$cid)=@_; my $n=delete $lead->{pending_notify}{$cid} or return;
@@ -319,13 +315,25 @@ sub relevant_result {
     return scalar(grep {index($line,$_)>=0} keys %$calls);
 }
 sub replay_records {
-    my ($s,$f,$records,$filter)=@_;
-    for my $i (0..$#$records) {
-        my $line=$records->[$i][0];
-        next if $filter && $i<$#$records && index($line,'queue-operation')<0 && !relevant_result($s,$f,$line)
-            && index($line,'turn_duration')<0 && index($line,'"end_turn"')<0 && index($line,'isApiErrorMessage')<0
-            && !(index($line,'tool_use')>=0 && (index($line,'"Agent"')>=0 || index($line,'"Task"')>=0));
-        my $e=eval {decode_json($line)}; transcript($s,$f,$e);
+    my ($s,$f,$lines,$filter)=@_;
+    my ($skipped,$decoded_line,$decoded);
+    for my $i (0..$#$lines) {
+        my $line=$lines->[$i];
+        if ($filter && $i<$#$lines) {
+            # A skipped duplicate sees the same state because no record ran between them.
+            next if defined($skipped) && $skipped eq $line;
+            if (index($line,'queue-operation')<0 && !relevant_result($s,$f,$line)
+                && index($line,'turn_duration')<0 && index($line,'"end_turn"')<0 && index($line,'isApiErrorMessage')<0
+                && !(index($line,'tool_use')>=0 && (index($line,'"Agent"')>=0 || index($line,'"Task"')>=0))) {
+                $skipped=$line; next;
+            }
+        }
+        undef $skipped;
+        # Replay every accepted delivery. Reuse its JSON object for identical envelopes.
+        if (!defined($decoded_line) || $decoded_line ne $line) {
+            $decoded=eval {Loomy::LiveState::decode_fast($line)}; $decoded_line=$line;
+        }
+        transcript($s,$f,$decoded);
     }
 }
 # New lifecycle tails share the fixed total budget, independently of the contiguous cursor.
@@ -333,20 +341,22 @@ sub read_transcript {
     my ($s,$path,$f,$budget)=@_;
     my $catchup=!$f->{meta}{agent} && (-s $path)-($f->{offset}//0)>131072;
     my $limit=$catchup ? $budget-($budget>131072 ? 131072 : 0) : ($budget>131072 ? 131072 : $budget);
-    my @records=lines($path,$f,$limit); replay_records($s,$f,\@records,$catchup);
-    my $used=$f->{read_bytes}//0; my $sig=signature($path);
+    my @lines=lines($path,$f,$limit,'text'); replay_records($s,$f,\@lines,$catchup);
+    my $used=$f->{read_bytes}//0;
     if ($f->{meta}{agent}) {
         my $lead=session($s,$f->{meta}{id}); my $aid=$f->{meta}{agent}; my $c=$lead->{calls}{$lead->{aliases}{$aid}//"agent:$aid"};
         my @st=stat($path); $c->{source_mtime}=$st[9] if $c && @st;
     }
-    return $used if $f->{at_eof} || $budget-$used<=0 || ($f->{tail_sig}//'') eq $sig;
+    return $used if $f->{at_eof} || $budget-$used<=0;
+    my $sig=signature($path);
+    return $used if ($f->{tail_sig}//'') eq $sig;
     my $h=Loomy::CodexNative::open_read($path) or return $used;
     my $room=$budget-$used; $room=131072 if $room>131072;
     my $size=-s $h; my $start=$size>$room ? $size-$room : 0;
     seek $h,$start,0 or return $used; my $n=sysread($h,my $buf,$room)//0; $used+=$n;
     my $skip=$start ? index($buf,"\n")+1 : 0; my $end=rindex($buf,"\n");
     if ($end>=$skip) {
-        my @tail=map {[$_]} split /\n/,substr($buf,$skip,$end-$skip+1);
+        my @tail=split /\n/,substr($buf,$skip,$end-$skip+1);
         replay_records($s,$f,\@tail,!$f->{meta}{agent});
     }
     $f->{tail_sig}=$sig; return $used;

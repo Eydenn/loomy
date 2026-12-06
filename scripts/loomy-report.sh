@@ -72,7 +72,7 @@ report_project_id() { perl "$SCRIPT_DIR/lib/content-export.pl" report-id "$1" ||
 # metrics <root>: allowlisted figures only. Keep the existing aggregation after
 # forcing validation/projection, independently of any legacy journal grant.
 metrics() {
-  local r="$1" project_id phase tasks=0 tdone=0 audits=0 reviews=0 f st
+  local r="$1" project_id="" phase tasks=0 tdone=0 audits=0 reviews=0 f st
   # The derived project label is only used by --md and --all. The plain terminal view of one project needs no identity.
   if (( ALL || MD )); then project_id="$(report_project_id "$r")" || return 1; fi
   phase="$(report_field "$r/.loomy/state" phase)" || return 1

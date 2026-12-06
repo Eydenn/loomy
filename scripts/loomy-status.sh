@@ -1546,9 +1546,12 @@ if (( WATCH )); then
       watch_body_height=$(( UI_ROWS - UI_CHROME_H )); (( watch_body_height >= 0 )) || watch_body_height=0
       # Redraw only changed state, user navigation, or running timers.
       last_frame="$stamp"; force_frame=0; tick="$now"
-      native_frame=0
+      native_frame=0; NS_DEFER_RECAP_CLIP=0
       if (( NS_ENABLED )) && [[ "$view" == list || "$view" == tree ]]; then
         LV_FRAME=""
+        if [[ "$UI_SCREEN" == 1 ]]; then
+          NS_DEFER_RECAP_CLIP=1; NS_AFTER_RECAP_MARKER=0; NS_UNCLIPPED_ROWS=()
+        fi
         LOOMY_WATCH_CAPTURE=1 LOOMY_WATCH_BODY_HEIGHT=$watch_body_height LOOMY_WATCH_PIN=1 LOOMY_WATCH_VIEW=$view LOOMY_NO_HEADER=1 LOOMY_TICK=$tick loomy_native_render
         frame="${LV_FRAME%$'\n'}"; native_frame=1
       else
@@ -1562,10 +1565,12 @@ if (( WATCH )); then
         fi
         frame="$legacy_frame"
       fi
-      # Each line is cut to the terminal width ("…"), colour sequences included: no line wrap,
-      # even in a terminal that ignores turning off automatic wrap.
+      # Clip legacy text to terminal cells before paging it.
       if (( ! native_frame )); then frame="$(printf '%s\n' "$frame" | ui_clip "$(( UI_COLS - 1 ))")"; fi
       loomy_live_viewport "$frame" "$watch_body_height" "$wtop"
+      if (( NS_DEFER_RECAP_CLIP )); then
+        unset NS_DEFER_RECAP_CLIP NS_AFTER_RECAP_MARKER NS_UNCLIPPED_ROWS LV_FRAME_LINES
+      fi
       if [[ "$UI_SCREEN" == "1" ]]; then
         # Keep the banner/logo; redraw its clock only with a meaningful frame.
         loomy_live_header

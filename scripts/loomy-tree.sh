@@ -651,7 +651,7 @@ loomy_native_render() {
   local draw_key="${NS_FOLD_GEN:-0}|$LV_SEQ|$LV_WIDTH|$LV_HEIGHT|${LOOMY_WATCH_VIEW:-tree}|${LOOMY_WATCH_TOOL:-}|${LOOMY_WATCH_PIN:-0}|${LOOMY_UI_LANG:-en}"
   if [[ -n "${LOOMY_NO_HEADER:-}" && "${NS_DRAW_KEY:-}" == "$draw_key" ]]; then
     loomy_native_draw
-    (( ! NS_CAPTURE_LINES )) || printf -v LV_FRAME '%s\n' ${LV_FRAME_LINES[@]+"${LV_FRAME_LINES[@]}"}
+    (( ! NS_CAPTURE_LINES || ${NS_DEFER_RECAP_CLIP:-0} )) || printf -v LV_FRAME '%s\n' ${LV_FRAME_LINES[@]+"${LV_FRAME_LINES[@]}"}
     return 0
   fi
   if [[ -n "${LOOMY_NO_HEADER:-}" ]]; then
@@ -840,15 +840,15 @@ loomy_native_render() {
   (( hidden == 0 )) || { tv word '%s hidden groups' "$hidden"; loomy_live_line "$word"; }
   [[ -n "${LOOMY_NO_HEADER:-}" ]] || loomy_live_line "$(loomy_live_keys)"
   if (( NS_RECORD )); then NS_DRAW_KEY="$draw_key"; else NS_DRAW_KEY=""; fi
-  (( ! NS_CAPTURE_LINES )) || printf -v LV_FRAME '%s\n' ${LV_FRAME_LINES[@]+"${LV_FRAME_LINES[@]}"}
+  (( ! NS_CAPTURE_LINES || ${NS_DEFER_RECAP_CLIP:-0} )) || printf -v LV_FRAME '%s\n' ${LV_FRAME_LINES[@]+"${LV_FRAME_LINES[@]}"}
   return 0
 }
 
 # Compose a frame without a terminal: the lead/active block stays above the scrolling recap.
 loomy_live_viewport() {
-  local height="$2" offset="$3" line recap_rows=() rows=() boundary=0 room i rest="$1"
+  local height="$2" offset="$3" line recap_rows=() rows=() boundary=0 room i row=0 rest="$1"
   UI_PAGE_L=(); LV_PINNED=0; LV_PAGE_LINES=0; LV_SCROLL_TOP=$offset
-  if [[ -n "${LV_FRAME:-}" && ( "$rest" == "$LV_FRAME" || "$rest" == "${LV_FRAME%$'\n'}" ) ]]; then
+  if (( ${NS_DEFER_RECAP_CLIP:-0} )) || [[ -n "${LV_FRAME:-}" && ( "$rest" == "$LV_FRAME" || "$rest" == "${LV_FRAME%$'\n'}" ) ]]; then
     rows=(${LV_FRAME_LINES[@]+"${LV_FRAME_LINES[@]}"})
   else
     while [[ -n "$rest" ]]; do
@@ -859,7 +859,8 @@ loomy_live_viewport() {
   fi
   for line in ${rows[@]+"${rows[@]}"}; do
     if [[ "$line" == $'\036loomy-recap' ]]; then boundary=1; LV_PINNED=1
-    elif (( boundary )); then recap_rows+=("$line"); else UI_PAGE_L+=("$line"); fi
+    elif (( boundary )); then recap_rows+=("$row"); else UI_PAGE_L+=("$line"); fi
+    row=$(( row + 1 ))
   done
   # shellcheck disable=SC2034  # read by the watch loop (loomy-status.sh)
   LV_PAGE_LINES=$(( ${#UI_PAGE_L[@]} + ${#recap_rows[@]} ))
@@ -868,7 +869,13 @@ loomy_live_viewport() {
   LV_SCROLL_MAX=$(( ${#recap_rows[@]} - room )); (( LV_SCROLL_MAX >= 0 )) || LV_SCROLL_MAX=0
   (( LV_SCROLL_TOP <= LV_SCROLL_MAX )) || LV_SCROLL_TOP=$LV_SCROLL_MAX
   (( LV_SCROLL_TOP >= 0 )) || LV_SCROLL_TOP=0
-  for (( i=LV_SCROLL_TOP; i<${#recap_rows[@]} && i<LV_SCROLL_TOP+room; i++ )); do UI_PAGE_L+=("${recap_rows[i]}"); done
+  for (( i=LV_SCROLL_TOP; i<${#recap_rows[@]} && i<LV_SCROLL_TOP+room; i++ )); do
+    row=${recap_rows[i]}; line="${rows[row]}"
+    if (( ${NS_DEFER_RECAP_CLIP:-0} )) && [[ "${NS_UNCLIPPED_ROWS[row]:-0}" == 1 ]]; then
+      loomy_live_clip "$line" "$LV_WIDTH"; line="$LV_CLIPPED"
+    fi
+    UI_PAGE_L+=("$line")
+  done
 }
 
 loomy_live_accept() {
@@ -1218,7 +1225,13 @@ loomy_live_line() {
     local n=${#NS_DRAW_TYPE[@]}
     NS_DRAW_TYPE[n]=S; NS_DRAW_TEXT[n]="$1"
   fi
+  if (( ${NS_DEFER_RECAP_CLIP:-0} )) && (( NS_AFTER_RECAP_MARKER )); then
+    NS_UNCLIPPED_ROWS[${#LV_FRAME_LINES[@]}]=1
+    LV_FRAME_LINES+=("$1")
+    return 0
+  fi
   loomy_live_clip "$1" "$LV_WIDTH"
+  if (( ${NS_DEFER_RECAP_CLIP:-0} )) && [[ "$LV_CLIPPED" == $'\036loomy-recap' ]]; then NS_AFTER_RECAP_MARKER=1; fi
   if [[ "${LOOMY_WATCH_CAPTURE:-0}" == 1 ]]; then
     # Join once per native frame; repeated multibyte concatenation grows quadratically.
     [[ "${NS_CAPTURE_LINES:-0}" == 1 ]] || LV_FRAME="$LV_FRAME$LV_CLIPPED"$'\n'

@@ -23,6 +23,8 @@ tmp/
 node_modules/
 *.tgz
 
+__pycache__/
+
 # >>> Loomy: local history and work files, never versioned
 .loomy/logs/
 .loomy/memory/
@@ -78,7 +80,9 @@ node_modules/
 .loomy/**/content-policy.lock/
 .loomy/**/content-prompt.lock
 .loomy/**/content-prompt.lock/
+.loomy/**/structural-v1
+.loomy/**/structural-v1/
+.loomy/**/collector-content-v1.json
 .loomy/**/*.tmp/
 .loomy/**/*.tmp.*/
 # <<< Loomy
-__pycache__/

@@ -311,4 +311,38 @@ check 'all current Unicode draw rows avoid interpreters on unchanged and resized
   loomy_native_draw
   for ((i=0; i<65; i++)); do [[ -n "${NS_DRAW_CELL_META[i]}" ]] || exit 1; done
 ' _ "$REPO"
+check 'pinned native viewport preserves clipped Unicode recap at both scroll limits' bash -c '
+  set -euo pipefail
+  REPO="$1"; ROOT="$2"; OUT="$3"
+  LOOMY_STATUS_LIBRARY=1 source "$REPO/scripts/loomy-status.sh" --root "$ROOT"
+  source "$REPO/scripts/loomy-tree.sh" --library
+  loomy_live_init
+  LOOMY_WATCH_ID=viewport-fixture loomy_live_poll "$ROOT/.loomy/logs/events.jsonl"
+  (( NS_ENABLED ))
+  LV_NOW="$LOOMY_NATIVE_NOW"; LV_CLOCK=01:00:00
+  loomy_live_states; loomy_live_metadata
+  _ui_term_size() { UI_ROWS=25; UI_COLS=80; UI_W=78; }
+  UI_SCREEN=1
+  LOOMY_WATCH_VIEW=list; LOOMY_TICK="$LV_NOW"; height=16
+  snapshot() {
+    printf "%s\n" "$LV_PINNED $LV_SCROLL_TOP $LV_SCROLL_MAX $LV_PAGE_LINES" "${UI_PAGE_L[@]}"
+  }
+  for offset in 0 999; do
+    LV_FRAME=""; NS_DRAW_KEY=""
+    LOOMY_WATCH_CAPTURE=1 LOOMY_WATCH_PIN=1 LOOMY_NO_HEADER=1 LOOMY_WATCH_BODY_HEIGHT="$height" loomy_native_render
+    loomy_live_viewport "$LV_FRAME" "$height" "$offset"
+    (( LV_PINNED && LV_SCROLL_MAX > 0 && LV_SCROLL_TOP == (offset ? LV_SCROLL_MAX : 0) ))
+    snapshot >"$OUT-eager-$offset"
+    NS_DRAW_KEY=""
+    for cache in cold warm; do
+      LV_FRAME=""; NS_DEFER_RECAP_CLIP=1; NS_AFTER_RECAP_MARKER=0; NS_UNCLIPPED_ROWS=()
+      LOOMY_WATCH_CAPTURE=1 LOOMY_WATCH_PIN=1 LOOMY_NO_HEADER=1 LOOMY_WATCH_BODY_HEIGHT="$height" loomy_native_render
+      loomy_live_viewport "${LV_FRAME%$'\n'}" "$height" "$offset"
+      unset NS_DEFER_RECAP_CLIP NS_AFTER_RECAP_MARKER NS_UNCLIPPED_ROWS LV_FRAME_LINES
+      snapshot >"$OUT-$cache-$offset"
+      diff -u "$OUT-eager-$offset" "$OUT-$cache-$offset"
+    done
+  done
+  grep -Eq "かな語彙.*…" "$OUT-cold-0"
+' _ "$REPO" "$WORK/content-unicode" "$WORK/native-viewport"
 printf '%s watch real-data checks passed\n' "$PASS"

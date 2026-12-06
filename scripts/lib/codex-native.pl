@@ -207,8 +207,9 @@ sub watch_changed {
 }
 
 # sysread has a fixed budget; offsets stop at complete lines, including malformed ones.
+# The text mode keeps the same cursor and returns lines without end positions.
 sub lines {
-    my ($path,$cursor,$budget)=@_; $cursor->{read_bytes}=0;
+    my ($path,$cursor,$budget,$mode)=@_; $cursor->{read_bytes}=0;
     my @probe=Time::HiRes::stat($path);
     my $sig=@probe ? join(':',@probe[0,1,7,9]) : '';
     if ($sig ne '' && ($cursor->{read_sig}//'') eq $sig) { $cursor->{at_eof}=1; return () }
@@ -241,8 +242,10 @@ sub lines {
         return ();
     }
     $cursor->{offset}=$off+$end+1;
+    my $complete=substr($buf,$skip,$end-$skip+1);
+    return split /\n/,$complete if ($mode//'') eq 'text';
     my @records; my $pos=$off+$skip;
-    for my $line (split /\n/,substr($buf,$skip,$end-$skip+1)) { $pos+=length($line)+1; push @records,[$line,$pos] }
+    for my $line (split /\n/,$complete) { $pos+=length($line)+1; push @records,[$line,$pos] }
     return @records;
 }
 

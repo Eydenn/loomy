@@ -914,29 +914,38 @@ my $fault_root=project('follow-prefix-eof',1);
 my $fault_file="$fault_root/.loomy/logs/events.jsonl";
 my $fault_initial=lines({ts=>$stamp,type=>'request',id=>'fault-initial',unknown=>'x'x20000});
 put($fault_file,$fault_initial);
+utime(1_600_000_000,1_600_000_000,$fault_file)==1 or die "could not backdate the rehash fixture\n";
+my @fault_stat=Time::HiRes::stat($fault_file);
 my $fault_before=manifest($fault_root);
 my $fault_code=q{
   use strict; use warnings;
-  my ($helper,$root)=@ARGV; require $helper;
+  my ($helper,$root,$dev,$ino,$size,$mtime)=@ARGV; require $helper;
   my $original=Loomy::ContentExport->can('digest_prefix'); my $injected=0;
   no warnings 'redefine';
   local *Loomy::ContentExport::digest_prefix=sub {
     if (!$injected && $_[1]>0) {
+      my @current=Time::HiRes::stat($_[0]);
+      die "rehash fixture must preserve inode and size while changing mtime\n"
+        unless @current && $current[0]==$dev && $current[1]==$ino && $current[7]==$size && $_[1]==$size && $current[9]!=$mtime;
       $injected=1;
       open my $f,'>',"$root/.loomy/logs/events.jsonl" or die;
       print {$f} JSON::PP->new->encode({ts=>'2026-10-27T12:00:00Z',type=>'request',id=>'fault-recovered'})."\n" or die;
       close $f or die;
+      die "shortened fixture unexpectedly had a complete prefix\n" if defined $original->(@_);
+      return;
     }
     return $original->(@_);
   };
   $|=1; Loomy::ContentExport::raw($root,'structural',1,'',1);
 };
-my $fault=start('',{},'perl','-e',$fault_code,$helper,$fault_root);
+my $fault=start('',{},'perl','-e',$fault_code,$helper,$fault_root,@fault_stat[0,1,7,9]);
 ok(until_output($fault,qr/"id":"fault-initial"/),'rehash fault follow publishes its initial row');
-# A size-preserving change cannot be an append: only then is the consumed prefix rehashed.
-my $fault_changed=$fault_initial; substr($fault_changed,10000,1)='y';
-put($fault_file,$fault_changed);
-ok(until_output($fault,qr/"id":"fault-recovered"/),'short prefix during rehash rewinds and emits the replacement generation');
+# Change only the middle byte so the probes match and the rehash starts without a transient truncation.
+open my $middle,'+<',$fault_file or die;
+defined(sysseek($middle,int(length($fault_initial)/2),0)) or die;
+(syswrite($middle,'y',1)//0)==1 or die;
+close $middle or die;
+ok(until_output($fault,qr/"id":"fault-recovered"/),'short prefix during rehash rewinds and emits the replacement generation') or diag $fault->{stderr};
 ok(!$fault->{done},'rehash EOF recovery keeps the follow process alive');
 my ($fault_s,$fault_out,$fault_err)=stop($fault);
 my $fault_rows=events($fault_out,'rehash EOF follow');
